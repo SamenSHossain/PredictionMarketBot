@@ -1,1 +1,150 @@
 # PredictionMarketBot
+
+Local-first research and sandbox trading system for prediction markets.
+
+The working name is **KalshiQuant**. The early goal is not to trade real money or
+quote every market. The early goal is to build a clean loop:
+
+```text
+market data -> normalized orderbook -> fair value -> trade/no-trade decision -> logs/tests
+```
+
+## Current Phase
+
+The local foundation, **read-only market data**, and **bounded recording/offline replay**
+are implemented.
+
+Phase 0 deliberately avoids AWS, Redis, Docker, and live execution. Those pieces matter later,
+but they add cost and complexity before we have proven the research loop.
+
+Phase 0 gives us:
+
+- a modular Python package under `src/kalshiquant`
+- local configuration validation
+- structured JSON logging
+- Git hygiene for secrets, logs, and data
+- basic tests
+- docs for the next steps
+
+The research CLI can also list one page of open markets and save a market's
+metadata, raw order book, and normalized YES quotes to local JSON.
+
+## Research Scope
+
+The team is researching feasibility while seeking scholarly advice. This repository
+does not yet establish a profitable strategy or religious permissibility. There is
+no order placement, account access, deposit requirement, or paid infrastructure.
+
+Darul Iftaa Chicago's [prediction-market arbitrage ruling](https://daruliftaa.us/fatwa/1546/)
+considers the contracts impermissible even when positions offset the financial risk.
+The user is handling legal and religious review locally while research development
+continues. Research tools can be adapted if the direction changes.
+
+Architecture and behavior are documented in [architecture.md](docs/architecture.md).
+Material choices and tradeoffs are tracked in [decisions.md](docs/decisions.md).
+
+## Setup
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+cp .env.example .env
+python -m kalshiquant.cli check-config
+PYTHONPATH=src python -m unittest discover -s tests
+```
+
+The CLI loads `.env` from the current directory. Existing process environment
+variables take precedence. Use literal `KEY=value` assignments; quote values with
+spaces. Comments are supported; variable expansion, command execution, and `export`
+assignments are not supported. Configuration errors do not print the file's values.
+
+For development without installing the package, prefix commands with `PYTHONPATH=src`.
+
+## Read-only Market Research
+
+```bash
+python -m kalshiquant.cli list-markets --limit 5
+python -m kalshiquant.cli list-markets --series KXHIGHNY --limit 5
+python -m kalshiquant.cli snapshot REPLACE_WITH_A_RETURNED_TICKER
+python -m kalshiquant.cli record REPLACE_WITH_A_RETURNED_TICKER --samples 10 --interval 5
+python -m kalshiquant.cli replay data/recordings/REPLACE_WITH_RUN_ID.jsonl
+```
+
+Listings return a single page and a `cursor`. Pass it to `list-markets --cursor '...'
+to request the next page. The default environment is sandbox. To read real-market
+data, use a separate shell and set these overrides (no API key or funds needed):
+
+```bash
+export KQ_ENV=production
+export KALSHI_REST_BASE_URL=https://external-api.kalshi.com/trade-api/v2
+export KALSHI_WS_BASE_URL=wss://external-api-ws.kalshi.com/trade-api/ws/v2
+python -m kalshiquant.cli list-markets --limit 5
+```
+
+Snapshots are saved under `KQ_DATA_DIR/snapshots/` (default `data/snapshots/`, ignored
+by Git). Prices and quantities remain decimal strings. A missing side is `null`,
+not zero. `observed_at` is the local response observation time; metadata and the book
+are separate requests, not an atomic exchange snapshot. A spread is an observation,
+not an estimate of executable profit. HTTP errors fail clearly without automatic retries.
+
+The implementation follows Kalshi's [public market-data guide](https://docs.kalshi.com/getting_started/quick_start_market_data)
+and [fixed-point order-book format](https://docs.kalshi.com/getting_started/orderbook_responses).
+REST is for initial research; it is not a live quoting feed. Demo mechanics and prices
+[may differ from real markets](https://docs.kalshi.com/getting_started/demo_env).
+Tests use synthetic responses; live API connectivity has not been verified in this environment.
+
+`record` writes flushed, versioned JSONL events to `data/recordings/` and reports the
+file path when done. Failed attempts remain in the recording. Ctrl-C preserves the
+completed samples. `replay` works offline, even with no valid API configuration; it
+recomputes quotes and reports data-quality warnings and collection completeness.
+The interval is a pause after each attempt, so HTTP duration adds to the sampling
+period. See [architecture](docs/architecture.md) for limits, exit codes, and file format.
+
+Before planning an AI/ML workflow or redistributing collected data, review Kalshi's
+[data terms](https://kalshi-public-docs.s3.amazonaws.com/kalshi-data-terms-of-service.pdf),
+which include restrictions on AI/ML use. Public access does not imply unrestricted reuse.
+
+## Project Layout
+
+```text
+src/kalshiquant/
+  config.py       # environment settings and validation
+  logging.py      # JSON logging baseline
+  cli.py          # local commands
+  market_data.py  # public GET requests, exact quote normalization, JSON snapshots
+  research.py     # bounded recordings and offline replay/quality reports
+docs/
+  phase-0.md
+  git-guidelines.md
+  architecture.md
+  decisions.md
+tests/
+  test_config.py
+```
+
+## Next Milestones
+
+1. Choose one market family and document its settlement rules and data source.
+2. Use the recorder and replay to inspect a bounded dataset and its collection quality.
+3. Have the quant teammate define a baseline, a hypothesis, and evaluation criteria
+   before looking at evaluation results.
+4. Evaluate on a separate time period, including fees, conservative fills, queue
+   position, partial fills, and adverse price movement. Candles alone cannot establish
+   market-making profitability.
+5. Record the user's trading-scope decision and design execution if requested.
+   Positive research results do not settle religious or account/jurisdiction questions.
+
+For a three-person winter-break research sprint, assign one owner to collection and
+reliability, one to quantitative research, and one to replay, evaluation, and reporting.
+Review one concrete deliverable per person each week. Start locally with free public
+reads and keep trading capital uncommitted. Budget for external data only after a
+specific hypothesis demonstrates why that data is necessary.
+
+Current code slices and suggested commit messages:
+
+- Foundation fixes: `Fix local environment loading and structured log context`
+- Public data client and CLI: `Add read-only market listings and orderbook snapshots`
+- Setup and research plan: `Document read-only research workflow and evaluation milestones`
+- Recorder and replay: `Add bounded market recording and offline replay`
+- Architecture records: `Document architecture decisions and research run format`
