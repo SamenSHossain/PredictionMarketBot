@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "ticker": "SYNTHETIC-THRESHOLD",
+  "forecasts": [
+    {
+      "as_of": "2026-12-08T11:59:59+00:00",
+      "source": "synthetic normal example; not a real forecast",
+      "model": {
+        "type": "normal_threshold",
+        "mean": "100",
+        "stddev": "2",
+        "threshold": "100",
+        "direction": "above"
+      }
+    }
+  ]
+}

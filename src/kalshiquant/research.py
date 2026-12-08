@@ -87,7 +87,7 @@ def record_market(
     return {"path": str(path), "ticker": ticker, "samples_requested": samples, **summary}
 
 
-def replay_recording(path: Path) -> dict:
+def replay_recording(path: Path, *, with_market_context: bool = False) -> dict:
     """Recompute quotes from recorded raw books, with no network or credentials.
 
     Missing run_end is reported as incomplete. Malformed lines and inconsistent
@@ -168,7 +168,19 @@ def replay_recording(path: Path) -> dict:
                         warnings["missing_quote_side"] += 1
                     if quotes["yes_spread"] is not None and Decimal(quotes["yes_spread"]) < 0:
                         warnings["crossed_book"] += 1
-                    rows.append({"sequence": event["sequence"], "observed_at": snapshot["observed_at"], **quotes})
+                    row = {"sequence": event["sequence"], "observed_at": snapshot["observed_at"], **quotes}
+                    if with_market_context:
+                        book = snapshot["orderbook_response"]["orderbook_fp"]
+                        for side, book_side in (("yes", "no_dollars"), ("no", "yes_dollars")):
+                            levels = [(Decimal(p), Decimal(q)) for p, q in book[book_side] if Decimal(q) > 0]
+                            best = max((p for p, q in levels), default=None)
+                            size = sum((q for p, q in levels if p == best), Decimal("0"))
+                            row[side + "_ask_size"] = format(size, "f")
+                        market = snapshot.get("market", {})
+                        row["market_status"] = market.get("status")
+                        row["market_close_time"] = market.get("close_time")
+                        row["contract_notional"] = market.get("notional_value_dollars")
+                    rows.append(row)
                 except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     # Do not echo raw market data, credentials, or malformed input.
                     raise RecordingError(f"Invalid recording event on line {line_number} ({type(exc).__name__})") from None

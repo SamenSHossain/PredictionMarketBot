@@ -11,8 +11,8 @@ market data -> normalized orderbook -> fair value -> trade/no-trade decision -> 
 
 ## Current Phase
 
-The local foundation, **read-only market data**, and **bounded recording/offline replay**
-are implemented.
+The local foundation, **read-only market data**, **recording/replay**, and an
+**offline forecast-to-paper-entry loop** are implemented.
 
 Phase 0 deliberately avoids AWS, Redis, Docker, and live execution. Those pieces matter later,
 but they add cost and complexity before we have proven the research loop.
@@ -42,6 +42,20 @@ continues. Research tools can be adapted if the direction changes.
 
 Architecture and behavior are documented in [architecture.md](docs/architecture.md).
 Material choices and tradeoffs are tracked in [decisions.md](docs/decisions.md).
+
+## Run the Research Loop
+
+```bash
+PYTHONPATH=src python3 -m kalshiquant.cli evaluate \
+  examples/threshold-recording.jsonl \
+  --forecasts examples/threshold-forecasts.json
+```
+
+This runnable synthetic example prices a threshold event, selects a fee-adjusted
+entry, simulates execution on the next observation with cash and displayed-size
+limits, and reports both settlement outcomes. It needs no network or credentials.
+See [research-workflow.md](docs/research-workflow.md) for real-data input schemas,
+policy options, simulation limits, and expected example results.
 
 ## Setup
 
@@ -92,7 +106,10 @@ The implementation follows Kalshi's [public market-data guide](https://docs.kals
 and [fixed-point order-book format](https://docs.kalshi.com/getting_started/orderbook_responses).
 REST is for initial research; it is not a live quoting feed. Demo mechanics and prices
 [may differ from real markets](https://docs.kalshi.com/getting_started/demo_env).
-Tests use synthetic responses; live API connectivity has not been verified in this environment.
+Tests use synthetic responses. A public production listing passed a live read test
+on 2026-12-08. This Python installation requires `SSL_CERT_FILE=/etc/ssl/cert.pem`
+to use the existing trusted macOS CA bundle; set it in your environment or `.env`
+if you encounter certificate verification errors.
 
 `record` writes flushed, versioned JSONL events to `data/recordings/` and reports the
 file path when done. Failed attempts remain in the recording. Ctrl-C preserves the
@@ -114,11 +131,15 @@ src/kalshiquant/
   cli.py          # local commands
   market_data.py  # public GET requests, exact quote normalization, JSON snapshots
   research.py     # bounded recordings and offline replay/quality reports
+  models.py       # timestamped probabilities and normal-threshold baseline
+  strategy.py     # fee estimates and entry decisions
+  paper.py        # next-observation simulation and settlement scenarios
 docs/
   phase-0.md
   git-guidelines.md
   architecture.md
   decisions.md
+  research-workflow.md
 tests/
   test_config.py
 ```
@@ -148,3 +169,6 @@ Current code slices and suggested commit messages:
 - Setup and research plan: `Document read-only research workflow and evaluation milestones`
 - Recorder and replay: `Add bounded market recording and offline replay`
 - Architecture records: `Document architecture decisions and research run format`
+- Verified public connectivity: `Diagnose TLS trust failures and verify public API connectivity`
+- Forecasts and decisions: `Add point-in-time forecasts and fee-adjusted trade decisions`
+- Evaluation loop: `Add cash-limited paper evaluation with delayed fills and reproducible reports`

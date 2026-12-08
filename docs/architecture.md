@@ -13,14 +13,19 @@ examples to stay aligned with future code changes.
 | `logging.py` | JSON process logs with explicit structured context |
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
 | `research.py` | Bounded recording, versioned event files, offline replay and observation-quality summaries |
+| `models.py` | Timestamped external probabilities and a continuous normal-threshold baseline |
+| `strategy.py` | Validated research policy, configurable fee estimates, pure YES/NO entry decisions |
+| `paper.py` | Offline next-observation entry simulation, cash/size checks, and settlement scenarios |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
 Replay bypasses environment loading and never constructs a network client.
+Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
+fill checks -> cash and settlement-scenario report. It is also entirely offline.
 
-No orders, balances, transfers, private-key signing, pricing model, fee model, or
-profit simulator are implemented. A future strategy should consume normalized
+No orders, balances, transfers, or private-key signing are implemented. Probability
+models and a configurable fee-adjusted entry rule are implemented. Strategies consume normalized
 observations; exchange connectivity and order placement should remain separate.
 The current research module uses the Kalshi snapshot format directly. A second
 venue should motivate an explicit shared observation schema, rather than pretending
@@ -36,11 +41,14 @@ PYTHONPATH=src python3 -m kalshiquant.cli list-markets --limit 5
 PYTHONPATH=src python3 -m kalshiquant.cli snapshot REPLACE_WITH_TICKER
 PYTHONPATH=src python3 -m kalshiquant.cli record REPLACE_WITH_TICKER --samples 10 --interval 5
 PYTHONPATH=src python3 -m kalshiquant.cli replay data/recordings/REPLACE_WITH_RUN_ID.jsonl
+PYTHONPATH=src python3 -m kalshiquant.cli evaluate examples/threshold-recording.jsonl --forecasts examples/threshold-forecasts.json
 ```
 
 The first four commands use `.env` from the current working directory; existing
 environment variables win. Defaults select demo. See the [README](../README.md)
 for explicit real-market public-data endpoint overrides. API keys are not used.
+See [research workflow](research-workflow.md) for forecast schemas, fee assumptions,
+simulation rules, and an executable synthetic example.
 
 Recorder limits: 1–10,000 attempts; a finite pause of 1–3,600 seconds between
 attempts. Default: 10 attempts and a 5-second pause. The pause starts after each
@@ -90,22 +98,38 @@ queue priority, executable volume, fills, trade direction, or realized returns.
 Negative spreads are flagged observations, not claims of arbitrage profits.
 Repeated quotes may reflect an unchanged market; they do not prove stale data.
 No fee, settlement, or P&L assumptions are silently added by replay.
+Evaluation opts into additional replay context: displayed ask sizes and market
+status, close time, and notional. These are derived from existing raw snapshots;
+the persisted recording format remains version 1. Reports use a separate version-1
+schema and identify input files by SHA-256. Only standard $1 notional contracts with
+active status and a known future close time are eligible for simulated entries.
 
-Tests use synthetic data and mocked HTTP responses; live exchange connectivity
-has not yet been verified. Run all current checks with:
+Tests use synthetic data and mocked HTTP responses. A public production listing was
+also verified on 2026-12-08 with TLS verification enabled using the existing macOS
+CA bundle (`SSL_CERT_FILE=/etc/ssl/cert.pem`). This confirms that endpoint and response
+schema, not ongoing feed reliability. If Python cannot locate trust roots, configure
+`SSL_CERT_FILE` in the environment or `.env` with a trusted CA bundle. Do not disable
+certificate verification. Run all current checks with:
 
 ```bash
 PYTHONPATH=src python3 -W error::ResourceWarning -m unittest discover -s tests -v
 git diff --check
 ```
 
+A subsequent bounded live check saved three observations of a two-sided book at
+`data/recordings/997823e3bfef401490960daa9a6f4e9d.jsonl`, with no failed samples
+or replay warnings and the metadata required for simulation present. An earlier
+three-sample weather-market capture correctly reported missing quote sides. These
+checks verify actual adapter/recorder/replay integration, not forecast accuracy or
+execution quality. Live data files remain local and ignored by Git.
+
 ## Next implementation boundaries
 
-1. Select one market family, document resolution rules, and define a hypothesis.
-2. Add model inputs with their observation times and provenance.
-3. Evaluate probability calibration on a separate time period.
-4. Add an explicit fee/fill/inventory model before claiming trading returns.
-5. Use a streaming adapter if the hypothesis requires event-level order-book data.
+1. Supply independent point-in-time forecasts for one market family, with resolution labels.
+2. Evaluate probability calibration and fee-adjusted results on a separate time period.
+3. Extend the one-entry simulator to multiple positions/exits only with explicit
+   accounting and liquidity assumptions.
+4. Use a streaming adapter if the hypothesis requires event-level order-book data.
 
 The user owns local legal and religious review. Those decisions should be recorded
 when supplied, without being inferred from successful tests or apparent returns.

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
+import ssl
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -34,7 +35,13 @@ class MarketDataClient:
             status = exc.code
             exc.close()
             raise MarketDataError(f"Market-data request returned HTTP {status}") from None
-        except (URLError, TimeoutError, OSError):
+        except URLError as exc:
+            if isinstance(exc.reason, ssl.SSLCertVerificationError):
+                raise MarketDataError(
+                    "TLS certificate verification failed; configure SSL_CERT_FILE with a trusted CA bundle"
+                ) from None
+            raise MarketDataError("Market-data request failed; check connectivity and endpoint configuration") from None
+        except (TimeoutError, OSError):
             raise MarketDataError("Market-data request failed; check connectivity and endpoint configuration") from None
         if len(raw) > 10_000_000:
             raise MarketDataError("Market-data response exceeded the 10 MB limit")

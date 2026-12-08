@@ -66,6 +66,52 @@ This is project context, not an additional software permission gate.
 
 Accepted 2026-12-08. Tests currently use synthetic observations and mocked HTTP
 responses. They cover failure preservation, interrupts, partial/corrupt recordings,
-decimal normalization, and replay without credentials. Live connectivity and real
-market data quality remain unverified. Revisit this status after an explicit live
-read test; never equate unit-test success with a profitable or production-ready bot.
+decimal normalization, and replay without credentials. A public production listing
+passed a live TLS-verified read test on 2026-12-08 using the existing system CA
+bundle. This updates connectivity status only; real data quality remains unverified.
+Never equate a read or unit-test success with a profitable or production-ready bot.
+
+Update 2026-12-08: a bounded live two-sided-book recording also completed three
+samples and replayed without warnings, with the required simulation metadata.
+Another capture exposed one-sided books, which remained missing values rather than
+invented quotes. Longer-duration data quality and real execution remain unmeasured.
+
+## ADR-009 — Use configured trust roots for Python TLS
+
+Accepted 2026-12-08. The installed Python could not locate default CA certificates,
+while the existing system bundle verified the public endpoint successfully. Use the
+standard `SSL_CERT_FILE` setting, supported by `.env`, rather than adding a platform
+path to application code or disabling TLS verification. Certificate errors now name
+the corrective setting. Revisit packaging if this becomes a common setup problem.
+
+## ADR-010 — Explicit point-in-time forecasts and conservative fee assumptions
+
+Accepted 2026-12-08. Forecasts have an explicit ticker, source, and timezone-aware
+availability time. Select only the newest forecast available at an observation,
+and reject stale inputs. Support externally estimated YES probabilities and a
+continuous normal-threshold baseline with explicit mean, outcome standard deviation,
+threshold, and direction. Do not infer contract semantics from its title.
+
+The pure strategy compares buying YES and NO against a configurable minimum edge,
+including slippage and an aggregate fee estimate. Research defaults use the general
+0.07 taker rate, multiplier 1, and conservative cent rounding of total cost. The
+[current published schedule](https://kalshi.com/docs/kalshi-fee-schedule.pdf) has
+series-specific exceptions and centicent rounding text alongside cent-rounded tables;
+these defaults are explicit research assumptions, not an exact billing implementation.
+Normal probabilities use standard-library erfc; money and fees use Decimal.
+Revisit the model for discrete/rounded settlement, and rates/rounding for each series.
+
+## ADR-011 — One-entry next-observation simulation before maker fills
+
+Accepted 2026-12-08. Add a cash-limited taker-entry baseline with at most one fill,
+held to settlement. Signals cannot fill on the observation that generated them.
+Use the immediately following attempt, a bounded gap, a limit price, forecast-age
+checks, displayed whole-contract capacity, fees, and the minimum edge. Recheck
+unit economics after sizing. Skip inactive/closed markets and unsupported notional.
+
+The cost is deliberately limited strategy coverage: no maker queue, repeated entries,
+exits, or actual settlement labels. Reports show expected value and both possible
+settlement cases, with no claim of realized profit. This makes accounting assumptions
+inspectable before introducing a more ambitious market-making simulator. Store input
+hashes and full policy in each report. Revisit after independent timestamped forecasts
+and resolution data are available. Existing replay behavior remains observation-only.

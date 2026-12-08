@@ -11,6 +11,9 @@ from kalshiquant.config import ConfigError, Settings, load_env_file
 from kalshiquant.logging import configure_logging
 from kalshiquant.market_data import MarketDataClient, MarketDataError, save_snapshot
 from kalshiquant.research import RecordingError, record_market, replay_recording
+from kalshiquant.models import ModelError, decimal_value
+from kalshiquant.paper import evaluate_recording
+from kalshiquant.strategy import ResearchPolicy
 
 
 def main() -> int:
@@ -29,14 +32,37 @@ def main() -> int:
     recorder.add_argument("--interval", type=float, default=5, help="Minimum seconds between completed attempts (1–3600).")
     replay = commands.add_parser("replay", help="Analyze a recording offline; no account or network needed.")
     replay.add_argument("path", type=Path)
+    evaluation = commands.add_parser("evaluate", help="Run a cash-limited paper entry simulation offline.")
+    evaluation.add_argument("path", type=Path)
+    evaluation.add_argument("--forecasts", type=Path, required=True)
+    evaluation.add_argument("--output", type=Path, help="Write a new JSON report; never overwrite an existing file.")
+    for name, default in (("bankroll", "100"), ("min-edge", "0.02"), ("slippage", "0.02"),
+                          ("fee-rate", "0.07"), ("fee-multiplier", "1"), ("fee-rounding", "0.01")):
+        evaluation.add_argument("--" + name, default=default)
+    evaluation.add_argument("--max-contracts", type=int, default=10)
+    evaluation.add_argument("--max-forecast-age", type=int, default=300)
+    evaluation.add_argument("--max-execution-gap", type=int, default=30)
     args = parser.parse_args()
 
     # Offline analysis must not depend on current API credentials or .env state.
-    if args.command == "replay":
+    if args.command in {"replay", "evaluate"}:
         try:
-            print(json.dumps(replay_recording(args.path), indent=2, allow_nan=False))
-        except RecordingError as exc:
-            parser.exit(1, f"Replay failed: {exc}\n")
+            if args.command == "replay":
+                result = replay_recording(args.path)
+            else:
+                decimal_fields = {name: decimal_value(getattr(args, name), name) for name in
+                                  ("bankroll", "min_edge", "slippage", "fee_rate", "fee_multiplier", "fee_rounding")}
+                policy = ResearchPolicy(**decimal_fields, max_contracts=args.max_contracts,
+                                        max_forecast_age_seconds=args.max_forecast_age,
+                                        max_execution_gap_seconds=args.max_execution_gap)
+                result = evaluate_recording(args.path, args.forecasts, policy)
+            rendered = json.dumps(result, indent=2, allow_nan=False)
+            if args.command == "evaluate" and args.output:
+                with args.output.open("x", encoding="utf-8") as handle:
+                    handle.write(rendered + "\n")
+            print(rendered)
+        except (RecordingError, ModelError, OSError) as exc:
+            parser.exit(1, f"Offline research failed: {exc}\n")
         return 0
 
     try:

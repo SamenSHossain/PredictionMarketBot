@@ -3,6 +3,7 @@ from decimal import Decimal
 from io import BytesIO, StringIO
 import json
 import os
+import ssl
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -44,6 +45,12 @@ class OrderbookTests(TestCase):
 
 
 class ClientTests(TestCase):
+    def test_certificate_failure_explains_verified_bundle_configuration(self):
+        error = URLError(ssl.SSLCertVerificationError("untrusted certificate"))
+        with patch("kalshiquant.market_data.urlopen", side_effect=error):
+            with self.assertRaisesRegex(MarketDataError, "SSL_CERT_FILE"):
+                MarketDataClient("https://example.test").list_markets()
+
     def test_invalid_listing_limit_never_makes_a_request(self):
         with patch("kalshiquant.market_data.urlopen") as opened:
             for limit in [0, -1, 1001]:
