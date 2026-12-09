@@ -14,6 +14,7 @@ examples to stay aligned with future code changes.
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
 | `capture.py` | Keyless recording in market rounds, with independent files, timing, deduplication, activity and error budgets |
 | `fill_queue.py` | Strict and price-level queue assumptions with forward-only volume accounting |
+| `fees.py` | Timestamped public maker-fee metadata, event overrides and offline availability checks |
 | `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
 | `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
 | `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |

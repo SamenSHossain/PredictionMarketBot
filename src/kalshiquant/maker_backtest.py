@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import timedelta
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal
 import hashlib
 from pathlib import Path
 
 from kalshiquant.capture import CaptureError, normalize_trade, read_capture
 from kalshiquant.fill_queue import FillQueue, QUEUE_MODELS
+from kalshiquant.fees import rounded_cash_change
 from kalshiquant.market_data import normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
 from kalshiquant.models import ModelError, timestamp
@@ -53,8 +54,7 @@ class SimulationPolicy:
 def fill_fee(price, quantity, quotes: QuotePolicy, policy: SimulationPolicy):
     cost = price * quantity
     raw = quotes.maker_fee_rate * quotes.fee_multiplier * quantity * price * (1 - price)
-    # Conservative per-fill cash debit, without fee accumulator rebates.
-    return ((cost + raw) / policy.fee_rounding).to_integral_value(rounding=ROUND_CEILING) * policy.fee_rounding - cost
+    return rounded_cash_change(-cost, raw, policy.fee_rounding)["fee"]
 
 
 def backtest_maker(path: Path, quotes: QuotePolicy | None = None,

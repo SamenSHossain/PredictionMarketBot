@@ -23,6 +23,7 @@ from kalshiquant.market_maker import QuotePolicy, plan_quotes, wire
 from kalshiquant.capture import CaptureError, collect_production
 from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
 from kalshiquant.experiments import ExperimentError, compare_captures, load_experiment, run_experiment, validate_config
+from kalshiquant.fees import FeeError
 
 
 def main() -> int:
@@ -57,6 +58,7 @@ def main() -> int:
     comparison = commands.add_parser("research-compare", help="Compare strategies and stresses on saved captures offline.")
     comparison.add_argument("paths", type=Path, nargs="+")
     comparison.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
+    comparison.add_argument("--fees", type=Path, help="Previously recorded public fee metadata; requires recorded fee mode.")
     comparison.add_argument("--output-dir", type=Path, required=True, help="New directory for JSON, CSV and Markdown reports.")
     for option, default in (("bankroll", "100"), ("latency", "1"), ("queue-multiplier", "1"),
                             ("fee-rounding", "0.0001"), ("max-gross-contracts", "10")):
@@ -133,7 +135,7 @@ def main() -> int:
                 result = replay_recording(args.path)
             elif args.command == "research-compare":
                 config = load_experiment(args.config)
-                result = compare_captures(args.paths, config, args.output_dir)
+                result = compare_captures(args.paths, config, args.output_dir, fee_records=args.fees)
             elif args.command == "backtest-maker":
                 simulation = SimulationPolicy(
                     queue_model=args.queue_model,
@@ -159,7 +161,7 @@ def main() -> int:
                 with args.output.open("x", encoding="utf-8") as handle:
                     handle.write(rendered + "\n")
             print(rendered)
-        except (RecordingError, CaptureError, ExperimentError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
+        except (RecordingError, CaptureError, ExperimentError, FeeError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
             parser.exit(1, f"Offline research failed: {exc}\n")
         return 0
 
@@ -181,7 +183,7 @@ def main() -> int:
             return 0 if result["complete"] and not result["capture_errors"] else 1
         except KeyboardInterrupt:
             return 130
-        except (ExperimentError, CaptureError, ConfigError, MarketDataError, ModelError, OSError) as exc:
+        except (ExperimentError, FeeError, CaptureError, ConfigError, MarketDataError, ModelError, OSError) as exc:
             parser.exit(1, f"Research experiment failed: {exc}\n")
 
     if args.command == "collect-live":

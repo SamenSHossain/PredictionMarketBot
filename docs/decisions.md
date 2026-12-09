@@ -320,3 +320,18 @@ the prior book response. Their quote/cancel state is ambiguous, and replaying th
 after that decision can reverse exposure timestamps. Count exclusions explicitly
 and fail the clean-data screen. This sacrifices observations and may omit adverse
 fills; it does not establish a conservative lower bound on strategy losses.
+
+## ADR-025 — Explicit recorded fees with availability checks
+
+Accepted 2026-12-09. Add optional recorded-fee experiments that resolve market to
+event to series using public metadata. Respect paired event overrides and preserve
+raw responses before recording. Recognize published quadratic maker-fee categories;
+reject flat/unknown/partial configurations. Require fee records to be available before
+the evaluated period and fresh through its end. Pricing and accounting use the same
+rate/multiplier, with experiment stresses applied afterward. Hash the fee file and
+record provenance. Preserve assumed mode for old captures without earlier metadata.
+
+The model rounds the trade fee to six decimals, then rounds the cash debit to the
+configured balance precision. It still omits accumulator refunds, scheduled changes
+and venue-specific exceptions outside the captured metadata. Revisit against actual
+demo fill ledgers before claiming exact billing or enabling funded execution.

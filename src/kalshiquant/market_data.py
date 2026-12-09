@@ -131,6 +131,29 @@ class MarketDataClient:
             raise MarketDataError("Invalid recent trade page")
         return rows
 
+    def fee_metadata(self, ticker: str) -> dict:
+        """Read current market/event/series relationships and fee overrides."""
+        market = self._get("/markets/" + quote(ticker, safe="")).get("market")
+        if not isinstance(market, dict) or market.get("ticker") != ticker:
+            raise MarketDataError("Fee metadata market does not match its requested ticker")
+        event_ticker = market.get("event_ticker")
+        if not isinstance(event_ticker, str) or not event_ticker:
+            raise MarketDataError("Fee metadata requires an event ticker")
+        event_response = self._get("/events/" + quote(event_ticker, safe=""), {"exclude_markets": "true"})
+        event = event_response.get("event")
+        if not isinstance(event, dict) or event.get("event_ticker") != event_ticker:
+            raise MarketDataError("Fee metadata event identity does not match")
+        series_ticker = event.get("series_ticker")
+        if not isinstance(series_ticker, str) or not series_ticker:
+            raise MarketDataError("Fee metadata requires a series ticker")
+        series_response = self._get("/series/" + quote(series_ticker, safe=""))
+        series = series_response.get("series")
+        if not isinstance(series, dict) or series.get("ticker") != series_ticker:
+            raise MarketDataError("Fee metadata series identity does not match")
+        return {"ticker": ticker, "source_url": self.base_url,
+                "observed_at": datetime.now(timezone.utc).isoformat(), "market": market,
+                "event_response": event_response, "series_response": series_response}
+
 
 def normalize_orderbook(payload: dict) -> dict[str, str | None]:
     """Derive YES prices using exact decimals; missing sides stay unknown."""

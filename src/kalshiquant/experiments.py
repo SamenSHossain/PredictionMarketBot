@@ -17,6 +17,7 @@ from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
 from kalshiquant.market_data import MarketDataClient, MarketDataError, normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, wire
 from kalshiquant.models import ModelError, decimal_value, timestamp
+from kalshiquant.fees import FeeError, load_fee_records, select_fee_record
 from kalshiquant.research_quotes import STRATEGIES
 
 
@@ -40,8 +41,13 @@ def validate_config(config: dict) -> dict:
     """Strict config schema; validate before creating artifacts or making requests."""
     try:
         required = {"schema_version", "collection", "evaluation_fraction", "evidence", "profiles", "stresses"}
-        if not isinstance(config, dict) or set(config) != required or type(config["schema_version"]) is not int or config["schema_version"] != 1:
+        if (not isinstance(config, dict) or not required <= set(config) or set(config) - required - {"fees"}
+                or type(config["schema_version"]) is not int or config["schema_version"] != 1):
             raise ExperimentError("Invalid experiment schema")
+        fee_options = config.get("fees", {"mode": "assumed", "max_age_seconds": 86400})
+        if (set(fee_options) != {"mode", "max_age_seconds"} or fee_options["mode"] not in {"assumed", "recorded"}
+                or type(fee_options["max_age_seconds"]) is not int or not 1 <= fee_options["max_age_seconds"] <= 604800):
+            raise ExperimentError("Invalid fee source or metadata age")
         collection = config["collection"]
         if set(collection) != {"markets", "samples", "interval_seconds", "candidate_limit", "min_seconds_to_close"}:
             raise ExperimentError("Invalid collection fields")
@@ -70,7 +76,9 @@ def validate_config(config: dict) -> dict:
             names = set()
             for row in rows:
                 expected = {"name", "strategy", "quotes"} if kind == "profiles" else {"name", "simulation", "fee_multiplier"}
-                if set(row) != expected or not isinstance(row["name"], str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", row["name"]):
+                optional = set() if kind == "profiles" else {"maker_fee_rate_floor"}
+                if (not expected <= set(row) or set(row) - expected - optional or not isinstance(row["name"], str)
+                        or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", row["name"])):
                     raise ExperimentError("Invalid experiment case fields or name")
                 if row["name"] in names:
                     raise ExperimentError("Duplicate experiment case name")
@@ -84,6 +92,9 @@ def validate_config(config: dict) -> dict:
                     multiplier = decimal_value(row["fee_multiplier"], "fee_multiplier")
                     if not 1 <= multiplier <= 10:
                         raise ExperimentError("Fee stress multiplier must be between 1 and 10")
+                    floor = decimal_value(row.get("maker_fee_rate_floor", "0"), "maker_fee_rate_floor")
+                    if not 0 <= floor <= 1:
+                        raise ExperimentError("Maker fee rate floor must be between zero and one")
         # Validate cross-products too; individually valid multipliers can exceed quote bounds.
         for profile in config["profiles"]:
             quote = _policy(QuotePolicy, profile["quotes"])
@@ -106,7 +117,7 @@ def load_experiment(path: Path) -> dict:
 def implementation_hash() -> str:
     digest = hashlib.sha256()
     root = Path(__file__).parent
-    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py'):
+    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py'):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -176,10 +187,15 @@ def discover_markets(client: MarketDataClient, config: dict) -> dict:
             "limitation": "Selection uses one recent public trade page, not all markets or a representative sample."}
 
 
-def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prospective: bool = False) -> dict:
+def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prospective: bool = False,
+                     fee_records: Path | None = None) -> dict:
     validate_config(config)
     if not 1 <= len(paths) <= 20 or len({p.resolve() for p in paths}) != len(paths):
         raise ExperimentError("Provide one to twenty unique captures")
+    fee_options = config.get("fees", {"mode": "assumed", "max_age_seconds": 86400})
+    if (fee_options["mode"] == "recorded") != (fee_records is not None):
+        raise ExperimentError("Recorded fee mode requires --fees; assumed mode must not supply a fee file")
+    recorded_fees, fee_hash = load_fee_records(fee_records) if fee_records else ({}, None)
     output_dir.mkdir(parents=True, exist_ok=False)
     _write_json(output_dir / "config.json", config)
     implementation = implementation_hash()
@@ -206,13 +222,25 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                    "evaluation_frames": frame_count - split,
                    "partitions": [{"name": name, "start": first, "end": last} for name, first, last in partitions]}
         datasets.append(dataset)
+        fee_record = (select_fee_record(recorded_fees, ticker, first_at, last_at, fee_options["max_age_seconds"])
+                      if fee_records else None)
+        fee_source = ({"mode": "recorded", "records_sha256": fee_hash, "fee_type": fee_record.fee_type,
+                       "observed_at": fee_record.observed_at.isoformat(), "event_override": fee_record.event_override,
+                       "recorded_maker_rate": str(fee_record.rate), "recorded_multiplier": str(fee_record.multiplier),
+                       "assumption": "Public metadata held constant for this period; scheduled changes and rebates are not modeled."}
+                      if fee_record else {"mode": "assumed"})
         for partition, first, last in partitions:
             for profile in config["profiles"]:
                 for stress in config["stresses"]:
                     quote = _policy(QuotePolicy, profile["quotes"])
+                    if fee_record:
+                        quote = replace(quote, maker_fee_rate=fee_record.rate, fee_multiplier=fee_record.multiplier)
+                    quote = replace(quote, maker_fee_rate=max(quote.maker_fee_rate, Decimal(stress.get("maker_fee_rate_floor", "0"))))
                     quote = replace(quote, fee_multiplier=quote.fee_multiplier * Decimal(stress["fee_multiplier"]))
                     simulation = _policy(SimulationPolicy, stress["simulation"])
                     report = backtest_maker(path, quote, simulation, strategy=profile["strategy"], start_frame=first, end_frame=last)
+                    report["fee_source"] = {**fee_source, "stress_rate_floor": stress.get("maker_fee_rate_floor", "0"),
+                                            "stress_multiplier": stress["fee_multiplier"]}
                     if "sha256" in dataset and dataset["sha256"] != report["input_sha256"]:
                         raise ExperimentError("A capture changed during comparison; rerun using immutable inputs")
                     dataset["sha256"] = report["input_sha256"]
@@ -238,6 +266,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                                "mean_markout_after_fees", "failed_frames", "gaps_skipped")
                     rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
                                  "profile": profile["name"], "stress": stress["name"],
+                                 "fee_mode": fee_source["mode"],
                                  **{key: report[key] for key in metrics}, "markout_coverage": str(coverage),
                                  "evidence": "insufficient" if reasons else "simulation_thresholds_met",
                                  "reasons": ";".join(reasons), "report": filename})
@@ -247,6 +276,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
     if not rows:
         raise ExperimentError("No captures have enough frames to compare; inspect excluded-captures.json")
     result = {"schema_version": 1, "implementation_sha256": implementation, "config": config,
+              "fee_records_sha256": fee_hash,
               "settings_fixed_before_capture": prospective, "datasets": datasets, "excluded_datasets": excluded,
               "comparisons": rows,
               "interpretation": "No strategy is selected automatically. Thresholds are screening rules, not statistical proof or trading approval.",
@@ -286,6 +316,12 @@ def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | N
         if len(selection["selected"]) < config["collection"]["markets"]:
             raise ExperimentError("Not enough eligible active markets; inspect selection.json or use existing captures")
         tickers = [market["ticker"] for market in selection["selected"]]
+        fee_path = None
+        if config.get("fees", {}).get("mode") == "recorded":
+            fee_path = run_dir / "fee-records.json"
+            records = [client.fee_metadata(ticker) for ticker in tickers]
+            _write_json(fee_path, {"schema_version": 1, "records": records})
+            load_fee_records(fee_path)
         if progress:
             progress({"run_dir": str(run_dir), "tickers": tickers, "stage": "collecting"})
         collection = collect_markets(tickers, run_dir, samples=config["collection"]["samples"],
@@ -296,11 +332,12 @@ def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | N
             raise KeyboardInterrupt
         if implementation_hash() != implementation:
             raise ExperimentError("Research code changed after the plan was saved; compare captures as retrospective research")
-        result = compare_captures([Path(c["path"]) for c in captures], config, run_dir / "reports", prospective=True)
+        result = compare_captures([Path(c["path"]) for c in captures], config, run_dir / "reports", prospective=True,
+                                  fee_records=fee_path)
         result.update({"run_dir": str(run_dir), "capture_errors": sum(c["failed"] for c in captures), "complete": all(c["complete"] for c in captures)})
         _write_json(run_dir / "status.json", {"status": "completed", **result})
         return result
-    except (ExperimentError, CaptureError, MarketDataError, ModelError, OSError, KeyboardInterrupt) as exc:
+    except (ExperimentError, FeeError, CaptureError, MarketDataError, ModelError, OSError, KeyboardInterrupt) as exc:
         _write_json(run_dir / "status.json", {"status": "failed", "captures": captures,
                                            "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__})
         if isinstance(exc, KeyboardInterrupt):
