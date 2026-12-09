@@ -48,6 +48,7 @@ def main() -> int:
     backtest.add_argument("path", type=Path)
     backtest.add_argument("--output", type=Path)
     backtest.add_argument("--strategy", choices=["adaptive", "fixed", "join", "cash"], default="adaptive")
+    backtest.add_argument("--queue-model", choices=["strict", "price_levels"], default="strict")
     research = commands.add_parser("research-run", help="Discover active real markets, record public data, and compare strategies without credentials.")
     research.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
     research.add_argument("--samples", type=int, help="Override the bounded sample count per market.")
@@ -131,6 +132,7 @@ def main() -> int:
                 result = compare_captures(args.paths, config, args.output_dir)
             elif args.command == "backtest-maker":
                 simulation = SimulationPolicy(
+                    queue_model=args.queue_model,
                     bankroll=decimal_value(args.bankroll, "bankroll"),
                     latency_seconds=decimal_value(args.latency, "latency"),
                     queue_multiplier=decimal_value(args.queue_multiplier, "queue_multiplier"),

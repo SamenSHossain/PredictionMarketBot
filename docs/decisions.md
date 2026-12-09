@@ -291,3 +291,17 @@ Validation update 2026-12-09: the bounded live follow-up completed thirty frames
 each of two markets, recording 551 trades with no request errors or late exclusions.
 All sixty comparisons completed; none met the evidence screen. The local suite passes
 136 tests. See [the research note](research-2026-12-09.md) for the local artifact path.
+
+## ADR-023 — Compare queue assumptions and bound markout timing
+
+Accepted 2026-12-09. Retain the original strict queue as default and add a price-level
+alternative that debits a known better level only when a trade prints at that exact
+price. A later print reaching our bid clears remaining ahead volume before filling.
+Use complementary outcome prices for NO. Never credit cancellations or future books.
+Expose both assumptions in tracked queue experiments rather than claiming either
+reconstructs the exchange queue. Reports identify simulation version 2.
+
+Ten-second post-fill marks must arrive within five additional seconds and cannot
+cross recorded gaps. Missing/late/gap-affected marks stay null with explicit counts.
+Costs: fewer usable marks, continued unknown order arrivals, and sensitivity to
+sampling. Revisit with event-level data and independently measured latency.

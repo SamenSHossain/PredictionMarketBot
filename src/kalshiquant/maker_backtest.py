@@ -9,6 +9,7 @@ import hashlib
 from pathlib import Path
 
 from kalshiquant.capture import CaptureError, normalize_trade, read_capture
+from kalshiquant.fill_queue import FillQueue, QUEUE_MODELS
 from kalshiquant.market_data import normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
 from kalshiquant.models import ModelError, timestamp
@@ -20,6 +21,7 @@ ZERO = Decimal("0")
 
 @dataclass(frozen=True)
 class SimulationPolicy:
+    queue_model: str = "strict"
     bankroll: Decimal = Decimal("100")
     latency_seconds: Decimal = Decimal("1")
     queue_multiplier: Decimal = Decimal("1")
@@ -28,17 +30,22 @@ class SimulationPolicy:
     quote_ttl_seconds: int = 30
     max_observation_gap_seconds: int = 30
     markout_seconds: int = 10
+    max_markout_delay_seconds: int = 5
 
     def __post_init__(self):
+        if not isinstance(self.queue_model, str) or self.queue_model not in QUEUE_MODELS:
+            raise ModelError("Queue model must be strict or price_levels")
         values = (self.bankroll, self.latency_seconds, self.queue_multiplier,
                   self.fee_rounding, self.max_gross_contracts)
         if any(not isinstance(v, Decimal) or not v.is_finite() for v in values):
             raise ModelError("Simulation parameters must be finite decimals")
         if not (0 < self.bankroll <= 1000000 and 0 <= self.latency_seconds <= 30
                 and 1 <= self.queue_multiplier <= 100 and 0 < self.fee_rounding <= 1
-                and 0 < self.max_gross_contracts <= 10000):
+                and 0 < self.max_gross_contracts <= 10000
+                ):
             raise ModelError("Simulation bankroll, latency, queue, fee or gross limit is out of range")
-        for value in (self.quote_ttl_seconds, self.max_observation_gap_seconds, self.markout_seconds):
+        for value in (self.quote_ttl_seconds, self.max_observation_gap_seconds, self.markout_seconds,
+                      self.max_markout_delay_seconds):
             if type(value) is not int or not 1 <= value <= 300:
                 raise ModelError("Simulation time limits must be whole seconds between 1 and 300")
 
@@ -67,13 +74,18 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     previous_observed = first_observed = last_snapshot = start = footer = None
     gap_pending = False
     total_fees = ZERO
-    trade_filters = dict.fromkeys(("data_gap", "no_quote", "latency", "expired", "price_not_reached", "queue_only", "fills"), 0)
+    trade_filters = dict.fromkeys(("data_gap", "response_overlap", "no_quote", "latency", "expired", "price_not_reached",
+                                  "better_price_queue", "queue_only", "fills"), 0)
     queue_consumed = ZERO
     evaluated_frames = 0
     equity_curve = []
     peak_equity = policy.bankroll
     max_drawdown = max_inventory = ZERO
     digest = hashlib.sha256()
+    def invalidate_markouts():
+        for fill in fills:
+            if fill["markout_status"] == "pending":
+                fill["markout_status"] = "data_gap"
 
     for event in read_capture(path, digest=digest):
         kind = event["type"]
@@ -86,6 +98,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         if kind == "frame_error":
             if frames >= start_frame and (end_frame is None or frames < end_frame):
                 errors += 1
+                invalidate_markouts()
             active.clear()
             state = QuoteState()
             gap_pending = True
@@ -124,6 +137,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
               (now - previous_observed).total_seconds() > policy.max_observation_gap_seconds)
         if gap:
             gaps += 1
+            invalidate_markouts()
             active.clear()
             state = QuoteState()
         trade_count += len(trades)
@@ -133,6 +147,11 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         else:
             for trade in trades:
                 executed = timestamp(trade["executed_at"])
+                # A print from inside the preceding HTTP read is delivered only
+                # after that book's decision. Its quote/cancel state is ambiguous.
+                if previous_observed is not None and executed <= previous_observed:
+                    trade_filters["response_overlap"] += 1
+                    continue
                 side = "yes" if trade["taker_outcome_side"] == "no" else "no"
                 order = active.get(side)
                 if not order:
@@ -145,14 +164,14 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                     trade_filters["expired"] += 1
                     continue
                 trade_price = Decimal(trade["yes_price"])
-                if side == "yes" and trade_price > order["yes_price"] or side == "no" and trade_price < order["yes_price"]:
-                    trade_filters["price_not_reached"] += 1
-                    continue
                 volume = Decimal(trade["quantity"])
-                ahead = min(volume, order["queue_ahead"])
-                order["queue_ahead"] -= ahead
+                outcome_price = trade_price if side == "yes" else 1 - trade_price
+                ahead, available = order["queue"].consume(outcome_price, volume)
                 queue_consumed += ahead
-                quantity = min(order["remaining"], volume - ahead)
+                if outcome_price > order["price"]:
+                    trade_filters["better_price_queue" if ahead > 0 else "price_not_reached"] += 1
+                    continue
+                quantity = min(order["remaining"], available)
                 if quantity <= 0:
                     trade_filters["queue_only"] += 1
                     continue
@@ -168,7 +187,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                 order["remaining"] -= quantity
                 fills.append({"trade_id": trade["trade_id"], "side": side, "quantity": quantity,
                               "price": order["price"], "yes_price": order["yes_price"], "fee": fee,
-                              "executed_at": executed.isoformat(), "markout_per_contract": None})
+                              "executed_at": executed.isoformat(), "markout_per_contract": None,
+                              "markout_status": "pending"})
                 if order["remaining"] == 0:
                     del active[side]
 
@@ -176,17 +196,22 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         midpoint = ((Decimal(normalized["yes_bid"]) + Decimal(normalized["yes_ask"])) / 2
                     if normalized["yes_bid"] is not None and normalized["yes_ask"] is not None
                     and Decimal(normalized["yes_bid"]) < Decimal(normalized["yes_ask"]) else None)
-        if midpoint is not None:
-            equity = cash + held["yes"] * midpoint + held["no"] * (1 - midpoint)
+        equity = cash + held["yes"] * midpoint + held["no"] * (1 - midpoint) if midpoint is not None else None
+        if equity is not None:
             peak_equity = max(peak_equity, equity)
             max_drawdown = max(max_drawdown, peak_equity - equity)
             equity_curve.append({"observed_at": now.isoformat(), "equity": equity,
                                  "cash": cash, "net_inventory": held["yes"] - held["no"]})
+        if midpoint is not None:
             for fill in fills:
-                if (fill["markout_per_contract"] is None and
-                        now >= timestamp(fill["executed_at"]) + timedelta(seconds=policy.markout_seconds)):
+                due = timestamp(fill["executed_at"]) + timedelta(seconds=policy.markout_seconds)
+                if fill["markout_status"] == "pending" and now >= due:
+                    if (now - due).total_seconds() > policy.max_markout_delay_seconds:
+                        fill["markout_status"] = "missed_window"
+                        continue
                     value = midpoint if fill["side"] == "yes" else 1 - midpoint
                     fill["markout_per_contract"] = value - fill["price"] - fill["fee"] / fill["quantity"]
+                    fill["markout_status"] = "observed"
                     fill["markout_observed_at"] = now.isoformat()
 
         inventory = held["yes"] - held["no"]
@@ -219,12 +244,12 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                 decisions["cash_limit"] = decisions.get("cash_limit", 0) + 1
                 continue
             levels = snapshot["orderbook_response"]["orderbook_fp"][side + "_dollars"]
-            queue = sum((Decimal(q) for p, q in levels if Decimal(p) >= leg["price"]), ZERO)
-            queue = ((queue * policy.queue_multiplier) / Decimal("0.01")).to_integral_value(rounding=ROUND_CEILING) * Decimal("0.01")
-            active[side] = {**leg, "remaining": quantity, "queue_ahead": queue,
+            queue = FillQueue.from_book(levels, leg["price"], policy.queue_multiplier, policy.queue_model)
+            expires_at = now + timedelta(seconds=policy.quote_ttl_seconds)
+            active[side] = {**leg, "remaining": quantity, "queue": queue,
                             "fee_reserve": fee_reserve,
                             "activates_at": now + timedelta(seconds=float(policy.latency_seconds)),
-                            "expires_at": now + timedelta(seconds=policy.quote_ttl_seconds)}
+                            "expires_at": expires_at}
         previous_observed, last_snapshot, gap_pending = now, snapshot, False
 
     if not evaluated_frames:
@@ -235,7 +260,9 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     equity = cash + held["yes"] * mid + held["no"] * (1 - mid) if mid is not None else None
     marked = [f for f in fills if f["markout_per_contract"] is not None]
     marked_quantity = sum((f["quantity"] for f in marked), ZERO)
-    return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v1", "ticker": start["ticker"],
+    missing_markouts = {reason: sum(f["markout_status"] == reason for f in fills)
+                        for reason in ("pending", "data_gap", "missed_window")}
+    return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v2", "ticker": start["ticker"],
                  "strategy": strategy, "frame_range": {"start": start_frame, "end": end_frame},
                  "performance_evidence": "insufficient_no_fills" if not fills else "simulation_only",
                  "input_path": str(path), "input_sha256": digest.hexdigest(), "capture_complete": footer["complete"],
@@ -254,10 +281,12 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                  "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,
                  "mean_markout_after_fees": sum((f["markout_per_contract"] * f["quantity"] for f in marked), ZERO) / marked_quantity if marked_quantity else None,
                  "markout_contracts": marked_quantity, "fills": fills,
+                 "missing_markouts": missing_markouts,
                  "limitations": ["Simulated fills and P&L, not actual executions or evidence of profitability.",
                                  "REST books are not atomic with trades; missing events and cancel races can bias results.",
-                                 "Queue includes displayed better/equal prices; only eligible prints reduce it. Cancellations give no credit.",
+                                 "Queue model is explicit: strict or matching price levels. Neither gives cancellation credit.",
                                  "New competing orders during latency are unknown. Queue assumptions are not guaranteed lower bounds.",
                                  "Gaps cancel simulated quotes and skip trades through the recovery book; this can omit adverse fills.",
+                                 "Prints overlapping the preceding book response are excluded; their quote/cancel state is unknown.",
                                  "No liquidation, rebates, fee accumulator refunds or settlement labels; holdings remain fully funded.",
                                  "Fee rate is a configurable assumption; verify series-specific fees before interpreting results."]})

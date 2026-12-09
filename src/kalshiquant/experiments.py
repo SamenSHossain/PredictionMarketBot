@@ -106,7 +106,7 @@ def load_experiment(path: Path) -> dict:
 def implementation_hash() -> str:
     digest = hashlib.sha256()
     root = Path(__file__).parent
-    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py'):
+    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py'):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -228,7 +228,8 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                     if report["fill_count"] < thresholds["min_fills"]: reasons.append("too_few_fills")
                     if coverage < Decimal(thresholds["min_markout_coverage"]): reasons.append("insufficient_markouts")
                     if not report["capture_complete"]: reasons.append("incomplete_capture")
-                    if report["failed_frames"] or report["gaps_skipped"] or report["late_trades_excluded"]:
+                    if (report["failed_frames"] or report["gaps_skipped"] or report["late_trades_excluded"]
+                            or report["trade_filters"]["response_overlap"]):
                         reasons.append("data_quality_issues")
                     if profile["strategy"] == "cash": reasons = ["cash_control"]
                     metrics = ("frames", "duration_seconds", "public_trades", "fill_count", "contracts_filled", "fees",
