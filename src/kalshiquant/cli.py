@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import sys
 
 from kalshiquant.config import ConfigError, Settings, load_env_file
 from kalshiquant.logging import configure_logging
@@ -19,6 +20,8 @@ from kalshiquant.strategy import ResearchPolicy
 from kalshiquant.demo_api import ExecutionError
 from kalshiquant.execution import DemoExecutor, stop_execution
 from kalshiquant.market_maker import QuotePolicy, plan_quotes, wire
+from kalshiquant.capture import CaptureError, collect_production
+from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
 
 
 def main() -> int:
@@ -35,6 +38,17 @@ def main() -> int:
     recorder.add_argument("ticker")
     recorder.add_argument("--samples", type=int, default=10)
     recorder.add_argument("--interval", type=float, default=5, help="Minimum seconds between completed attempts (1–3600).")
+    capture = commands.add_parser("collect-live", help="Capture real public books and trades without an API key or orders.")
+    capture.add_argument("ticker")
+    capture.add_argument("--samples", type=int, default=30)
+    capture.add_argument("--interval", type=float, default=2)
+    capture.add_argument("--data-dir", type=Path)
+    backtest = commands.add_parser("backtest-maker", help="Simulate maker queues and fills from a live capture, entirely offline.")
+    backtest.add_argument("path", type=Path)
+    backtest.add_argument("--output", type=Path)
+    for option, default in (("bankroll", "100"), ("latency", "1"), ("queue-multiplier", "1"),
+                            ("fee-rounding", "0.0001"), ("max-gross-contracts", "10")):
+        backtest.add_argument("--" + option, default=default)
     replay = commands.add_parser("replay", help="Analyze a recording offline; no account or network needed.")
     replay.add_argument("path", type=Path)
     evaluation = commands.add_parser("evaluate", help="Run a cash-limited paper entry simulation offline.")
@@ -76,7 +90,7 @@ def main() -> int:
     maker.add_argument("--max-runtime", type=int, default=120)
     maker.add_argument("--forecasts", type=Path)
     maker.add_argument("--state-dir", type=Path)
-    for command in (preview, maker):
+    for command in (preview, maker, backtest):
         for option, default in (("half-spread", "0.03"), ("min-edge", "0.01"), ("inventory-skew", "0.01"),
                                 ("max-inventory", "2"), ("maker-fee-rate", "0.0175"), ("fee-multiplier", "1")):
             command.add_argument("--" + option, default=default)
@@ -97,10 +111,18 @@ def main() -> int:
         return 0
 
     # Offline analysis must not depend on current API credentials or .env state.
-    if args.command in {"replay", "evaluate", "quote-plan"}:
+    if args.command in {"replay", "evaluate", "quote-plan", "backtest-maker"}:
         try:
             if args.command == "replay":
                 result = replay_recording(args.path)
+            elif args.command == "backtest-maker":
+                simulation = SimulationPolicy(
+                    bankroll=decimal_value(args.bankroll, "bankroll"),
+                    latency_seconds=decimal_value(args.latency, "latency"),
+                    queue_multiplier=decimal_value(args.queue_multiplier, "queue_multiplier"),
+                    fee_rounding=decimal_value(args.fee_rounding, "fee_rounding"),
+                    max_gross_contracts=decimal_value(args.max_gross_contracts, "max_gross_contracts"))
+                result = backtest_maker(args.path, quote_policy(), simulation)
             elif args.command == "quote-plan":
                 snapshot = json.loads(args.path.read_text(encoding="utf-8"))
                 plan, state = plan_quotes(snapshot, decimal_value(args.inventory, "inventory"), quote_policy())
@@ -113,13 +135,26 @@ def main() -> int:
                                         max_execution_gap_seconds=args.max_execution_gap)
                 result = evaluate_recording(args.path, args.forecasts, policy)
             rendered = json.dumps(result, indent=2, allow_nan=False)
-            if args.command == "evaluate" and args.output:
+            if args.command in {"evaluate", "backtest-maker"} and args.output:
                 with args.output.open("x", encoding="utf-8") as handle:
                     handle.write(rendered + "\n")
             print(rendered)
-        except (RecordingError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
+        except (RecordingError, CaptureError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
             parser.exit(1, f"Offline research failed: {exc}\n")
         return 0
+
+    if args.command == "collect-live":
+        try:
+            # Only literal local config for trust roots and storage. Demo key and
+            # environment selection never enter this explicitly public GET path.
+            load_env_file()
+            directory = args.data_dir or Path(os.environ.get("KQ_DATA_DIR", "data")).expanduser()
+            result = collect_production(args.ticker, directory, samples=args.samples, interval=args.interval,
+                                        progress=lambda status: print(json.dumps(status), file=sys.stderr, flush=True))
+            print(json.dumps(result, indent=2))
+            return 130 if result["reason"] == "interrupted" else 0 if result["complete"] and not result["failed"] else 1
+        except (ConfigError, CaptureError, MarketDataError, OSError) as exc:
+            parser.exit(1, f"Public capture failed: {exc}\n")
 
     try:
         load_env_file()

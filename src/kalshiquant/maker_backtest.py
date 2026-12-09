@@ -1,0 +1,240 @@
+"""Offline maker simulation with explicit queues, latency, cash and data gaps."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from decimal import Decimal, ROUND_CEILING
+import hashlib
+from pathlib import Path
+
+from kalshiquant.capture import CaptureError, normalize_trade, read_capture
+from kalshiquant.market_data import normalize_orderbook
+from kalshiquant.market_maker import QuotePolicy, QuoteState, plan_quotes, wire
+from kalshiquant.models import ModelError, timestamp
+
+
+ZERO = Decimal("0")
+
+
+@dataclass(frozen=True)
+class SimulationPolicy:
+    bankroll: Decimal = Decimal("100")
+    latency_seconds: Decimal = Decimal("1")
+    queue_multiplier: Decimal = Decimal("1")
+    fee_rounding: Decimal = Decimal("0.0001")
+    max_gross_contracts: Decimal = Decimal("10")
+    quote_ttl_seconds: int = 30
+    max_observation_gap_seconds: int = 30
+    markout_seconds: int = 10
+
+    def __post_init__(self):
+        values = (self.bankroll, self.latency_seconds, self.queue_multiplier,
+                  self.fee_rounding, self.max_gross_contracts)
+        if any(not isinstance(v, Decimal) or not v.is_finite() for v in values):
+            raise ModelError("Simulation parameters must be finite decimals")
+        if not (0 < self.bankroll <= 1000000 and 0 <= self.latency_seconds <= 30
+                and 1 <= self.queue_multiplier <= 100 and 0 < self.fee_rounding <= 1
+                and 0 < self.max_gross_contracts <= 10000):
+            raise ModelError("Simulation bankroll, latency, queue, fee or gross limit is out of range")
+        for value in (self.quote_ttl_seconds, self.max_observation_gap_seconds, self.markout_seconds):
+            if type(value) is not int or not 1 <= value <= 300:
+                raise ModelError("Simulation time limits must be whole seconds between 1 and 300")
+
+
+def fill_fee(price, quantity, quotes: QuotePolicy, policy: SimulationPolicy):
+    cost = price * quantity
+    raw = quotes.maker_fee_rate * quotes.fee_multiplier * quantity * price * (1 - price)
+    # Conservative per-fill cash debit, without fee accumulator rebates.
+    return ((cost + raw) / policy.fee_rounding).to_integral_value(rounding=ROUND_CEILING) * policy.fee_rounding - cost
+
+
+def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
+                   policy: SimulationPolicy | None = None) -> dict:
+    quotes, policy = quotes or QuotePolicy(), policy or SimulationPolicy()
+    cash = policy.bankroll
+    held = {"yes": ZERO, "no": ZERO}
+    active, seen, fills, decisions = {}, {}, [], {}
+    state = QuoteState()
+    frames = errors = gaps = late = trade_count = replacements = expired = 0
+    previous_observed = first_observed = last_snapshot = start = footer = None
+    gap_pending = False
+    total_fees = ZERO
+    trade_filters = dict.fromkeys(("data_gap", "no_quote", "latency", "expired", "price_not_reached", "queue_only", "fills"), 0)
+    queue_consumed = ZERO
+
+    for event in read_capture(path):
+        kind = event["type"]
+        if kind == "capture_start":
+            start = event
+            continue
+        if kind == "capture_end":
+            footer = event["summary"]
+            continue
+        if kind == "frame_error":
+            errors += 1
+            active.clear()
+            state = QuoteState()
+            gap_pending = True
+            continue
+
+        snapshot = event["snapshot"]
+        now = timestamp(snapshot["observed_at"])
+        window_start, window_end = timestamp(event["trade_window_start"]), timestamp(event["trade_window_end"])
+        frames += 1
+        first_observed = first_observed or now
+        late_count = event["late_trades_excluded"]
+        if type(late_count) is not int or late_count < 0:
+            raise CaptureError("Invalid excluded-trade count")
+        late += late_count
+        gap = gap_pending or (previous_observed is not None and
+                             (now - previous_observed).total_seconds() > policy.max_observation_gap_seconds)
+        if gap:
+            gaps += 1
+            active.clear()
+            state = QuoteState()
+
+        trades = []
+        for raw in event["trades"]:
+            trade = normalize_trade(raw, start["ticker"])
+            executed = timestamp(trade["executed_at"])
+            if not window_start < executed <= window_end:
+                raise CaptureError("Trade falls outside its recorded time window")
+            identity = trade["trade_id"]
+            if identity in seen:
+                raise CaptureError("Duplicate public trade in capture")
+            seen[identity] = True
+            if len(seen) > 500000:
+                raise CaptureError("Simulation trade-ID memory limit reached")
+            if not trade["is_block_trade"]:
+                trades.append(trade)
+        trades.sort(key=lambda t: (timestamp(t["executed_at"]), t["trade_id"]))
+        trade_count += len(trades)
+
+        if gap:
+            trade_filters["data_gap"] += len(trades)
+        else:
+            for trade in trades:
+                executed = timestamp(trade["executed_at"])
+                side = "yes" if trade["taker_outcome_side"] == "no" else "no"
+                order = active.get(side)
+                if not order:
+                    trade_filters["no_quote"] += 1
+                    continue
+                if executed < order["activates_at"]:
+                    trade_filters["latency"] += 1
+                    continue
+                if executed >= order["expires_at"]:
+                    trade_filters["expired"] += 1
+                    continue
+                trade_price = Decimal(trade["yes_price"])
+                if side == "yes" and trade_price > order["yes_price"] or side == "no" and trade_price < order["yes_price"]:
+                    trade_filters["price_not_reached"] += 1
+                    continue
+                volume = Decimal(trade["quantity"])
+                ahead = min(volume, order["queue_ahead"])
+                order["queue_ahead"] -= ahead
+                queue_consumed += ahead
+                quantity = min(order["remaining"], volume - ahead)
+                if quantity <= 0:
+                    trade_filters["queue_only"] += 1
+                    continue
+                fee = fill_fee(order["price"], quantity, quotes, policy)
+                debit = order["price"] * quantity + fee
+                if debit > cash:
+                    raise ModelError("Simulation cash reservation failed")
+                cash -= debit
+                held[side] += quantity
+                total_fees += fee
+                trade_filters["fills"] += 1
+                order["remaining"] -= quantity
+                fills.append({"trade_id": trade["trade_id"], "side": side, "quantity": quantity,
+                              "price": order["price"], "yes_price": order["yes_price"], "fee": fee,
+                              "executed_at": executed.isoformat(), "markout_per_contract": None})
+                if order["remaining"] == 0:
+                    del active[side]
+
+        normalized = normalize_orderbook(snapshot["orderbook_response"])
+        midpoint = ((Decimal(normalized["yes_bid"]) + Decimal(normalized["yes_ask"])) / 2
+                    if normalized["yes_bid"] is not None and normalized["yes_ask"] is not None
+                    and Decimal(normalized["yes_bid"]) < Decimal(normalized["yes_ask"]) else None)
+        if midpoint is not None:
+            for fill in fills:
+                if (fill["markout_per_contract"] is None and
+                        now >= timestamp(fill["executed_at"]) + timedelta(seconds=policy.markout_seconds)):
+                    value = midpoint if fill["side"] == "yes" else 1 - midpoint
+                    fill["markout_per_contract"] = value - fill["price"] - fill["fee"] / fill["quantity"]
+                    fill["markout_observed_at"] = now.isoformat()
+
+        inventory = held["yes"] - held["no"]
+        plan, state = plan_quotes(snapshot, inventory, quotes, state)
+        decisions[plan["reason"]] = decisions.get(plan["reason"], 0) + 1
+        desired = {leg["side"]: leg for leg in plan["legs"]}
+        for side, order in list(active.items()):
+            leg = desired.get(side)
+            if now >= order["expires_at"]:
+                expired += 1
+                del active[side]
+            elif not leg or leg["price"] != order["price"]:
+                replacements += 1
+                del active[side]
+        for side, leg in desired.items():
+            if side in active:
+                continue
+            quantity = Decimal(leg["quantity"])
+            reserved_quantity = sum((order["remaining"] for order in active.values()), ZERO)
+            reserved_cash = sum((order["remaining"] * order["price"] + order["fee_reserve"]
+                                 for order in active.values()), ZERO)
+            # At most 100 fractional executions per whole contract. Round each
+            # possible fill up; retaining the full reserve after partials is conservative.
+            fee_reserve = (quotes.maker_fee_rate * quotes.fee_multiplier * quantity * leg["price"] * (1 - leg["price"])
+                           + quantity * 100 * policy.fee_rounding)
+            if sum(held.values()) + reserved_quantity + quantity > policy.max_gross_contracts:
+                decisions["gross_limit"] = decisions.get("gross_limit", 0) + 1
+                continue
+            if reserved_cash + leg["price"] * quantity + fee_reserve > cash:
+                decisions["cash_limit"] = decisions.get("cash_limit", 0) + 1
+                continue
+            levels = snapshot["orderbook_response"]["orderbook_fp"][side + "_dollars"]
+            queue = sum((Decimal(q) for p, q in levels if Decimal(p) >= leg["price"]), ZERO)
+            queue = ((queue * policy.queue_multiplier) / Decimal("0.01")).to_integral_value(rounding=ROUND_CEILING) * Decimal("0.01")
+            active[side] = {**leg, "remaining": quantity, "queue_ahead": queue,
+                            "fee_reserve": fee_reserve,
+                            "activates_at": now + timedelta(seconds=float(policy.latency_seconds)),
+                            "expires_at": now + timedelta(seconds=policy.quote_ttl_seconds)}
+        previous_observed, last_snapshot, gap_pending = now, snapshot, False
+
+    if not frames:
+        raise CaptureError("Capture has no successful market frames")
+    final = normalize_orderbook(last_snapshot["orderbook_response"])
+    bid, ask = final["yes_bid"], final["yes_ask"]
+    mid = (Decimal(bid) + Decimal(ask)) / 2 if bid is not None and ask is not None and Decimal(bid) < Decimal(ask) else None
+    equity = cash + held["yes"] * mid + held["no"] * (1 - mid) if mid is not None else None
+    marked = [f for f in fills if f["markout_per_contract"] is not None]
+    marked_quantity = sum((f["quantity"] for f in marked), ZERO)
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v1", "ticker": start["ticker"],
+                 "performance_evidence": "insufficient_no_fills" if not fills else "simulation_only",
+                 "input_path": str(path), "input_sha256": digest.hexdigest(), "capture_complete": footer["complete"],
+                 "quote_policy": asdict(quotes), "simulation_policy": asdict(policy),
+                 "frames": frames, "failed_frames": errors, "gaps_skipped": gaps, "late_trades_excluded": late,
+                 "public_trades": trade_count, "duration_seconds": (previous_observed - first_observed).total_seconds(),
+                 "trade_filters": trade_filters, "queue_contracts_consumed": queue_consumed,
+                 "decisions": decisions, "quotes_replaced": replacements, "quotes_expired": expired,
+                 "fill_count": len(fills), "contracts_filled": sum((f["quantity"] for f in fills), ZERO),
+                 "fees": total_fees, "cash": cash, "holdings": held, "net_yes_inventory": held["yes"] - held["no"],
+                 "midpoint_equity": equity, "simulated_midpoint_pnl": equity - policy.bankroll if equity is not None else None,
+                 "settlement_pnl_if_yes": cash + held["yes"] - policy.bankroll,
+                 "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,
+                 "mean_markout_after_fees": sum((f["markout_per_contract"] * f["quantity"] for f in marked), ZERO) / marked_quantity if marked_quantity else None,
+                 "markout_contracts": marked_quantity, "fills": fills,
+                 "limitations": ["Simulated fills and P&L, not actual executions or evidence of profitability.",
+                                 "REST books are not atomic with trades; missing events and cancel races can bias results.",
+                                 "Queue includes displayed better/equal prices; only eligible prints reduce it. Cancellations give no credit.",
+                                 "New competing orders during latency are unknown. Queue assumptions are not guaranteed lower bounds.",
+                                 "Gaps cancel simulated quotes and skip trades through the recovery book; this can omit adverse fills.",
+                                 "No liquidation, rebates, fee accumulator refunds or settlement labels; holdings remain fully funded.",
+                                 "Fee rate is a configurable assumption; verify series-specific fees before interpreting results."]})

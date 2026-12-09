@@ -196,3 +196,38 @@ Validation update 2026-12-08: the bounded maker completed three real demo cycles
 submitted a YES bid/ask pair, retained unchanged quotes, canceled both on exit,
 and reconciled flat inventory with unchanged $100 demo cash. No fills occurred.
 The report path and exact quote prices are recorded in [market-making.md](market-making.md).
+
+## ADR-018 — Public production capture without production credentials
+
+Accepted 2026-12-08. Keep authenticated execution demo-only while explicitly capturing
+production books and public trades with a separate GET-only command. This needs no
+new key, deposit, or environment switch. Preserve request-start/book-start/response
+times, raw responses, bounded pagination, ID deduplication, late exclusions, and
+failure events. Never simulate fills using a partial pagination result. Trade windows
+end before the book request, avoiding the use of a subsequently observed book to
+generate earlier quotes. Local timestamps do not make these reads atomic.
+
+Costs: REST latency, publication delays, missed microstructure, repeated metadata,
+and conservative treatment of gaps/late prints. Revisit streaming when longer
+captures show that these omissions prevent useful evaluation. WebSocket production
+authentication can then be introduced as read-only infrastructure, separately from
+the demo execution adapter.
+
+## ADR-019 — Explicit maker queue simulation before funding
+
+Accepted 2026-12-08. Reuse the actual pure quote planner with simulated inventory.
+Activate after one second, expire after 30 seconds, preserve unchanged queues, put
+all displayed better/equal bids ahead, and reduce queues only with correctly directed
+trades reaching our limit. Round multiplied queue estimates upward to .01 contracts.
+Ignore cancellation credit, block trades, pre-activation prints and uncertain gaps.
+Retain fully funded YES/NO holdings with cash and gross-size limits. Assume configurable
+maker fees and round each partial fill debit up to $0.0001 without rebates; the quote
+planner keeps its more conservative cent-rounded estimate. These are research
+assumptions rather than a billing implementation or a guaranteed lower bound on fills.
+
+Reports retain policies, input hash, skip reasons, fill ledger, fees, markouts and
+settlement scenarios. Zero fills explicitly mean insufficient performance evidence.
+Costs: unknown queue arrivals during latency, counterfactual market impact, skipped
+adverse fills in gaps, no collateral netting, no liquidation, and no resolution labels.
+Revisit using longer held-out periods and event-level data; do not tune on the same
+capture then present that capture as independent evidence.

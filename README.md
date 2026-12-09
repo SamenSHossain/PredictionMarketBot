@@ -19,6 +19,22 @@ The first **two-sided demo market maker** is also implemented: inventory-aware q
 fee/movement-aware spreads, a bounded runner, quote replacement, and automatic cleanup.
 Learn the algorithm and run the example in [market-making.md](docs/market-making.md).
 
+**Real-data paper testing is now available without another key or deposit.**
+`collect-live` reads public production books and trades; `backtest-maker` runs the
+same quoting algorithm offline with queue, latency, fees, and cash assumptions.
+Demo remains the place to test actual order placement.
+
+```bash
+.venv/bin/python -m kalshiquant.cli collect-live YOUR_ACTIVE_REAL_MARKET_TICKER --samples 300 --interval 2
+.venv/bin/python -m kalshiquant.cli backtest-maker data/production/capture-YOUR_RUN_ID.jsonl
+.venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl
+```
+
+The last command uses deliberately synthetic fills to explain the accounting.
+See [real-data paper testing](docs/maker-research.md) for the workflow, assumptions,
+actual verification results, and interpretation. The first live active-market replay
+captured 256 trades and simulated no fills; profitability remains unmeasured.
+
 ```bash
 .venv/bin/python -m kalshiquant.cli quote-plan examples/market-making-snapshot.json
 .venv/bin/python -m kalshiquant.cli demo-make YOUR_DEMO_TICKER --cycles 3 --interval 5
@@ -173,6 +189,8 @@ src/kalshiquant/
   logging.py      # JSON logging baseline
   cli.py          # local commands
   market_data.py  # public GET requests, exact quote normalization, JSON snapshots
+  capture.py      # keyless production books/trades capture and schema validation
+  maker_backtest.py # offline maker queue, latency, fee and inventory simulation
   research.py     # bounded recordings and offline replay/quality reports
   models.py       # timestamped probabilities and normal-threshold baseline
   strategy.py     # fee estimates and entry decisions
@@ -190,6 +208,7 @@ docs/
   research-workflow.md
   demo-execution.md
   market-making.md
+  maker-research.md
 tests/
   test_config.py
 ```

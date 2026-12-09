@@ -126,6 +126,8 @@ information. It may quote behind competitors or attract better-informed traders.
 The next evidence needed is fill rate, inventory paths, fees, and price movement
 after fills, evaluated over a meaningful dataset. Streaming data and independent
 forecasts are improvements motivated by that evidence, not assumptions of profit.
+The [maker research workflow](maker-research.md) now collects real books/trades
+without credentials and simulates the same quoting policy offline.
 
 ## Verified demo run
 

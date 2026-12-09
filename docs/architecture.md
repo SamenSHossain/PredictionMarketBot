@@ -12,6 +12,8 @@ examples to stay aligned with future code changes.
 | `config.py` | Literal local environment loading and settings validation |
 | `logging.py` | JSON process logs with explicit structured context |
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
+| `capture.py` | Explicitly keyless production books/trades capture, overlap deduplication, timing and validation |
+| `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
 | `research.py` | Bounded recording, versioned event files, offline replay and observation-quality summaries |
 | `models.py` | Timestamped external probabilities and a continuous normal-threshold baseline |
 | `strategy.py` | Validated research policy, configurable fee estimates, pure YES/NO entry decisions |
@@ -26,6 +28,11 @@ examples to stay aligned with future code changes.
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
 Replay bypasses environment loading and never constructs a network client.
+The maker research path is `collect-live` -> production public GETs -> capture JSONL
+-> `backtest-maker` -> existing pure quote planner -> hypothetical fills/report.
+`collect-live` reads literal `.env` only for local storage/trust configuration; it
+does not construct Settings or a signer, and does not change the demo destination.
+`backtest-maker` bypasses `.env`, credentials, account state, and network entirely.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
 
@@ -84,7 +91,9 @@ including a valid partial run: inspect its `complete` and `failed` fields.
 
 - `data/snapshots/<uuid>.json`: one metadata response, raw book, and normalized quotes.
 - `data/recordings/<uuid>.jsonl`: one JSON event per line, flushed after each event.
-- Both live below `KQ_DATA_DIR`; the default `data/` directory is ignored by Git.
+- `data/production/capture-<uuid>.jsonl`: private, flushed production public books/trades;
+  separate version-1 `capture_start`, `market_frame`/`frame_error`, `capture_end` envelopes.
+- All live below `KQ_DATA_DIR`; the default `data/` directory is ignored by Git.
 - UUID filenames keep user-supplied tickers out of filesystem paths.
 - Prices and quantities are decimal strings; timings and sampling intervals are floats.
 - Flushing protects completed lines from a normal process interruption, but is not
@@ -101,6 +110,11 @@ Recording events all carry `schema_version: 1`, `type`, and a UTC `recorded_at`:
 
 The snapshot includes its own schema version, source, ticker, endpoint, local
 `observed_at`, market metadata, raw order-book response, and normalized quotes.
+New snapshots also include additive `request_started_at` and `book_requested_at`
+local UTC fields. Existing recordings remain readable. The live capture uses the
+book request time as the trade-window end, leaving events during the HTTP read
+for the following window; quotes activate only after response observation plus
+simulated latency. This reduces overlap ambiguity without claiming atomic exchange data.
 `observed_at` is after HTTP reads, not an exchange event timestamp. Metadata and
 book reads are separate; the record is not an atomic exchange state.
 
@@ -113,6 +127,23 @@ with a line number. Recorder and replay share a 12 MB per-event limit; oversized
 observations are recorded as failed attempts. Unsupported schemas fail explicitly.
 
 ## Interpretation limits
+
+Production capture requires 1–10,000 attempts and 1–60 second pauses. It stops after
+three consecutive errors, preserves failures, and writes a footer on Ctrl-C. Trades
+are fetched through complete bounded pagination (at most ten 1,000-row pages per
+window), with two seconds of overlap, ID deduplication, direction validation, and
+explicit exclusions for late prints. Startup overlap is ignored rather than called
+late. `trade_coverage_complete` means pagination completed, not that the exchange
+published every trade before the request. Missing footers are rejected for maker
+simulation; valid interrupted runs remain usable with `capture_complete: false`.
+
+Maker simulation uses displayed better/equal size ahead of each quote, no cancellation
+credit, activation latency, quote expiry, correct trade aggressor/price, fractional
+fills, and fully funded YES/NO holdings. Partial fills charge rounded fees separately.
+Data gaps cancel simulated quotes and skip fills through recovery. Reports include
+input SHA-256, both policies, fill exclusion counts, midpoint valuation, settlement
+scenarios and delayed markouts. No-fill runs explicitly identify insufficient evidence.
+See [maker research](maker-research.md) for exact defaults and known fill-model biases.
 
 REST polling misses changes between samples. Recorded quotes do not establish
 queue priority, executable volume, fills, trade direction, or realized returns.
@@ -154,10 +185,11 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 
 ## Next implementation boundaries
 
-1. Supply independent point-in-time forecasts for one market family, with resolution labels.
-2. Evaluate probability calibration and fee-adjusted results on a separate time period.
-3. Extend the one-entry simulator to multiple positions/exits only with explicit
-   accounting and liquidity assumptions.
+1. Collect longer independent periods and evaluate maker fill rate and adverse movement.
+2. Supply independent point-in-time forecasts for one market family, with resolution labels;
+   evaluate calibration and fee-adjusted results on a separate time period.
+3. Add capital-efficient netting/exits only with explicit accounting assumptions; the
+   current maker simulator retains fully funded YES and NO positions up to a gross cap.
 4. Use a streaming adapter if the hypothesis requires event-level order-book data.
 
 The user owns local legal and religious review. Those decisions should be recorded
