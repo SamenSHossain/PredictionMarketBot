@@ -335,3 +335,13 @@ The model rounds the trade fee to six decimals, then rounds the cash debit to th
 configured balance precision. It still omits accumulator refunds, scheduled changes
 and venue-specific exceptions outside the captured metadata. Revisit against actual
 demo fill ledgers before claiming exact billing or enabling funded execution.
+
+## ADR-026 — Disjoint later windows and explicit consistency counts
+
+Accepted 2026-12-09. Allow one to ten later evaluation windows while retaining the
+earlier development period. Cover each later frame exactly once, restart positions
+and planner state per window, and preserve full-capture validation. Summarize traded
+wins/losses, missing values and no-fill periods separately. Do not pool bankrolls,
+select parameters or claim statistical independence from adjacent market periods.
+Costs: less data and more cold starts per window. Revisit confidence estimation
+using independent events/days once those datasets exist.

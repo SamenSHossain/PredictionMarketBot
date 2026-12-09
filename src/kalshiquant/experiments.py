@@ -18,6 +18,7 @@ from kalshiquant.market_data import MarketDataClient, MarketDataError, normalize
 from kalshiquant.market_maker import QuotePolicy, wire
 from kalshiquant.models import ModelError, decimal_value, timestamp
 from kalshiquant.fees import FeeError, load_fee_records, select_fee_record
+from kalshiquant.evaluation_windows import frame_partitions, summarize_windows
 from kalshiquant.research_quotes import STRATEGIES
 
 
@@ -41,9 +42,12 @@ def validate_config(config: dict) -> dict:
     """Strict config schema; validate before creating artifacts or making requests."""
     try:
         required = {"schema_version", "collection", "evaluation_fraction", "evidence", "profiles", "stresses"}
-        if (not isinstance(config, dict) or not required <= set(config) or set(config) - required - {"fees"}
+        if (not isinstance(config, dict) or not required <= set(config) or set(config) - required - {"fees", "evaluation_windows"}
                 or type(config["schema_version"]) is not int or config["schema_version"] != 1):
             raise ExperimentError("Invalid experiment schema")
+        windows = config.get("evaluation_windows", 1)
+        if type(windows) is not int or not 1 <= windows <= 10:
+            raise ExperimentError("Evaluation windows must be between one and ten")
         fee_options = config.get("fees", {"mode": "assumed", "max_age_seconds": 86400})
         if (set(fee_options) != {"mode", "max_age_seconds"} or fee_options["mode"] not in {"assumed", "recorded"}
                 or type(fee_options["max_age_seconds"]) is not int or not 1 <= fee_options["max_age_seconds"] <= 604800):
@@ -117,7 +121,7 @@ def load_experiment(path: Path) -> dict:
 def implementation_hash() -> str:
     digest = hashlib.sha256()
     root = Path(__file__).parent
-    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py'):
+    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py', 'evaluation_windows.py'):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -211,8 +215,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                 frame_count += 1
                 last_at = timestamp(event["snapshot"]["observed_at"])
                 first_at = first_at or last_at
-        split = int(Decimal(frame_count) * (1 - Decimal(config["evaluation_fraction"])))
-        partitions = [("development", 0, split), ("evaluation", split, frame_count)] if 1 <= split < frame_count else []
+        partitions = frame_partitions(frame_count, Decimal(config["evaluation_fraction"]), config.get("evaluation_windows", 1))
         if not partitions:
             excluded.append({"path": str(path), "sha256": digest.hexdigest(), "frames": frame_count,
                              "reason": "not_enough_frames_for_requested_periods"})
@@ -279,9 +282,16 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
               "fee_records_sha256": fee_hash,
               "settings_fixed_before_capture": prospective, "datasets": datasets, "excluded_datasets": excluded,
               "comparisons": rows,
+              "window_consistency": summarize_windows(rows),
               "interpretation": "No strategy is selected automatically. Thresholds are screening rules, not statistical proof or trading approval.",
               "capital_assumption": "Each dataset/partition/case starts with its own bankroll; rows are not a pooled portfolio."}
     _write_json(output_dir / "summary.json", result)
+    _write_json(output_dir / "window-consistency.json", {"cases": result["window_consistency"]})
+    with (output_dir / "window-consistency.csv").open("x", newline="", encoding="utf-8") as handle:
+        consistency = result["window_consistency"]
+        writer = csv.DictWriter(handle, fieldnames=list(consistency[0]))
+        writer.writeheader()
+        writer.writerows(consistency)
     with (output_dir / "summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()

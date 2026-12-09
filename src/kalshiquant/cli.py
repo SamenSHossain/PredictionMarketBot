@@ -59,6 +59,7 @@ def main() -> int:
     comparison.add_argument("paths", type=Path, nargs="+")
     comparison.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
     comparison.add_argument("--fees", type=Path, help="Previously recorded public fee metadata; requires recorded fee mode.")
+    comparison.add_argument("--windows", type=int, help="Split the later period into 1–10 disjoint evaluation windows.")
     comparison.add_argument("--output-dir", type=Path, required=True, help="New directory for JSON, CSV and Markdown reports.")
     for option, default in (("bankroll", "100"), ("latency", "1"), ("queue-multiplier", "1"),
                             ("fee-rounding", "0.0001"), ("max-gross-contracts", "10")):
@@ -135,6 +136,8 @@ def main() -> int:
                 result = replay_recording(args.path)
             elif args.command == "research-compare":
                 config = load_experiment(args.config)
+                if args.windows is not None:
+                    config["evaluation_windows"] = args.windows
                 result = compare_captures(args.paths, config, args.output_dir, fee_records=args.fees)
             elif args.command == "backtest-maker":
                 simulation = SimulationPolicy(

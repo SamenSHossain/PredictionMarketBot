@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "collection": {
+    "markets": 2,
+    "samples": 1800,
+    "interval_seconds": 2,
+    "candidate_limit": 30,
+    "min_seconds_to_close": 3600
+  },
+  "evaluation_fraction": "0.5",
+  "evidence": {
+    "min_frames": 300,
+    "min_duration_seconds": 1800,
+    "min_fills": 30,
+    "min_markout_coverage": "0.8"
+  },
+  "profiles": [
+    {
+      "name": "cash",
+      "strategy": "cash",
+      "quotes": {
+        "maker_fee_rate": "0"
+      }
+    },
+    {
+      "name": "join",
+      "strategy": "join",
+      "quotes": {
+        "maker_fee_rate": "0"
+      }
+    },
+    {
+      "name": "inventory_control",
+      "strategy": "adaptive",
+      "quotes": {
+        "min_half_spread": "0.01",
+        "min_edge": "0.005",
+        "fee_rounding": "0.0001",
+        "inventory_skew": "0.03",
+        "alpha": "0.5",
+        "maker_fee_rate": "0"
+      }
+    },
+    {
+      "name": "inventory_relief",
+      "strategy": "adaptive",
+      "quotes": {
+        "min_half_spread": "0.01",
+        "min_edge": "0.005",
+        "fee_rounding": "0.0001",
+        "inventory_skew": "0.03",
+        "alpha": "0.5",
+        "inventory_edge_relief": "0.03",
+        "maker_fee_rate": "0"
+      }
+    }
+  ],
+  "stresses": [
+    {
+      "name": "base",
+      "simulation": {
+        "max_gross_contracts": "100",
+        "queue_model": "price_levels"
+      },
+      "fee_multiplier": "1"
+    },
+    {
+      "name": "strict",
+      "simulation": {
+        "max_gross_contracts": "100",
+        "queue_model": "strict"
+      },
+      "fee_multiplier": "1"
+    },
+    {
+      "name": "slow",
+      "simulation": {
+        "max_gross_contracts": "100",
+        "queue_model": "price_levels",
+        "latency_seconds": "3",
+        "queue_multiplier": "2"
+      },
+      "fee_multiplier": "1"
+    },
+    {
+      "name": "higher_fees",
+      "simulation": {
+        "max_gross_contracts": "100",
+        "queue_model": "price_levels"
+      },
+      "fee_multiplier": "2",
+      "maker_fee_rate_floor": "0.0175"
+    }
+  ],
+  "evaluation_windows": 3
+}
