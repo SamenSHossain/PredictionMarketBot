@@ -345,3 +345,26 @@ wins/losses, missing values and no-fill periods separately. Do not pool bankroll
 select parameters or claim statistical independence from adjacent market periods.
 Costs: less data and more cold starts per window. Revisit confidence estimation
 using independent events/days once those datasets exist.
+
+## ADR-027 — A persistent simulated loss stop that permits reduction
+
+Accepted 2026-12-09. Add disabled-by-default `loss_stop` to paper execution. Trigger
+on a sampled midpoint loss from starting cash, retain the stop through recovery,
+withdraw risk-increasing legs and permit only fully reducing orders afterward.
+Record trigger and suppression counts. Do not describe this as liquidation or a
+guaranteed loss cap: open inventory and unsampled moves can produce larger losses.
+This remains an offline policy; authenticated demo behavior is unchanged.
+
+## ADR-029 — Resize simulated stopped exits after partial fills
+
+Accepted 2026-12-09. A stopped account may hold less than one contract after a partial
+fill. In paper execution, resize the reducing leg to the lesser of its planned size
+and the remaining net position; preserve price and fee/risk accounting. This permits
+a partial exit without opening the opposite exposure. Keep authenticated demo sizing
+unchanged and report fractional exit-quote counts. This supersedes the whole-order
+restriction in ADR-027 for the simulator only.
+
+Validation includes a same-price replacement race: an old whole-contract ask cannot
+remain active when the stopped exit plan shrinks to a partial position. Replace an
+order whenever its remaining quantity exceeds the desired quantity, even if price
+is unchanged. Retain smaller safe partial orders to preserve queue priority.

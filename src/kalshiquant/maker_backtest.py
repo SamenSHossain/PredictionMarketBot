@@ -28,6 +28,7 @@ class SimulationPolicy:
     queue_multiplier: Decimal = Decimal("1")
     fee_rounding: Decimal = Decimal("0.0001")
     max_gross_contracts: Decimal = Decimal("10")
+    loss_stop: Decimal = Decimal("0")
     quote_ttl_seconds: int = 30
     max_observation_gap_seconds: int = 30
     markout_seconds: int = 10
@@ -37,12 +38,12 @@ class SimulationPolicy:
         if not isinstance(self.queue_model, str) or self.queue_model not in QUEUE_MODELS:
             raise ModelError("Queue model must be strict or price_levels")
         values = (self.bankroll, self.latency_seconds, self.queue_multiplier,
-                  self.fee_rounding, self.max_gross_contracts)
+                  self.fee_rounding, self.max_gross_contracts, self.loss_stop)
         if any(not isinstance(v, Decimal) or not v.is_finite() for v in values):
             raise ModelError("Simulation parameters must be finite decimals")
         if not (0 < self.bankroll <= 1000000 and 0 <= self.latency_seconds <= 30
                 and 1 <= self.queue_multiplier <= 100 and 0 < self.fee_rounding <= 1
-                and 0 < self.max_gross_contracts <= 10000
+                and 0 < self.max_gross_contracts <= 10000 and 0 <= self.loss_stop <= self.bankroll
                 ):
             raise ModelError("Simulation bankroll, latency, queue, fee or gross limit is out of range")
         for value in (self.quote_ttl_seconds, self.max_observation_gap_seconds, self.markout_seconds,
@@ -81,6 +82,9 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     equity_curve = []
     peak_equity = policy.bankroll
     max_drawdown = max_inventory = ZERO
+    loss_stop_triggered_at = None
+    risk_legs_suppressed = 0
+    partial_reduction_quotes = 0
     digest = hashlib.sha256()
     exposure_last_time = None
     inventory_abs_seconds = time_at_inventory_limit_seconds = ZERO
@@ -218,6 +222,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             max_drawdown = max(max_drawdown, peak_equity - equity)
             equity_curve.append({"observed_at": now.isoformat(), "equity": equity,
                                  "cash": cash, "net_inventory": held["yes"] - held["no"]})
+            if policy.loss_stop > 0 and equity <= policy.bankroll - policy.loss_stop and loss_stop_triggered_at is None:
+                loss_stop_triggered_at = now.isoformat()
         if midpoint is not None:
             for fill in fills:
                 due = timestamp(fill["executed_at"]) + timedelta(seconds=policy.markout_seconds)
@@ -233,6 +239,16 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         track_exposure(now)
         inventory = held["yes"] - held["no"]
         plan, state = research_quotes(snapshot, inventory, quotes, state, strategy)
+        if loss_stop_triggered_at is not None:
+            reducing = []
+            for leg in plan["legs"]:
+                if leg["side"] == "no" and inventory > 0 or leg["side"] == "yes" and inventory < 0:
+                    quantity = min(Decimal(leg["quantity"]), abs(inventory))
+                    if quantity < Decimal(leg["quantity"]):
+                        partial_reduction_quotes += 1
+                    reducing.append({**leg, "quantity": quantity})
+            risk_legs_suppressed += len(plan["legs"]) - len(reducing)
+            plan = {**plan, "legs": reducing, "reason": "loss_stop_reducing_only"}
         decisions[plan["reason"]] = decisions.get(plan["reason"], 0) + 1
         desired = {leg["side"]: leg for leg in plan["legs"]}
         for side, order in list(active.items()):
@@ -240,7 +256,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             if now >= order["expires_at"]:
                 expired += 1
                 del active[side]
-            elif not leg or leg["price"] != order["price"]:
+            elif (not leg or leg["price"] != order["price"]
+                  or order["remaining"] > Decimal(leg["quantity"])):
                 replacements += 1
                 del active[side]
         for side, leg in desired.items():
@@ -295,6 +312,10 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                  "max_midpoint_drawdown": max_drawdown, "max_abs_inventory": max_inventory,
                  "inventory_abs_seconds": inventory_abs_seconds,
                  "time_at_inventory_limit_seconds": time_at_inventory_limit_seconds,
+                 "loss_stop": {"enabled": policy.loss_stop > 0, "threshold": policy.loss_stop,
+                               "triggered_at": loss_stop_triggered_at, "risk_legs_suppressed": risk_legs_suppressed,
+                               "partial_reduction_quotes": partial_reduction_quotes,
+                               "scope": "Blocks new position risk after an observed loss; does not liquidate or cap final losses."},
                  "equity_curve": equity_curve,
                  "settlement_pnl_if_yes": cash + held["yes"] - policy.bankroll,
                  "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,

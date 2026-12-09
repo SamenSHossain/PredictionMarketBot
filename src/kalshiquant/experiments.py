@@ -270,6 +270,8 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                     rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
                                  "profile": profile["name"], "stress": stress["name"],
                                  "fee_mode": fee_source["mode"],
+                                 "loss_stop_triggered": report["loss_stop"]["triggered_at"] is not None,
+                                 "risk_legs_suppressed": report["loss_stop"]["risk_legs_suppressed"],
                                  **{key: report[key] for key in metrics}, "markout_coverage": str(coverage),
                                  "evidence": "insufficient" if reasons else "simulation_thresholds_met",
                                  "reasons": ";".join(reasons), "report": filename})
