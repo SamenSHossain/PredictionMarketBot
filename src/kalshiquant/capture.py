@@ -27,7 +27,7 @@ class CaptureError(ValueError):
 
 def normalize_trade(row: dict, ticker: str) -> dict:
     try:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not isinstance(ticker, str) or not ticker.strip():
             raise ValueError
         trade_id = row["trade_id"]
         if not isinstance(trade_id, str) or not 1 <= len(trade_id) <= 128 or row["ticker"] != ticker:
@@ -144,7 +144,7 @@ def collect_production(ticker: str, data_dir: Path, *, samples: int = 30, interv
     return summary
 
 
-def read_capture(path: Path):
+def read_capture(path: Path, *, digest=None):
     """Stream validated events; consumers return a result only after footer validation."""
     start = end = None
     frames = errors = 0
@@ -153,6 +153,8 @@ def read_capture(path: Path):
     with path.open("rb") as handle:
         line_number = 0
         while raw := handle.readline(MAX_EVENT_BYTES + 1):
+            if digest is not None:
+                digest.update(raw)
             line_number += 1
             try:
                 if len(raw) > MAX_EVENT_BYTES:

@@ -231,3 +231,37 @@ Costs: unknown queue arrivals during latency, counterfactual market impact, skip
 adverse fills in gaps, no collateral netting, no liquidation, and no resolution labels.
 Revisit using longer held-out periods and event-level data; do not tune on the same
 capture then present that capture as independent evidence.
+
+## ADR-020 — Strategy controls and chronological evaluation
+
+Accepted 2026-12-09. Compare the actual planner against cash, fixed-midpoint and
+best-book controls, plus a tighter adaptive candidate. Keep joining research-only.
+Add an explicit midpoint reference without changing the demo default. Use one
+simulator and independent bankrolls for each case. Split captures into development
+and evaluation periods starting flat; validate the entire input and preserve hashes,
+ledgers, drawdown and markouts. Declare latency/queue/fee stresses in strict tracked
+JSON. Save settings/source hash before discovery; source changes during collection
+prevent a claim of stable prospective results.
+
+No automatic winner or trading authorization is produced. Sample/duration/fill/
+markout thresholds screen evidence, not statistical significance. Costs: repeated
+replay work, activity-biased selection, no portfolio netting and correlated frames.
+Revisit confidence estimation after collecting enough independent markets/days.
+
+Validation update 2026-12-09: two 120-frame public captures completed with no request
+errors, producing 1,093 trades on one market and none on the other. Sixty configured
+comparisons and sixty retrospective zero-maker-fee comparisons found insufficient
+evidence; the tighter candidate lost in the later active-market period. Exact
+settings/results are in [the research note](research-2026-12-09.md). Capture hashes
+now cover bytes actually consumed and comparisons reject input mutation. The
+experiment gross paper cap was raised from ten to 100 after this run so thirty
+whole-contract fills are reachable; the original run's cap remains in its plan.
+
+## ADR-021 — Shared local commands and offline CI
+
+Accepted 2026-12-09. Add Makefile setup/check/example/research commands and an installed
+CLI. Configure pinned GitHub Actions for offline tests and a synthetic comparison
+on macOS/Linux and Python 3.11/3.14, with read-only permissions and no credentials.
+Document teammate setup and short imperative commit subjects. Hosted matrix success
+remains unverified until Actions runs pass. Revisit containers or cloud collection
+when measured workloads or reproducibility require them.

@@ -1,0 +1,284 @@
+"""Reproducible, credential-free research runs and offline strategy comparisons."""
+
+from collections import Counter
+from dataclasses import fields, replace
+from datetime import datetime, timezone
+from decimal import Decimal
+import csv
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+from uuid import uuid4
+
+from kalshiquant.capture import CaptureError, PRODUCTION_URL, PRODUCTION_URLS, collect_production, normalize_trade, read_capture
+from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
+from kalshiquant.market_data import MarketDataClient, MarketDataError, normalize_orderbook
+from kalshiquant.market_maker import QuotePolicy, wire
+from kalshiquant.models import ModelError, decimal_value, timestamp
+from kalshiquant.research_quotes import STRATEGIES
+
+
+class ExperimentError(ValueError):
+    pass
+
+
+def _policy(cls, values):
+    if not isinstance(values, dict):
+        raise ExperimentError("Policy overrides must be objects")
+    defaults = cls()
+    allowed = {field.name for field in fields(defaults)}
+    if set(values) - allowed:
+        raise ExperimentError("Unknown policy field")
+    converted = {key: decimal_value(value, key) if isinstance(getattr(defaults, key), Decimal) else value
+                 for key, value in values.items()}
+    return replace(defaults, **converted)
+
+
+def validate_config(config: dict) -> dict:
+    """Strict config schema; validate before creating artifacts or making requests."""
+    try:
+        required = {"schema_version", "collection", "evaluation_fraction", "evidence", "profiles", "stresses"}
+        if not isinstance(config, dict) or set(config) != required or type(config["schema_version"]) is not int or config["schema_version"] != 1:
+            raise ExperimentError("Invalid experiment schema")
+        collection = config["collection"]
+        if set(collection) != {"markets", "samples", "interval_seconds", "candidate_limit", "min_seconds_to_close"}:
+            raise ExperimentError("Invalid collection fields")
+        for key, low, high in (("markets", 1, 4), ("samples", 10, 10000), ("candidate_limit", 1, 30),
+                               ("min_seconds_to_close", 60, 86400)):
+            if type(collection[key]) is not int or not low <= collection[key] <= high:
+                raise ExperimentError("Collection bound is out of range: " + key)
+        interval = collection["interval_seconds"]
+        if type(interval) not in (int, float) or not math.isfinite(interval) or not 1 <= interval <= 60:
+            raise ExperimentError("Collection interval must be between 1 and 60 seconds")
+        fraction = decimal_value(config["evaluation_fraction"], "evaluation_fraction")
+        if not Decimal("0.2") <= fraction <= Decimal("0.8"):
+            raise ExperimentError("Evaluation fraction must be between 0.2 and 0.8")
+        evidence = config["evidence"]
+        if set(evidence) != {"min_frames", "min_duration_seconds", "min_fills", "min_markout_coverage"}:
+            raise ExperimentError("Invalid evidence fields")
+        for key in ("min_frames", "min_duration_seconds", "min_fills"):
+            if type(evidence[key]) is not int or not 1 <= evidence[key] <= 1000000:
+                raise ExperimentError("Evidence thresholds must be positive bounded integers")
+        if not 0 < decimal_value(evidence["min_markout_coverage"], "min_markout_coverage") <= 1:
+            raise ExperimentError("Markout coverage must be in (0, 1]")
+        for kind, maximum in (("profiles", 8), ("stresses", 4)):
+            rows = config[kind]
+            if not isinstance(rows, list) or not 1 <= len(rows) <= maximum:
+                raise ExperimentError("Invalid number of " + kind)
+            names = set()
+            for row in rows:
+                expected = {"name", "strategy", "quotes"} if kind == "profiles" else {"name", "simulation", "fee_multiplier"}
+                if set(row) != expected or not isinstance(row["name"], str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", row["name"]):
+                    raise ExperimentError("Invalid experiment case fields or name")
+                if row["name"] in names:
+                    raise ExperimentError("Duplicate experiment case name")
+                names.add(row["name"])
+                if kind == "profiles":
+                    if row["strategy"] not in STRATEGIES:
+                        raise ExperimentError("Unknown research strategy")
+                    _policy(QuotePolicy, row["quotes"])
+                else:
+                    _policy(SimulationPolicy, row["simulation"])
+                    multiplier = decimal_value(row["fee_multiplier"], "fee_multiplier")
+                    if not 1 <= multiplier <= 10:
+                        raise ExperimentError("Fee stress multiplier must be between 1 and 10")
+        # Validate cross-products too; individually valid multipliers can exceed quote bounds.
+        for profile in config["profiles"]:
+            quote = _policy(QuotePolicy, profile["quotes"])
+            for stress in config["stresses"]:
+                replace(quote, fee_multiplier=quote.fee_multiplier * Decimal(stress["fee_multiplier"]))
+        return config
+    except (KeyError, TypeError, AttributeError, ModelError) as exc:
+        raise ExperimentError("Invalid experiment configuration: " + (str(exc) if isinstance(exc, ModelError) else "check field types")) from None
+
+
+def load_experiment(path: Path) -> dict:
+    try:
+        if path.stat().st_size > 100000:
+            raise ExperimentError("Experiment config exceeds 100 KB")
+        return validate_config(json.loads(path.read_text(encoding="utf-8")))
+    except json.JSONDecodeError:
+        raise ExperimentError("Experiment config is not valid JSON") from None
+
+
+def implementation_hash() -> str:
+    digest = hashlib.sha256()
+    root = Path(__file__).parent
+    for name in ("models.py", "strategy.py", "market_data.py", "capture.py", "market_maker.py", "research_quotes.py", "maker_backtest.py", "experiments.py"):
+        digest.update(name.encode())
+        digest.update((root / name).read_bytes())
+    return digest.hexdigest()
+
+
+def _write_json(path: Path, value: dict):
+    with path.open("x", encoding="utf-8") as handle:
+        json.dump(wire(value), handle, indent=2, allow_nan=False)
+        handle.write("\n")
+
+
+def discover_markets(client: MarketDataClient, config: dict) -> dict:
+    if client.base_url not in PRODUCTION_URLS:
+        raise ExperimentError("Discovery requires an approved public production endpoint")
+    now = datetime.now(timezone.utc)
+    counts, quantity = Counter(), Counter()
+    ignored = 0
+    for row in client.recent_trades():
+        try:
+            normalized = normalize_trade(row, row["ticker"])
+            age = (now - timestamp(normalized["executed_at"])).total_seconds()
+            if normalized["is_block_trade"] or not 0 <= age <= 300:
+                continue
+            ticker = normalized["ticker"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", ticker):
+                continue
+            if ticker.startswith("KXMVE"):
+                continue  # Composite products are outside the current single-contract model.
+            counts[ticker] += 1
+            quantity[ticker] += Decimal(normalized["quantity"])
+        except (CaptureError, KeyError, TypeError):
+            ignored += 1
+    candidates = sorted(counts, key=lambda t: (-counts[t], -quantity[t], t))[:config["candidate_limit"]]
+    selected, rejections, events = [], [], set()
+    for ticker in candidates:
+        try:
+            snap = client.snapshot(ticker)
+            market = snap["market"]
+            book = normalize_orderbook(snap["orderbook_response"])
+            bid, ask = book["yes_bid"], book["yes_ask"]
+            if market.get("status") not in {"active", "open"} or decimal_value(market.get("notional_value_dollars"), "notional") != 1:
+                raise ExperimentError("inactive_or_unsupported_contract")
+            if bid is None or ask is None or not Decimal("0.05") <= Decimal(bid) < Decimal(ask) <= Decimal("0.95") or Decimal(ask) - Decimal(bid) > Decimal("0.10"):
+                raise ExperimentError("unsuitable_book")
+            # Allow the entire serial collection budget plus a close buffer.
+            required = max(config["min_seconds_to_close"], config["markets"] * config["samples"] * (config["interval_seconds"] + 2) + 60)
+            if (timestamp(market["close_time"]) - now).total_seconds() < required:
+                raise ExperimentError("closing_too_soon")
+            event = market.get("event_ticker") or ticker
+            if event in events:
+                raise ExperimentError("same_event_already_selected")
+            depth = snap["orderbook_response"]["orderbook_fp"]
+            for side, price in (("yes", Decimal(bid)), ("no", 1 - Decimal(ask))):
+                size = sum((Decimal(q) for p, q in depth[side + "_dollars"] if Decimal(p) == price), Decimal("0"))
+                if size < 1:
+                    raise ExperimentError("thin_book")
+            events.add(event)
+            selected.append({"ticker": ticker, "recent_prints": counts[ticker], "recent_quantity": str(quantity[ticker]),
+                             "snapshot": snap})
+            if len(selected) == config["markets"]:
+                break
+        except (MarketDataError, ModelError, ExperimentError, KeyError, TypeError) as exc:
+            rejections.append({"ticker": ticker, "reason": str(exc) if isinstance(exc, ValueError) else "invalid_metadata"})
+    return {"selected": selected, "rejected": rejections, "invalid_prints": ignored,
+            "candidate_count": len(candidates), "observed_at": now.isoformat(),
+            "limitation": "Selection uses one recent public trade page, not all markets or a representative sample."}
+
+
+def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prospective: bool = False) -> dict:
+    validate_config(config)
+    if not 1 <= len(paths) <= 20 or len({p.resolve() for p in paths}) != len(paths):
+        raise ExperimentError("Provide one to twenty unique captures")
+    output_dir.mkdir(parents=True, exist_ok=False)
+    _write_json(output_dir / "config.json", config)
+    implementation = implementation_hash()
+    rows, datasets = [], []
+    for index, path in enumerate(paths):
+        frame_count = sum(event["type"] == "market_frame" for event in read_capture(path))
+        split = int(Decimal(frame_count) * (1 - Decimal(config["evaluation_fraction"])))
+        if not 1 <= split < frame_count:
+            raise ExperimentError("Each capture needs at least two frames for chronological evaluation")
+        dataset = {"path": str(path), "development_frames": split, "evaluation_frames": frame_count - split}
+        datasets.append(dataset)
+        for partition, first, last in (("development", 0, split), ("evaluation", split, frame_count)):
+            for profile in config["profiles"]:
+                for stress in config["stresses"]:
+                    quote = _policy(QuotePolicy, profile["quotes"])
+                    quote = replace(quote, fee_multiplier=quote.fee_multiplier * Decimal(stress["fee_multiplier"]))
+                    simulation = _policy(SimulationPolicy, stress["simulation"])
+                    report = backtest_maker(path, quote, simulation, strategy=profile["strategy"], start_frame=first, end_frame=last)
+                    if "sha256" in dataset and dataset["sha256"] != report["input_sha256"]:
+                        raise ExperimentError("A capture changed during comparison; rerun using immutable inputs")
+                    dataset["sha256"] = report["input_sha256"]
+                    dataset["ticker"] = report["ticker"]
+                    filename = f"{index:02d}-{partition}-{profile['name']}-{stress['name']}.json"
+                    _write_json(output_dir / filename, report)
+                    filled = Decimal(report["contracts_filled"])
+                    coverage = Decimal(report["markout_contracts"]) / filled if filled else Decimal("0")
+                    reasons = []
+                    thresholds = config["evidence"]
+                    if report["frames"] < thresholds["min_frames"]: reasons.append("too_few_frames")
+                    if report["duration_seconds"] < thresholds["min_duration_seconds"]: reasons.append("too_short")
+                    if report["fill_count"] < thresholds["min_fills"]: reasons.append("too_few_fills")
+                    if coverage < Decimal(thresholds["min_markout_coverage"]): reasons.append("insufficient_markouts")
+                    if not report["capture_complete"]: reasons.append("incomplete_capture")
+                    if report["failed_frames"] or report["gaps_skipped"] or report["late_trades_excluded"]:
+                        reasons.append("data_quality_issues")
+                    if profile["strategy"] == "cash": reasons = ["cash_control"]
+                    metrics = ("frames", "duration_seconds", "public_trades", "fill_count", "contracts_filled", "fees",
+                               "simulated_midpoint_pnl", "max_midpoint_drawdown", "max_abs_inventory",
+                               "net_yes_inventory", "mean_markout_after_fees", "failed_frames", "gaps_skipped")
+                    rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
+                                 "profile": profile["name"], "stress": stress["name"],
+                                 **{key: report[key] for key in metrics}, "markout_coverage": str(coverage),
+                                 "evidence": "insufficient" if reasons else "simulation_thresholds_met",
+                                 "reasons": ";".join(reasons), "report": filename})
+    if implementation_hash() != implementation:
+        raise ExperimentError("Research implementation changed during comparison; rerun with stable code")
+    result = {"schema_version": 1, "implementation_sha256": implementation, "config": config,
+              "settings_fixed_before_capture": prospective, "datasets": datasets, "comparisons": rows,
+              "interpretation": "No strategy is selected automatically. Thresholds are screening rules, not statistical proof or trading approval.",
+              "capital_assumption": "Each dataset/partition/case starts with its own bankroll; rows are not a pooled portfolio."}
+    _write_json(output_dir / "summary.json", result)
+    with (output_dir / "summary.csv").open("x", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    with (output_dir / "summary.md").open("x", encoding="utf-8") as handle:
+        handle.write("# Strategy comparison\n\nAll returns and fills are simulated. No real orders were placed.\n\n")
+        handle.write("| Market | Period | Strategy | Stress | Fills | Fees | P&L at midpoint | Max drawdown | Evidence |\n")
+        handle.write("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+        for row in rows:
+            values = (row[key] for key in ("ticker", "partition", "profile", "stress", "fill_count", "fees", "simulated_midpoint_pnl", "max_midpoint_drawdown", "evidence"))
+            handle.write("| " + " | ".join(str(value).replace("|", "\\|").replace("\n", " ") for value in values) + " |\n")
+    return {"output_dir": str(output_dir), "summary": str(output_dir / "summary.json"),
+            "cases": len(rows), "datasets": len(paths), "evidence_sufficient_cases": sum(row["evidence"] == "simulation_thresholds_met" for row in rows)}
+
+
+def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | None = None, progress=None) -> dict:
+    validate_config(config)
+    client = client or MarketDataClient(PRODUCTION_URL)
+    if client.base_url not in PRODUCTION_URLS:
+        raise ExperimentError("Experiment collection requires approved public production GETs")
+    run_dir = data_dir / "experiments" / uuid4().hex
+    run_dir.mkdir(parents=True, exist_ok=False)
+    implementation = implementation_hash()
+    _write_json(run_dir / "plan.json", {"schema_version": 1, "config": config, "implementation_sha256": implementation,
+                                      "created_at": datetime.now(timezone.utc).isoformat()})
+    captures = []
+    try:
+        selection = discover_markets(client, config["collection"])
+        _write_json(run_dir / "selection.json", selection)
+        if len(selection["selected"]) < config["collection"]["markets"]:
+            raise ExperimentError("Not enough eligible active markets; inspect selection.json or use existing captures")
+        for market in selection["selected"]:
+            ticker = market["ticker"]
+            if progress: progress({"run_dir": str(run_dir), "ticker": ticker, "stage": "collecting"})
+            collection = collect_production(ticker, run_dir, samples=config["collection"]["samples"],
+                                            interval=config["collection"]["interval_seconds"], client=client,
+                                            progress=progress)
+            captures.append(collection)
+            if collection["reason"] == "interrupted":
+                raise ExperimentError("Collection interrupted; captures are preserved for offline comparison")
+        if implementation_hash() != implementation:
+            raise ExperimentError("Research code changed after the plan was saved; compare captures as retrospective research")
+        result = compare_captures([Path(c["path"]) for c in captures], config, run_dir / "reports", prospective=True)
+        result.update({"run_dir": str(run_dir), "capture_errors": sum(c["failed"] for c in captures), "complete": all(c["complete"] for c in captures)})
+        _write_json(run_dir / "status.json", {"status": "completed", **result})
+        return result
+    except (ExperimentError, CaptureError, MarketDataError, ModelError, OSError, KeyboardInterrupt) as exc:
+        _write_json(run_dir / "status.json", {"status": "failed", "captures": captures,
+                                           "error": str(exc) if isinstance(exc, ValueError) else type(exc).__name__})
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise ExperimentError(f"Experiment failed; artifacts preserved in {run_dir}: {exc}") from None

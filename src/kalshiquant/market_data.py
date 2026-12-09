@@ -121,6 +121,16 @@ class MarketDataClient:
             cursors.add(cursor)
         raise MarketDataError("Trade pagination limit reached; window coverage is incomplete")
 
+    def recent_trades(self, *, limit: int = 1000) -> list[dict]:
+        """One public page for activity discovery, not a complete trade history."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise MarketDataError("Recent trade limit must be between 1 and 1000")
+        payload = self._get("/markets/trades", {"limit": limit, "is_block_trade": "false"})
+        rows = payload.get("trades")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise MarketDataError("Invalid recent trade page")
+        return rows
+
 
 def normalize_orderbook(payload: dict) -> dict[str, str | None]:
     """Derive YES prices using exact decimals; missing sides stay unknown."""

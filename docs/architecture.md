@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-08. Working implementation, not a production trading system.
+Last updated: 2026-12-09. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -14,6 +14,8 @@ examples to stay aligned with future code changes.
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
 | `capture.py` | Explicitly keyless production books/trades capture, overlap deduplication, timing and validation |
 | `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
+| `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
+| `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |
 | `research.py` | Bounded recording, versioned event files, offline replay and observation-quality summaries |
 | `models.py` | Timestamped external probabilities and a continuous normal-threshold baseline |
 | `strategy.py` | Validated research policy, configurable fee estimates, pure YES/NO entry decisions |
@@ -33,6 +35,14 @@ The maker research path is `collect-live` -> production public GETs -> capture J
 `collect-live` reads literal `.env` only for local storage/trust configuration; it
 does not construct Settings or a signer, and does not change the demo destination.
 `backtest-maker` bypasses `.env`, credentials, account state, and network entirely.
+`research-run` saves its plan before discovery and collection, then compares declared
+profiles and stresses. `research-compare` reads local captures/settings only. Each
+chronological partition starts flat; all input events are validated even outside
+the selected period. Source/config/input hashes and separate reports support
+reproducibility. See [experiments](experiments.md) and [development](development.md).
+Capture hashes are computed from the bytes consumed during validation, rather than
+a later second read. Comparisons reject a changed input hash between cases, and
+source hashes include the model/fee helpers as well as the orchestration modules.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
 

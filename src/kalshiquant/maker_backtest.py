@@ -10,8 +10,9 @@ from pathlib import Path
 
 from kalshiquant.capture import CaptureError, normalize_trade, read_capture
 from kalshiquant.market_data import normalize_orderbook
-from kalshiquant.market_maker import QuotePolicy, QuoteState, plan_quotes, wire
+from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
 from kalshiquant.models import ModelError, timestamp
+from kalshiquant.research_quotes import STRATEGIES, research_quotes
 
 
 ZERO = Decimal("0")
@@ -50,8 +51,14 @@ def fill_fee(price, quantity, quotes: QuotePolicy, policy: SimulationPolicy):
 
 
 def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
-                   policy: SimulationPolicy | None = None) -> dict:
+                   policy: SimulationPolicy | None = None, *, strategy: str = "adaptive",
+                   start_frame: int = 0, end_frame: int | None = None) -> dict:
     quotes, policy = quotes or QuotePolicy(), policy or SimulationPolicy()
+    if strategy not in STRATEGIES:
+        raise ModelError("Unknown research strategy")
+    if (type(start_frame) is not int or start_frame < 0 or
+            end_frame is not None and (type(end_frame) is not int or end_frame <= start_frame)):
+        raise ModelError("Invalid evaluation frame range")
     cash = policy.bankroll
     held = {"yes": ZERO, "no": ZERO}
     active, seen, fills, decisions = {}, {}, [], {}
@@ -62,8 +69,13 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     total_fees = ZERO
     trade_filters = dict.fromkeys(("data_gap", "no_quote", "latency", "expired", "price_not_reached", "queue_only", "fills"), 0)
     queue_consumed = ZERO
+    evaluated_frames = 0
+    equity_curve = []
+    peak_equity = policy.bankroll
+    max_drawdown = max_inventory = ZERO
+    digest = hashlib.sha256()
 
-    for event in read_capture(path):
+    for event in read_capture(path, digest=digest):
         kind = event["type"]
         if kind == "capture_start":
             start = event
@@ -72,7 +84,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             footer = event["summary"]
             continue
         if kind == "frame_error":
-            errors += 1
+            if frames >= start_frame and (end_frame is None or frames < end_frame):
+                errors += 1
             active.clear()
             state = QuoteState()
             gap_pending = True
@@ -82,18 +95,9 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         now = timestamp(snapshot["observed_at"])
         window_start, window_end = timestamp(event["trade_window_start"]), timestamp(event["trade_window_end"])
         frames += 1
-        first_observed = first_observed or now
         late_count = event["late_trades_excluded"]
         if type(late_count) is not int or late_count < 0:
             raise CaptureError("Invalid excluded-trade count")
-        late += late_count
-        gap = gap_pending or (previous_observed is not None and
-                             (now - previous_observed).total_seconds() > policy.max_observation_gap_seconds)
-        if gap:
-            gaps += 1
-            active.clear()
-            state = QuoteState()
-
         trades = []
         for raw in event["trades"]:
             trade = normalize_trade(raw, start["ticker"])
@@ -109,6 +113,19 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             if not trade["is_block_trade"]:
                 trades.append(trade)
         trades.sort(key=lambda t: (timestamp(t["executed_at"]), t["trade_id"]))
+        # Validate the entire capture, but start each evaluation partition flat.
+        # No positions, quote state or trades carry over from the earlier partition.
+        if frames <= start_frame or end_frame is not None and frames > end_frame:
+            continue
+        evaluated_frames += 1
+        first_observed = first_observed or now
+        late += late_count
+        gap = previous_observed is not None and (gap_pending or
+              (now - previous_observed).total_seconds() > policy.max_observation_gap_seconds)
+        if gap:
+            gaps += 1
+            active.clear()
+            state = QuoteState()
         trade_count += len(trades)
 
         if gap:
@@ -145,6 +162,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                     raise ModelError("Simulation cash reservation failed")
                 cash -= debit
                 held[side] += quantity
+                max_inventory = max(max_inventory, abs(held["yes"] - held["no"]))
                 total_fees += fee
                 trade_filters["fills"] += 1
                 order["remaining"] -= quantity
@@ -159,6 +177,11 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                     if normalized["yes_bid"] is not None and normalized["yes_ask"] is not None
                     and Decimal(normalized["yes_bid"]) < Decimal(normalized["yes_ask"]) else None)
         if midpoint is not None:
+            equity = cash + held["yes"] * midpoint + held["no"] * (1 - midpoint)
+            peak_equity = max(peak_equity, equity)
+            max_drawdown = max(max_drawdown, peak_equity - equity)
+            equity_curve.append({"observed_at": now.isoformat(), "equity": equity,
+                                 "cash": cash, "net_inventory": held["yes"] - held["no"]})
             for fill in fills:
                 if (fill["markout_per_contract"] is None and
                         now >= timestamp(fill["executed_at"]) + timedelta(seconds=policy.markout_seconds)):
@@ -167,7 +190,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                     fill["markout_observed_at"] = now.isoformat()
 
         inventory = held["yes"] - held["no"]
-        plan, state = plan_quotes(snapshot, inventory, quotes, state)
+        plan, state = research_quotes(snapshot, inventory, quotes, state, strategy)
         decisions[plan["reason"]] = decisions.get(plan["reason"], 0) + 1
         desired = {leg["side"]: leg for leg in plan["legs"]}
         for side, order in list(active.items()):
@@ -204,7 +227,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                             "expires_at": now + timedelta(seconds=policy.quote_ttl_seconds)}
         previous_observed, last_snapshot, gap_pending = now, snapshot, False
 
-    if not frames:
+    if not evaluated_frames:
         raise CaptureError("Capture has no successful market frames")
     final = normalize_orderbook(last_snapshot["orderbook_response"])
     bid, ask = final["yes_bid"], final["yes_ask"]
@@ -212,21 +235,21 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     equity = cash + held["yes"] * mid + held["no"] * (1 - mid) if mid is not None else None
     marked = [f for f in fills if f["markout_per_contract"] is not None]
     marked_quantity = sum((f["quantity"] for f in marked), ZERO)
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
     return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v1", "ticker": start["ticker"],
+                 "strategy": strategy, "frame_range": {"start": start_frame, "end": end_frame},
                  "performance_evidence": "insufficient_no_fills" if not fills else "simulation_only",
                  "input_path": str(path), "input_sha256": digest.hexdigest(), "capture_complete": footer["complete"],
                  "quote_policy": asdict(quotes), "simulation_policy": asdict(policy),
-                 "frames": frames, "failed_frames": errors, "gaps_skipped": gaps, "late_trades_excluded": late,
+                 "frames": evaluated_frames, "capture_frames": frames, "failed_frames": errors,
+                 "gaps_skipped": gaps, "late_trades_excluded": late,
                  "public_trades": trade_count, "duration_seconds": (previous_observed - first_observed).total_seconds(),
                  "trade_filters": trade_filters, "queue_contracts_consumed": queue_consumed,
                  "decisions": decisions, "quotes_replaced": replacements, "quotes_expired": expired,
                  "fill_count": len(fills), "contracts_filled": sum((f["quantity"] for f in fills), ZERO),
                  "fees": total_fees, "cash": cash, "holdings": held, "net_yes_inventory": held["yes"] - held["no"],
                  "midpoint_equity": equity, "simulated_midpoint_pnl": equity - policy.bankroll if equity is not None else None,
+                 "max_midpoint_drawdown": max_drawdown, "max_abs_inventory": max_inventory,
+                 "equity_curve": equity_curve,
                  "settlement_pnl_if_yes": cash + held["yes"] - policy.bankroll,
                  "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,
                  "mean_markout_after_fees": sum((f["markout_per_contract"] * f["quantity"] for f in marked), ZERO) / marked_quantity if marked_quantity else None,

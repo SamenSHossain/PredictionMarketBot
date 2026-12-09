@@ -13,6 +13,7 @@ from kalshiquant.strategy import ResearchPolicy, estimated_fee
 
 @dataclass(frozen=True)
 class QuotePolicy:
+    reference_mode: str = "microprice"
     quantity: int = 1
     min_half_spread: Decimal = Decimal("0.03")
     min_edge: Decimal = Decimal("0.01")
@@ -30,6 +31,8 @@ class QuotePolicy:
     min_seconds_to_close: int = 60
 
     def __post_init__(self):
+        if self.reference_mode not in {"microprice", "midpoint"}:
+            raise ModelError("Quote reference must be microprice or midpoint")
         values = (self.min_half_spread, self.min_edge, self.inventory_skew, self.max_inventory,
                   self.alpha, self.volatility_multiplier, self.max_reference_jump, self.max_half_spread,
                   self.max_book_spread, self.min_top_size, self.maker_fee_rate, self.fee_multiplier, self.fee_rounding)
@@ -126,8 +129,12 @@ def plan_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy | None =
     if min(bid_size, ask_size) < policy.min_top_size:
         return pause("insufficient_external_depth")
     if probability_yes is None:
-        raw = (ask * bid_size + bid * ask_size) / (bid_size + ask_size)
-        source = "book_microprice"
+        if policy.reference_mode == "midpoint":
+            raw = (ask + bid) / 2
+            source = "book_midpoint"
+        else:
+            raw = (ask * bid_size + bid * ask_size) / (bid_size + ask_size)
+            source = "book_microprice"
     else:
         if not probability_yes.is_finite() or not 0 <= probability_yes <= 1:
             raise ModelError("External probability must be between zero and one")

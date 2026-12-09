@@ -22,6 +22,7 @@ from kalshiquant.execution import DemoExecutor, stop_execution
 from kalshiquant.market_maker import QuotePolicy, plan_quotes, wire
 from kalshiquant.capture import CaptureError, collect_production
 from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
+from kalshiquant.experiments import ExperimentError, compare_captures, load_experiment, run_experiment, validate_config
 
 
 def main() -> int:
@@ -46,6 +47,16 @@ def main() -> int:
     backtest = commands.add_parser("backtest-maker", help="Simulate maker queues and fills from a live capture, entirely offline.")
     backtest.add_argument("path", type=Path)
     backtest.add_argument("--output", type=Path)
+    backtest.add_argument("--strategy", choices=["adaptive", "fixed", "join", "cash"], default="adaptive")
+    research = commands.add_parser("research-run", help="Discover active real markets, record public data, and compare strategies without credentials.")
+    research.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
+    research.add_argument("--samples", type=int, help="Override the bounded sample count per market.")
+    research.add_argument("--markets", type=int, help="Override the market count (1–4).")
+    research.add_argument("--data-dir", type=Path)
+    comparison = commands.add_parser("research-compare", help="Compare strategies and stresses on saved captures offline.")
+    comparison.add_argument("paths", type=Path, nargs="+")
+    comparison.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
+    comparison.add_argument("--output-dir", type=Path, required=True, help="New directory for JSON, CSV and Markdown reports.")
     for option, default in (("bankroll", "100"), ("latency", "1"), ("queue-multiplier", "1"),
                             ("fee-rounding", "0.0001"), ("max-gross-contracts", "10")):
         backtest.add_argument("--" + option, default=default)
@@ -111,10 +122,12 @@ def main() -> int:
         return 0
 
     # Offline analysis must not depend on current API credentials or .env state.
-    if args.command in {"replay", "evaluate", "quote-plan", "backtest-maker"}:
+    if args.command in {"replay", "evaluate", "quote-plan", "backtest-maker", "research-compare"}:
         try:
             if args.command == "replay":
                 result = replay_recording(args.path)
+            elif args.command == "research-compare":
+                result = compare_captures(args.paths, load_experiment(args.config), args.output_dir)
             elif args.command == "backtest-maker":
                 simulation = SimulationPolicy(
                     bankroll=decimal_value(args.bankroll, "bankroll"),
@@ -122,7 +135,7 @@ def main() -> int:
                     queue_multiplier=decimal_value(args.queue_multiplier, "queue_multiplier"),
                     fee_rounding=decimal_value(args.fee_rounding, "fee_rounding"),
                     max_gross_contracts=decimal_value(args.max_gross_contracts, "max_gross_contracts"))
-                result = backtest_maker(args.path, quote_policy(), simulation)
+                result = backtest_maker(args.path, quote_policy(), simulation, strategy=args.strategy)
             elif args.command == "quote-plan":
                 snapshot = json.loads(args.path.read_text(encoding="utf-8"))
                 plan, state = plan_quotes(snapshot, decimal_value(args.inventory, "inventory"), quote_policy())
@@ -139,9 +152,30 @@ def main() -> int:
                 with args.output.open("x", encoding="utf-8") as handle:
                     handle.write(rendered + "\n")
             print(rendered)
-        except (RecordingError, CaptureError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
+        except (RecordingError, CaptureError, ExperimentError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
             parser.exit(1, f"Offline research failed: {exc}\n")
         return 0
+
+    if args.command == "research-run":
+        try:
+            config = load_experiment(args.config)
+            for name in ("samples", "markets"):
+                if getattr(args, name) is not None:
+                    config["collection"][name] = getattr(args, name)
+            validate_config(config)
+            load_env_file()
+            directory = args.data_dir or Path(os.environ.get("KQ_DATA_DIR", "data")).expanduser()
+            def progress(status):
+                count = status.get("samples_succeeded", 0) + status.get("samples_failed", 0)
+                if status.get("stage") or count == 1 or count % 10 == 0:
+                    print(json.dumps(status), file=sys.stderr, flush=True)
+            result = run_experiment(config, directory, progress=progress)
+            print(json.dumps(result, indent=2))
+            return 0 if result["complete"] and not result["capture_errors"] else 1
+        except KeyboardInterrupt:
+            return 130
+        except (ExperimentError, CaptureError, ConfigError, MarketDataError, ModelError, OSError) as exc:
+            parser.exit(1, f"Research experiment failed: {exc}\n")
 
     if args.command == "collect-live":
         try:

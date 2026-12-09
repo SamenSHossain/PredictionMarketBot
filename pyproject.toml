@@ -9,6 +9,9 @@ description = "Local-first prediction market research and sandbox trading system
 requires-python = ">=3.11"
 dependencies = []
 
+[project.scripts]
+kalshiquant = "kalshiquant.cli:main"
+
 [project.optional-dependencies]
 execution = ["cryptography>=51.0.1,<52"]
 
