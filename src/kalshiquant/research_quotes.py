@@ -20,7 +20,7 @@ def research_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy,
         return plan_quotes(snapshot, inventory, policy, state)
     # Disable smoothing, skew and volatility widening for simple controls.
     baseline = replace(policy, reference_mode="midpoint", alpha=Decimal("1"),
-                       inventory_skew=Decimal("0"), volatility_multiplier=Decimal("0"),
+                       inventory_skew=Decimal("0"), inventory_edge_relief=Decimal("0"), volatility_multiplier=Decimal("0"),
                        max_reference_jump=Decimal("1"))
     plan, next_state = plan_quotes(snapshot, inventory, baseline, state)
     if strategy == "fixed" or plan["reason"] not in {"quotes_ready", "no_safe_quotes"}:

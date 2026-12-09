@@ -18,6 +18,7 @@ class QuotePolicy:
     min_half_spread: Decimal = Decimal("0.03")
     min_edge: Decimal = Decimal("0.01")
     inventory_skew: Decimal = Decimal("0.01")
+    inventory_edge_relief: Decimal = Decimal("0")
     max_inventory: Decimal = Decimal("2")
     alpha: Decimal = Decimal("0.25")
     volatility_multiplier: Decimal = Decimal("2")
@@ -33,7 +34,7 @@ class QuotePolicy:
     def __post_init__(self):
         if self.reference_mode not in {"microprice", "midpoint"}:
             raise ModelError("Quote reference must be microprice or midpoint")
-        values = (self.min_half_spread, self.min_edge, self.inventory_skew, self.max_inventory,
+        values = (self.min_half_spread, self.min_edge, self.inventory_skew, self.inventory_edge_relief, self.max_inventory,
                   self.alpha, self.volatility_multiplier, self.max_reference_jump, self.max_half_spread,
                   self.max_book_spread, self.min_top_size, self.maker_fee_rate, self.fee_multiplier, self.fee_rounding)
         if any(not isinstance(value, Decimal) or not value.is_finite() or value < 0 for value in values):
@@ -46,6 +47,8 @@ class QuotePolicy:
             raise ModelError("Invalid inventory, jump, or book-spread limit")
         if self.min_top_size <= 0 or self.fee_rounding <= 0 or self.maker_fee_rate > 1 or self.fee_multiplier > 100:
             raise ModelError("Invalid quote depth or fee parameters")
+        if self.inventory_edge_relief > Decimal("0.10"):
+            raise ModelError("Inventory edge relief cannot exceed ten cents per contract")
         if type(self.min_seconds_to_close) is not int or self.min_seconds_to_close < 5:
             raise ModelError("The market-close buffer must be at least five seconds")
 
@@ -164,6 +167,11 @@ def plan_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy | None =
         if (side == "yes" and inventory + policy.quantity > policy.max_inventory
                 or side == "no" and inventory - policy.quantity < -policy.max_inventory):
             continue
+        reducing = (policy.quantity <= abs(inventory) and
+                    (side == "no" and inventory > 0 or side == "yes" and inventory < 0))
+        relief = (policy.inventory_edge_relief * min(abs(inventory) / policy.max_inventory, Decimal("1"))
+                  if reducing else Decimal("0"))
+        required_edge = policy.min_edge - relief
         for _ in range(100):
             if not 0 < yes_price < 1:
                 break
@@ -171,9 +179,10 @@ def plan_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy | None =
             fair = reference if side == "yes" else 1 - reference
             estimated = estimated_fee(price, policy.quantity, fee_policy)
             edge = fair - price - estimated / policy.quantity
-            if edge >= policy.min_edge:
+            if edge >= required_edge:
                 legs.append({"side": side, "yes_price": yes_price, "price": price,
-                             "quantity": policy.quantity, "estimated_fee": estimated, "estimated_edge": edge})
+                             "quantity": policy.quantity, "estimated_fee": estimated, "estimated_edge": edge,
+                             "risk_reducing": reducing, "minimum_required_edge": required_edge})
                 break
             yes_price += direction
     return {"action": "quote" if legs else "pause", "reason": "quotes_ready" if legs else "no_safe_quotes",

@@ -234,7 +234,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                     if profile["strategy"] == "cash": reasons = ["cash_control"]
                     metrics = ("frames", "duration_seconds", "public_trades", "fill_count", "contracts_filled", "fees",
                                "simulated_midpoint_pnl", "max_midpoint_drawdown", "max_abs_inventory",
-                               "net_yes_inventory",
+                               "net_yes_inventory", "inventory_abs_seconds", "time_at_inventory_limit_seconds",
                                "mean_markout_after_fees", "failed_frames", "gaps_skipped")
                     rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
                                  "profile": profile["name"], "stress": stress["name"],

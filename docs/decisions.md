@@ -305,3 +305,18 @@ Ten-second post-fill marks must arrive within five additional seconds and cannot
 cross recorded gaps. Missing/late/gap-affected marks stay null with explicit counts.
 Costs: fewer usable marks, continued unknown order arrivals, and sensitivity to
 sampling. Revisit with event-level data and independently measured latency.
+
+## ADR-024 — Explicit allowance for fully reducing inventory
+
+Accepted 2026-12-09. Add zero-default `inventory_edge_relief` to the actual quote
+planner. Scale the bounded allowance with inventory, apply it only when the entire
+order reduces an existing position, and report the resulting required edge. Keep
+entry, passive-price, market and inventory guards. Research can measure the tradeoff
+between time holding risk and giving up expected entry value; demo defaults do not
+change. Record inventory-seconds and time at the inventory cap in every simulation.
+
+Exclude prints delivered in the next trade window whose execution time overlaps
+the prior book response. Their quote/cancel state is ambiguous, and replaying them
+after that decision can reverse exposure timestamps. Count exclusions explicitly
+and fail the clean-data screen. This sacrifices observations and may omit adverse
+fills; it does not establish a conservative lower bound on strategy losses.

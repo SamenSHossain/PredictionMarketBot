@@ -106,10 +106,14 @@ def main() -> int:
         for option, default in (("half-spread", "0.03"), ("min-edge", "0.01"), ("inventory-skew", "0.01"),
                                 ("max-inventory", "2"), ("maker-fee-rate", "0.0175"), ("fee-multiplier", "1")):
             command.add_argument("--" + option, default=default)
+    for command in (preview, backtest):
+        command.add_argument("--inventory-edge-relief", default="0",
+                             help="Research allowance for reducing existing inventory, in dollars per contract.")
     args = parser.parse_args()
 
     def quote_policy():
         return QuotePolicy(min_half_spread=decimal_value(args.half_spread, "half_spread"),
+                           inventory_edge_relief=decimal_value(getattr(args, "inventory_edge_relief", "0"), "inventory_edge_relief"),
                            **{name: decimal_value(getattr(args, name), name) for name in
                               ("min_edge", "inventory_skew", "max_inventory", "maker_fee_rate", "fee_multiplier")})
 

@@ -82,6 +82,21 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     peak_equity = policy.bankroll
     max_drawdown = max_inventory = ZERO
     digest = hashlib.sha256()
+    exposure_last_time = None
+    inventory_abs_seconds = time_at_inventory_limit_seconds = ZERO
+
+    def track_exposure(at):
+        nonlocal exposure_last_time, inventory_abs_seconds, time_at_inventory_limit_seconds
+        if exposure_last_time is not None:
+            seconds = Decimal(str((at - exposure_last_time).total_seconds()))
+            if seconds < 0:
+                raise ModelError("Simulated inventory timestamps move backwards")
+            inventory = abs(held["yes"] - held["no"])
+            inventory_abs_seconds += inventory * seconds
+            if inventory >= quotes.max_inventory:
+                time_at_inventory_limit_seconds += seconds
+        exposure_last_time = at
+
     def invalidate_markouts():
         for fill in fills:
             if fill["markout_status"] == "pending":
@@ -179,6 +194,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                 debit = order["price"] * quantity + fee
                 if debit > cash:
                     raise ModelError("Simulation cash reservation failed")
+                track_exposure(executed)
                 cash -= debit
                 held[side] += quantity
                 max_inventory = max(max_inventory, abs(held["yes"] - held["no"]))
@@ -214,6 +230,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                     fill["markout_status"] = "observed"
                     fill["markout_observed_at"] = now.isoformat()
 
+        track_exposure(now)
         inventory = held["yes"] - held["no"]
         plan, state = research_quotes(snapshot, inventory, quotes, state, strategy)
         decisions[plan["reason"]] = decisions.get(plan["reason"], 0) + 1
@@ -276,6 +293,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                  "fees": total_fees, "cash": cash, "holdings": held, "net_yes_inventory": held["yes"] - held["no"],
                  "midpoint_equity": equity, "simulated_midpoint_pnl": equity - policy.bankroll if equity is not None else None,
                  "max_midpoint_drawdown": max_drawdown, "max_abs_inventory": max_inventory,
+                 "inventory_abs_seconds": inventory_abs_seconds,
+                 "time_at_inventory_limit_seconds": time_at_inventory_limit_seconds,
                  "equity_curve": equity_curve,
                  "settlement_pnl_if_yes": cash + held["yes"] - policy.bankroll,
                  "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,

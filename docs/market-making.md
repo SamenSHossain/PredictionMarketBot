@@ -142,3 +142,26 @@ The run validates the real quote-management loop, not fill quality or returns.
 Synthetic tests additionally cover inventory lag, a completed round trip and quote
 replenishment, unknown accepted submissions, partial quote-pair failure, cancellation
 timeouts without repeat writes, and cleanup during stops/interruptions.
+
+## Researching faster position reduction
+
+`inventory_edge_relief` defaults to zero. A positive research value lowers the minimum
+estimated edge only for an order whose entire quantity reduces an existing position.
+The allowance scales with position size up to its configured cap, with a hard bound
+of ten cents per contract. Orders that add risk or cross through zero receive no
+allowance. Market/depth, passive-price and inventory limits still apply. Each quote
+reports `risk_reducing` and `minimum_required_edge` so a negative expected edge is
+visible rather than described as a profitable entry.
+
+This addresses a conflict in the original rule: inventory skew moved the exit price,
+then the entry edge guard moved it back. Accepting a worse estimated exit can reduce
+time holding risk, but can also reduce profit or realize a loss. Demo defaults remain
+zero; the new allowance is exposed only in offline CLI planning/backtesting and
+research settings. `experiments/inventory-study.json` compares otherwise identical
+control/relief profiles under both queue models, slower activation and higher fees.
+
+Reports add absolute inventory integrated over seconds and seconds spent at the
+inventory limit. These use the simulated fill history, not actual account exposure.
+Prints from inside the previous book HTTP read are excluded with `response_overlap`:
+the quote/cancel state for that earlier instant cannot be reconstructed from a later
+decision. Such exclusions count as data-quality limitations, not evidence of no risk.
