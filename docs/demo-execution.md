@@ -146,8 +146,13 @@ Tests use generated temporary keys and a fake exchange for signing, host/route
 restrictions, uncertain writes, restarts, partial fills, cancel races, locks, stop,
 risk caps, and the forecast bridge. A real HTTPS request to demo balance using an
 unregistered ephemeral test key returned the expected 401 on 2026-12-08. No user
-key was read and no account was accessed or order placed for that test. Valid-key
-authentication and actual demo orders/fills still require local demo credentials.
+key was read and no account was accessed or order placed for that test.
+
+Update 2026-12-08: the configured local demo key authenticated successfully and
+read both balance and positions using the verified system CA bundle. The key file
+is at the ignored configured path with permissions 0600. No key values are recorded
+here. Actual demo order placement/cancellation and exchange fills remain unverified;
+the credential check made no order mutations.
 
 ```bash
 PYTHONPATH=src .venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -v

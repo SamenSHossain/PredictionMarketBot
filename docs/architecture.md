@@ -133,6 +133,11 @@ three-sample weather-market capture correctly reported missing quote sides. Thes
 checks verify actual adapter/recorder/replay integration, not forecast accuracy or
 execution quality. Live data files remain local and ignored by Git.
 
+The configured demo key also passed authenticated read-only balance and position
+requests on 2026-12-08. This confirms valid-key signing and account read access;
+actual exchange order placement/cancellation and fills remain unverified. The check
+did not place or cancel orders, and no credential values are stored in these docs.
+
 ## Next implementation boundaries
 
 1. Supply independent point-in-time forecasts for one market family, with resolution labels.
