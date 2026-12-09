@@ -1,6 +1,7 @@
 """Reproducible, credential-free research runs and offline strategy comparisons."""
 
 from collections import Counter
+from copy import deepcopy
 from dataclasses import fields, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -8,8 +9,10 @@ import csv
 import hashlib
 import json
 import math
+import platform
 from pathlib import Path
 import re
+import sys
 from uuid import uuid4
 
 from kalshiquant.capture import CaptureError, PRODUCTION_URL, PRODUCTION_URLS, collect_markets, normalize_trade, read_capture
@@ -118,19 +121,44 @@ def load_experiment(path: Path) -> dict:
         raise ExperimentError("Experiment config is not valid JSON") from None
 
 
+def _source_files() -> dict[str, bytes]:
+    files = {}
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        if path.is_symlink():
+            raise ExperimentError("Source snapshots require regular package files")
+        files[path.name] = path.read_bytes()
+    return files
+
+
+def _source_fingerprint(files: dict[str, bytes]) -> tuple[str, dict]:
+    hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+    canonical = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest(), hashes
+
+
 def implementation_hash() -> str:
-    digest = hashlib.sha256()
-    root = Path(__file__).parent
-    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py', 'evaluation_windows.py', 'liquidation.py'):
-        digest.update(name.encode())
-        digest.update((root / name).read_bytes())
-    return digest.hexdigest()
+    return _source_fingerprint(_source_files())[0]
 
 
 def _write_json(path: Path, value: dict):
     with path.open("x", encoding="utf-8") as handle:
         json.dump(wire(value), handle, indent=2, allow_nan=False)
         handle.write("\n")
+
+
+def _snapshot_source(directory: Path, expected_hash: str):
+    files = _source_files()
+    digest, hashes = _source_fingerprint(files)
+    if digest != expected_hash:
+        raise ExperimentError("Source changed before its snapshot could be saved")
+    package = directory / "source" / "kalshiquant"
+    package.mkdir(parents=True, exist_ok=False)
+    for name, raw in files.items():
+        with (package / name).open("xb") as handle:
+            handle.write(raw)
+    _write_json(directory / "source-manifest.json", {"schema_version": 1,
+                "hash_method": "sha256_of_canonical_file_hashes", "implementation_sha256": digest,
+                "files": hashes, "python_version": sys.version, "platform": platform.platform()})
 
 
 def discover_markets(client: MarketDataClient, config: dict) -> dict:
@@ -193,6 +221,7 @@ def discover_markets(client: MarketDataClient, config: dict) -> dict:
 
 def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prospective: bool = False,
                      fee_records: Path | None = None) -> dict:
+    config = deepcopy(config)
     validate_config(config)
     if not 1 <= len(paths) <= 20 or len({p.resolve() for p in paths}) != len(paths):
         raise ExperimentError("Provide one to twenty unique captures")
@@ -203,6 +232,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
     output_dir.mkdir(parents=True, exist_ok=False)
     _write_json(output_dir / "config.json", config)
     implementation = implementation_hash()
+    _snapshot_source(output_dir, implementation)
     rows, datasets, excluded = [], [], []
     for index, path in enumerate(paths):
         digest = hashlib.sha256()
@@ -312,6 +342,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
 
 
 def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | None = None, progress=None) -> dict:
+    config = deepcopy(config)
     validate_config(config)
     client = client or MarketDataClient(PRODUCTION_URL)
     if client.base_url not in PRODUCTION_URLS:
@@ -319,6 +350,7 @@ def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | N
     run_dir = data_dir / "experiments" / uuid4().hex
     run_dir.mkdir(parents=True, exist_ok=False)
     implementation = implementation_hash()
+    _snapshot_source(run_dir, implementation)
     _write_json(run_dir / "plan.json", {"schema_version": 1, "config": config, "implementation_sha256": implementation,
                                       "sampling_mode": "round_robin",
                                       "created_at": datetime.now(timezone.utc).isoformat()})

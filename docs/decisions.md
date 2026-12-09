@@ -396,3 +396,14 @@ so a stale prediction cannot fill between observations. Reject forecast files on
 controls that would ignore them. Store per-observation selection and the loaded-byte
 SHA-256; share bounded loading/hashing with paper and demo. This validates causal
 plumbing, not a forecast's authenticity or predictive accuracy.
+
+## ADR-032 — Archive the implementation and freeze caller settings
+
+Accepted 2026-12-09. A hash alone cannot recover code that changed before a commit.
+Save all package Python files alongside each experiment/comparison, with per-file
+hashes and interpreter/platform details. Fingerprint the canonical hash manifest,
+check it against the saved implementation ID, and reject source symlinks. Do not
+copy credentials, environments or account data. Deep-copy configuration before
+validation/use so caller mutations cannot alter an active plan. A separate-process
+test replays a comparison using only the archived package and verifies matching
+source IDs/results. Earlier hash-only reports retain their original limitations.
