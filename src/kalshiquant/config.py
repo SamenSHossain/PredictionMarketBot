@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -49,8 +49,8 @@ def load_env_file(path: Path = Path(".env")) -> None:
 class Settings:
     """Validated process settings.
 
-    Phase 0 only supports local read/model/decision loops. Authenticated
-    trading settings may be empty until we add demo execution deliberately.
+    Research settings can omit credentials. Authenticated demo commands validate
+    the environment, destination, and local key separately before execution.
     """
 
     env: str
@@ -58,8 +58,8 @@ class Settings:
     data_dir: Path
     kalshi_rest_base_url: str
     kalshi_ws_base_url: str
-    kalshi_api_key_id: str | None = None
-    kalshi_private_key_path: Path | None = None
+    kalshi_api_key_id: str | None = field(default=None, repr=False)
+    kalshi_private_key_path: Path | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> "Settings":

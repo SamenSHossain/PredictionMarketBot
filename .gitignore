@@ -17,4 +17,8 @@ venv/
 data/
 logs/
 secrets/
+*.pem
+*.key
+*.p12
+*.pfx
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 from pathlib import Path
+import sqlite3
 
 from kalshiquant.config import ConfigError, Settings, load_env_file
 from kalshiquant.logging import configure_logging
@@ -14,6 +16,8 @@ from kalshiquant.research import RecordingError, record_market, replay_recording
 from kalshiquant.models import ModelError, decimal_value
 from kalshiquant.paper import evaluate_recording
 from kalshiquant.strategy import ResearchPolicy
+from kalshiquant.demo_api import ExecutionError
+from kalshiquant.execution import DemoExecutor, stop_execution
 
 
 def main() -> int:
@@ -42,7 +46,35 @@ def main() -> int:
     evaluation.add_argument("--max-contracts", type=int, default=10)
     evaluation.add_argument("--max-forecast-age", type=int, default=300)
     evaluation.add_argument("--max-execution-gap", type=int, default=30)
+    for name, description in (("demo-status", "Reconcile owned demo orders, fills, and positions."),
+                              ("demo-cancel-all", "Cancel orders owned by the local demo journal."),
+                              ("demo-stop", "Persistently block new demo orders; does not cancel orders.")):
+        demo = commands.add_parser(name, help=description)
+        demo.add_argument("--state-dir", type=Path)
+    placement = commands.add_parser("demo-place", help="Place one risk-checked demo limit order.")
+    placement.add_argument("ticker")
+    placement.add_argument("--side", choices=["yes", "no"], required=True)
+    placement.add_argument("--price", required=True, help="Price of the selected outcome in dollars.")
+    placement.add_argument("--quantity", type=int, default=1)
+    placement.add_argument("--ioc", action="store_true", help="Use immediate-or-cancel instead of expiring post-only.")
+    placement.add_argument("--state-dir", type=Path)
+    cancellation = commands.add_parser("demo-cancel", help="Cancel one order owned by the demo journal.")
+    cancellation.add_argument("order_id")
+    cancellation.add_argument("--state-dir", type=Path)
+    cycle = commands.add_parser("demo-cycle", help="Use a fresh forecast to submit at most one demo IOC entry.")
+    cycle.add_argument("ticker")
+    cycle.add_argument("--forecasts", type=Path, required=True)
+    cycle.add_argument("--state-dir", type=Path)
     args = parser.parse_args()
+
+    if args.command == "demo-stop":
+        try:
+            load_env_file()
+            state_dir = args.state_dir or Path(os.environ.get("KQ_DATA_DIR", "data")).expanduser() / "demo"
+            print(json.dumps(stop_execution(state_dir), indent=2))
+        except (ExecutionError, ConfigError, OSError):
+            parser.exit(1, "Unable to write the demo emergency stop; check the state directory and permissions\n")
+        return 0
 
     # Offline analysis must not depend on current API credentials or .env state.
     if args.command in {"replay", "evaluate"}:
@@ -71,6 +103,27 @@ def main() -> int:
     except (ConfigError, OSError) as exc:
         parser.exit(2, f"Configuration error: {exc}\n")
     configure_logging(settings.log_level)
+
+    if args.command.startswith("demo-"):
+        try:
+            executor = DemoExecutor.from_settings(settings, state_dir=args.state_dir)
+            if args.command == "demo-place":
+                result = executor.place(args.ticker, args.side, args.quantity, decimal_value(args.price, "price"), post_only=not args.ioc)
+            elif args.command == "demo-cancel":
+                result = executor.cancel(args.order_id)
+            elif args.command == "demo-cancel-all":
+                result = executor.cancel_all()
+            elif args.command == "demo-cycle":
+                from kalshiquant.demo_cycle import run_demo_cycle
+                result = run_demo_cycle(executor, args.ticker, args.forecasts)
+            else:
+                result = executor.reconcile()
+            print(json.dumps(result, indent=2, allow_nan=False))
+            return 1 if result.get("failed_order_ids") or result.get("unresolved_submissions") else 0
+        except (ExecutionError, ModelError) as exc:
+            parser.exit(1, f"Demo command failed: {exc}\n")
+        except (OSError, sqlite3.Error):
+            parser.exit(1, "Demo state or certificate configuration could not be opened safely\n")
 
     if args.command == "check-config":
         logging.getLogger(__name__).info(

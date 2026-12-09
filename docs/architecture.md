@@ -16,6 +16,9 @@ examples to stay aligned with future code changes.
 | `models.py` | Timestamped external probabilities and a continuous normal-threshold baseline |
 | `strategy.py` | Validated research policy, configurable fee estimates, pure YES/NO entry decisions |
 | `paper.py` | Offline next-observation entry simulation, cash/size checks, and settlement scenarios |
+| `demo_api.py` | Key loading, signing, demo-host/route restrictions, authenticated transport |
+| `execution.py` | Persistent journal, locking, risk checks, order placement/cancellation/reconciliation |
+| `demo_cycle.py` | At most one freshness-limited forecast-driven demo IOC entry |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
@@ -24,12 +27,18 @@ Replay bypasses environment loading and never constructs a network client.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
 
-No orders, balances, transfers, or private-key signing are implemented. Probability
-models and a configurable fee-adjusted entry rule are implemented. Strategies consume normalized
+Authenticated orders, balance reads, and private-key signing are implemented for
+demo only. Transfers and authenticated production access are not implemented.
+Strategies consume normalized
 observations; exchange connectivity and order placement should remain separate.
 The current research module uses the Kalshi snapshot format directly. A second
 venue should motivate an explicit shared observation schema, rather than pretending
 the current binary-contract schema already works for stocks or all other venues.
+
+Demo path: CLI -> demo destination/credential checks -> private signer -> serialized
+risk preflight and persistent intent -> signed V2 order -> acknowledgement -> later
+order/fill reconciliation. The forecast bridge adds a fresh demo snapshot and model
+before that same guarded path. See [demo-execution.md](demo-execution.md).
 
 ## Commands
 
@@ -46,7 +55,8 @@ PYTHONPATH=src python3 -m kalshiquant.cli evaluate examples/threshold-recording.
 
 The first four commands use `.env` from the current working directory; existing
 environment variables win. Defaults select demo. See the [README](../README.md)
-for explicit real-market public-data endpoint overrides. API keys are not used.
+for explicit real-market public-data endpoint overrides. Research commands do not
+use API keys. Authenticated demo commands require separate demo credentials.
 See [research workflow](research-workflow.md) for forecast schemas, fee assumptions,
 simulation rules, and an executable synthetic example.
 

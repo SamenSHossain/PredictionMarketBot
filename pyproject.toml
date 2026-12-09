@@ -9,6 +9,9 @@ description = "Local-first prediction market research and sandbox trading system
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+execution = ["cryptography>=51.0.1,<52"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

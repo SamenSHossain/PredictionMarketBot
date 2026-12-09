@@ -12,7 +12,8 @@ market data -> normalized orderbook -> fair value -> trade/no-trade decision -> 
 ## Current Phase
 
 The local foundation, **read-only market data**, **recording/replay**, and an
-**offline forecast-to-paper-entry loop** are implemented.
+**offline forecast-to-paper-entry loop**, and **authenticated demo execution**
+are implemented.
 
 Phase 0 deliberately avoids AWS, Redis, Docker, and live execution. Those pieces matter later,
 but they add cost and complexity before we have proven the research loop.
@@ -33,7 +34,8 @@ metadata, raw order book, and normalized YES quotes to local JSON.
 
 The team is researching feasibility while seeking scholarly advice. This repository
 does not yet establish a profitable strategy or religious permissibility. There is
-no order placement, account access, deposit requirement, or paid infrastructure.
+no production order placement, deposit requirement, or paid infrastructure.
+Demo order placement and account reads are available with local demo credentials.
 
 Darul Iftaa Chicago's [prediction-market arbitrage ruling](https://daruliftaa.us/fatwa/1546/)
 considers the contracts impermissible even when positions offset the financial risk.
@@ -42,6 +44,33 @@ continues. Research tools can be adapted if the direction changes.
 
 Architecture and behavior are documented in [architecture.md](docs/architecture.md).
 Material choices and tradeoffs are tracked in [decisions.md](docs/decisions.md).
+
+## Demo Orders
+
+Install execution support in the local virtual environment:
+
+```bash
+.venv/bin/python -m pip install -e '.[execution]'
+```
+
+Configure a demo API key ID and private-key path in `.env`, with the PEM kept in
+ignored `secrets/` and file permissions 0600. Then:
+
+```bash
+.venv/bin/python -m kalshiquant.cli demo-status
+.venv/bin/python -m kalshiquant.cli demo-place YOUR_DEMO_TICKER --side yes --price 0.01
+.venv/bin/python -m kalshiquant.cli demo-cancel YOUR_ORDER_ID
+.venv/bin/python -m kalshiquant.cli demo-cycle YOUR_DEMO_TICKER --forecasts YOUR_FORECASTS.json
+.venv/bin/python -m kalshiquant.cli demo-stop
+.venv/bin/python -m kalshiquant.cli demo-cancel-all
+```
+
+Default orders are one-contract, post-only, and expire after at most 30 seconds.
+The adapter rejects production hosts, journals before sending, preserves uncertain
+outcomes, and checks account exposure. `demo-stop` blocks new placements; cancellation
+is a separate command. Read [demo-execution.md](docs/demo-execution.md) for setup,
+limits, state-directory coordination, cancellation recovery, and validation status.
+Never paste private key material into chat.
 
 ## Run the Research Loop
 
@@ -134,12 +163,16 @@ src/kalshiquant/
   models.py       # timestamped probabilities and normal-threshold baseline
   strategy.py     # fee estimates and entry decisions
   paper.py        # next-observation simulation and settlement scenarios
+  demo_api.py     # restricted authenticated demo transport and signing
+  execution.py    # journal, risk limits, order lifecycle, emergency stop
+  demo_cycle.py   # one forecast-driven demo entry
 docs/
   phase-0.md
   git-guidelines.md
   architecture.md
   decisions.md
   research-workflow.md
+  demo-execution.md
 tests/
   test_config.py
 ```
@@ -172,3 +205,4 @@ Current code slices and suggested commit messages:
 - Verified public connectivity: `Diagnose TLS trust failures and verify public API connectivity`
 - Forecasts and decisions: `Add point-in-time forecasts and fee-adjusted trade decisions`
 - Evaluation loop: `Add cash-limited paper evaluation with delayed fills and reproducible reports`
+- Demo execution: `Add secure demo execution with risk limits and persistent order recovery`

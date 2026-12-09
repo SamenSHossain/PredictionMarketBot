@@ -115,3 +115,39 @@ settlement cases, with no claim of realized profit. This makes accounting assump
 inspectable before introducing a more ambitious market-making simulator. Store input
 hashes and full policy in each report. Revisit after independent timestamped forecasts
 and resolution data are available. Existing replay behavior remains observation-only.
+
+## ADR-012 — Demo-only signing and optional maintained cryptography
+
+Accepted 2026-12-08. Add cryptography as an execution extra; keep offline research
+dependency-free. Require owned private PEM files, reject symlinks and permissive
+access, support RSA-PSS SHA-256 and Ed25519, and exclude credentials from repr/logs.
+Exact HTTPS demo endpoints and request routes are allowlisted. Never follow
+authenticated redirects, inherit environment proxies, disable TLS verification,
+or retry writes. Use current V2 writes and current portfolio reads. The cost is
+POSIX-only execution and no proxy support. Revisit those constraints explicitly
+before adding a different platform or transport; never relax host checks silently.
+
+## ADR-013 — Journal before submit; preserve uncertainty through restart
+
+Accepted 2026-12-08. A private SQLite journal with full synchronous commits records
+each UUID and risk reservation before sending. Serialize commands with flock and
+bind the journal to endpoint/key identity. Unknown submissions and cancel races
+block new placement until reconciled. Missing API records do not prove rejection.
+Cancellation remains available without successful fill reads and affects only
+owned orders. Costs include conservative reservations, operator investigation for
+persistently unknown orders, and one-journal-per-demo-account coordination.
+
+## ADR-014 — Small demo limits and one-cycle strategy integration
+
+Accepted 2026-12-08. Default to one-contract post-only orders with broker-side
+expiry, self-trade prevention, and cancel-on-pause. Add independent order, inventory,
+exposure, activity-budget, cash, and placement-rate checks. Account for remote
+positions/orders and local lagging acknowledgements conservatively; never reset
+reservations just because a process restarted. A persistent local stop blocks new
+orders while allowing cancellations. The $0.10 fee allowance is an assumption,
+not a universal guarantee; execution remains demo-only.
+
+The forecast bridge submits at most one IOC entry per invocation. Require
+point-in-time forecasts, fresh local observations, and a deadline checked after
+preflight. This is a concrete execution baseline with limited strategy coverage;
+continuous two-sided market making and production execution remain future work.
