@@ -62,7 +62,8 @@ def main() -> int:
     comparison.add_argument("--windows", type=int, help="Split the later period into 1–10 disjoint evaluation windows.")
     comparison.add_argument("--output-dir", type=Path, required=True, help="New directory for JSON, CSV and Markdown reports.")
     for option, default in (("bankroll", "100"), ("latency", "1"), ("queue-multiplier", "1"),
-                            ("fee-rounding", "0.0001"), ("max-gross-contracts", "10"), ("loss-stop", "0")):
+                            ("fee-rounding", "0.0001"), ("max-gross-contracts", "10"), ("loss-stop", "0"),
+                            ("exit-fee-rate", "0.07")):
         backtest.add_argument("--" + option, default=default)
     replay = commands.add_parser("replay", help="Analyze a recording offline; no account or network needed.")
     replay.add_argument("path", type=Path)
@@ -144,6 +145,7 @@ def main() -> int:
                     queue_model=args.queue_model,
                     bankroll=decimal_value(args.bankroll, "bankroll"),
                     loss_stop=decimal_value(args.loss_stop, "loss_stop"),
+                    exit_fee_rate=decimal_value(args.exit_fee_rate, "exit_fee_rate"),
                     latency_seconds=decimal_value(args.latency, "latency"),
                     queue_multiplier=decimal_value(args.queue_multiplier, "queue_multiplier"),
                     fee_rounding=decimal_value(args.fee_rounding, "fee_rounding"),

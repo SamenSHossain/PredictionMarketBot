@@ -11,6 +11,7 @@ from pathlib import Path
 from kalshiquant.capture import CaptureError, normalize_trade, read_capture
 from kalshiquant.fill_queue import FillQueue, QUEUE_MODELS
 from kalshiquant.fees import rounded_cash_change
+from kalshiquant.liquidation import estimate_exit, midpoint_value
 from kalshiquant.market_data import normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
 from kalshiquant.models import ModelError, timestamp
@@ -29,6 +30,7 @@ class SimulationPolicy:
     fee_rounding: Decimal = Decimal("0.0001")
     max_gross_contracts: Decimal = Decimal("10")
     loss_stop: Decimal = Decimal("0")
+    exit_fee_rate: Decimal = Decimal("0.07")
     quote_ttl_seconds: int = 30
     max_observation_gap_seconds: int = 30
     markout_seconds: int = 10
@@ -38,13 +40,13 @@ class SimulationPolicy:
         if not isinstance(self.queue_model, str) or self.queue_model not in QUEUE_MODELS:
             raise ModelError("Queue model must be strict or price_levels")
         values = (self.bankroll, self.latency_seconds, self.queue_multiplier,
-                  self.fee_rounding, self.max_gross_contracts, self.loss_stop)
+                  self.fee_rounding, self.max_gross_contracts, self.loss_stop, self.exit_fee_rate)
         if any(not isinstance(v, Decimal) or not v.is_finite() for v in values):
             raise ModelError("Simulation parameters must be finite decimals")
         if not (0 < self.bankroll <= 1000000 and 0 <= self.latency_seconds <= 30
                 and 1 <= self.queue_multiplier <= 100 and 0 < self.fee_rounding <= 1
                 and 0 < self.max_gross_contracts <= 10000 and 0 <= self.loss_stop <= self.bankroll
-                ):
+                and 0 <= self.exit_fee_rate <= 1):
             raise ModelError("Simulation bankroll, latency, queue, fee or gross limit is out of range")
         for value in (self.quote_ttl_seconds, self.max_observation_gap_seconds, self.markout_seconds,
                       self.max_markout_delay_seconds):
@@ -216,7 +218,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         midpoint = ((Decimal(normalized["yes_bid"]) + Decimal(normalized["yes_ask"])) / 2
                     if normalized["yes_bid"] is not None and normalized["yes_ask"] is not None
                     and Decimal(normalized["yes_bid"]) < Decimal(normalized["yes_ask"]) else None)
-        equity = cash + held["yes"] * midpoint + held["no"] * (1 - midpoint) if midpoint is not None else None
+        equity = midpoint_value(cash, held, midpoint)
         if equity is not None:
             peak_equity = max(peak_equity, equity)
             max_drawdown = max(max_drawdown, peak_equity - equity)
@@ -291,7 +293,13 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     final = normalize_orderbook(last_snapshot["orderbook_response"])
     bid, ask = final["yes_bid"], final["yes_ask"]
     mid = (Decimal(bid) + Decimal(ask)) / 2 if bid is not None and ask is not None and Decimal(bid) < Decimal(ask) else None
-    equity = cash + held["yes"] * mid + held["no"] * (1 - mid) if mid is not None else None
+    equity = midpoint_value(cash, held, mid)
+    market = last_snapshot["market"]
+    can_exit = (market.get("status") in {"active", "open"} and market.get("close_time") is not None
+                and timestamp(market["close_time"]) > previous_observed)
+    exit_report = estimate_exit(last_snapshot["orderbook_response"], held, policy.exit_fee_rate,
+                                quotes.fee_multiplier, policy.fee_rounding, market_open=can_exit)
+    exit_equity = cash + exit_report["net_proceeds"] if exit_report["complete"] else None
     marked = [f for f in fills if f["markout_per_contract"] is not None]
     marked_quantity = sum((f["quantity"] for f in marked), ZERO)
     missing_markouts = {reason: sum(f["markout_status"] == reason for f in fills)
@@ -309,6 +317,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                  "fill_count": len(fills), "contracts_filled": sum((f["quantity"] for f in fills), ZERO),
                  "fees": total_fees, "cash": cash, "holdings": held, "net_yes_inventory": held["yes"] - held["no"],
                  "midpoint_equity": equity, "simulated_midpoint_pnl": equity - policy.bankroll if equity is not None else None,
+                 "book_exit": exit_report, "book_exit_equity": exit_equity,
+                 "simulated_book_exit_pnl": exit_equity - policy.bankroll if exit_equity is not None else None,
                  "max_midpoint_drawdown": max_drawdown, "max_abs_inventory": max_inventory,
                  "inventory_abs_seconds": inventory_abs_seconds,
                  "time_at_inventory_limit_seconds": time_at_inventory_limit_seconds,
@@ -328,5 +338,6 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                                  "New competing orders during latency are unknown. Queue assumptions are not guaranteed lower bounds.",
                                  "Gaps cancel simulated quotes and skip trades through the recovery book; this can omit adverse fills.",
                                  "Prints overlapping the preceding book response are excluded; their quote/cancel state is unknown.",
-                                 "No liquidation, rebates, fee accumulator refunds or settlement labels; holdings remain fully funded.",
+                                 "Book exit is a separate hypothetical estimate, not an executed liquidation. Holdings stay fully funded.",
+                                 "Exit fee rates and per-level fills are assumptions; rebates, fee refunds and settlement labels are omitted.",
                                  "Fee rate is a configurable assumption; verify series-specific fees before interpreting results."]})

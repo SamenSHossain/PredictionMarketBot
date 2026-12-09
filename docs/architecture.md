@@ -16,6 +16,7 @@ examples to stay aligned with future code changes.
 | `fill_queue.py` | Strict and price-level queue assumptions with forward-only volume accounting |
 | `fees.py` | Timestamped public maker-fee metadata, event overrides and offline availability checks |
 | `evaluation_windows.py` | Disjoint later-period partitions and consistency summaries without selecting a winner |
+| `liquidation.py` | Hypothetical exits through displayed bid depth with explicit taker-fee assumptions |
 | `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
 | `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
 | `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |

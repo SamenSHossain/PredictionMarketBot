@@ -121,7 +121,7 @@ def load_experiment(path: Path) -> dict:
 def implementation_hash() -> str:
     digest = hashlib.sha256()
     root = Path(__file__).parent
-    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py', 'evaluation_windows.py'):
+    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py', 'fill_queue.py', 'fees.py', 'evaluation_windows.py', 'liquidation.py'):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -264,7 +264,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                         reasons.append("data_quality_issues")
                     if profile["strategy"] == "cash": reasons = ["cash_control"]
                     metrics = ("frames", "duration_seconds", "public_trades", "fill_count", "contracts_filled", "fees",
-                               "simulated_midpoint_pnl", "max_midpoint_drawdown", "max_abs_inventory",
+                               "simulated_midpoint_pnl", "simulated_book_exit_pnl", "max_midpoint_drawdown", "max_abs_inventory",
                                "net_yes_inventory", "inventory_abs_seconds", "time_at_inventory_limit_seconds",
                                "mean_markout_after_fees", "failed_frames", "gaps_skipped")
                     rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
@@ -272,6 +272,7 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                                  "fee_mode": fee_source["mode"],
                                  "loss_stop_triggered": report["loss_stop"]["triggered_at"] is not None,
                                  "risk_legs_suppressed": report["loss_stop"]["risk_legs_suppressed"],
+                                 "book_exit_complete": report["book_exit"]["complete"],
                                  **{key: report[key] for key in metrics}, "markout_coverage": str(coverage),
                                  "evidence": "insufficient" if reasons else "simulation_thresholds_met",
                                  "reasons": ";".join(reasons), "report": filename})

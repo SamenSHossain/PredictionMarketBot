@@ -355,6 +355,16 @@ Record trigger and suppression counts. Do not describe this as liquidation or a
 guaranteed loss cap: open inventory and unsampled moves can produce larger losses.
 This remains an offline policy; authenticated demo behavior is unchanged.
 
+## ADR-028 — Report a separate depth-limited exit valuation
+
+Accepted 2026-12-09. Keep midpoint marks, but also estimate exiting funded holdings
+through final YES/NO bid depth with explicit taker-rate assumptions. Walk best prices
+first, preserve unsold quantities, reject closed/crossed/zero-price exits, and leave
+total exit P&L unknown when depth is insufficient. Reuse a common six-decimal fee
+then balance-alignment calculation without accumulator refunds. This is a hypothetical
+diagnostic, not execution or guaranteed proceeds. Costs include unknown depth survival,
+per-counterparty rounding and potentially inferior forced exits versus paired payouts.
+
 ## ADR-029 — Resize simulated stopped exits after partial fills
 
 Accepted 2026-12-09. A stopped account may hold less than one contract after a partial
@@ -368,3 +378,11 @@ Validation includes a same-price replacement race: an old whole-contract ask can
 remain active when the stopped exit plan shrinks to a partial position. Replace an
 order whenever its remaining quantity exceeds the desired quantity, even if price
 is unchanged. Retain smaller safe partial orders to preserve queue priority.
+
+## ADR-030 — Preserve known cash and matched-pair value without quotes
+
+Accepted 2026-12-09. A missing final midpoint does not make flat cash or equal YES/NO
+holdings unvalued. Mark equal holdings as cash plus their fixed $1 pair payout; retain
+unknown midpoint value for unmatched exposure. This is a valuation identity, not
+immediate collateral redemption or an available book exit. Post-trade price checks
+still require an actual timely midpoint observation.
