@@ -210,11 +210,13 @@ class ExperimentTests(TestCase):
     def test_run_seals_settings_before_collection_and_never_constructs_execution(self):
         self.write([(snapshot(1), []), (snapshot(5), [])])
         candidate = {"selected": [{"ticker": "TEST"}]}
-        def collect(ticker, directory, **kwargs):
+        def collect(tickers, directory, **kwargs):
             self.assertTrue((directory / "plan.json").is_file())
-            return {"path": str(self.path), "failed": 0, "complete": True, "reason": "completed"}
+            self.assertEqual(tickers, ["TEST"])
+            return {"captures": [{"path": str(self.path), "failed": 0, "complete": True, "reason": "completed"}],
+                    "interrupted": False, "complete": True}
         with patch("kalshiquant.experiments.discover_markets", return_value=candidate):
-            with patch("kalshiquant.experiments.collect_production", side_effect=collect):
+            with patch("kalshiquant.experiments.collect_markets", side_effect=collect):
                 result = run_experiment(config(), self.root, client=Mock(base_url=PRODUCTION_URL))
         self.assertTrue(result["complete"])
         summary = json.loads(Path(result["summary"]).read_text())

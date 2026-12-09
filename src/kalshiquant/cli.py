@@ -127,7 +127,8 @@ def main() -> int:
             if args.command == "replay":
                 result = replay_recording(args.path)
             elif args.command == "research-compare":
-                result = compare_captures(args.paths, load_experiment(args.config), args.output_dir)
+                config = load_experiment(args.config)
+                result = compare_captures(args.paths, config, args.output_dir)
             elif args.command == "backtest-maker":
                 simulation = SimulationPolicy(
                     bankroll=decimal_value(args.bankroll, "bankroll"),

@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from uuid import uuid4
 
-from kalshiquant.capture import CaptureError, PRODUCTION_URL, PRODUCTION_URLS, collect_production, normalize_trade, read_capture
+from kalshiquant.capture import CaptureError, PRODUCTION_URL, PRODUCTION_URLS, collect_markets, normalize_trade, read_capture
 from kalshiquant.maker_backtest import SimulationPolicy, backtest_maker
 from kalshiquant.market_data import MarketDataClient, MarketDataError, normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, wire
@@ -106,7 +106,7 @@ def load_experiment(path: Path) -> dict:
 def implementation_hash() -> str:
     digest = hashlib.sha256()
     root = Path(__file__).parent
-    for name in ("models.py", "strategy.py", "market_data.py", "capture.py", "market_maker.py", "research_quotes.py", "maker_backtest.py", "experiments.py"):
+    for name in ('models.py', 'strategy.py', 'market_data.py', 'capture.py', 'market_maker.py', 'research_quotes.py', 'maker_backtest.py', 'experiments.py'):
         digest.update(name.encode())
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -151,7 +151,8 @@ def discover_markets(client: MarketDataClient, config: dict) -> dict:
                 raise ExperimentError("inactive_or_unsupported_contract")
             if bid is None or ask is None or not Decimal("0.05") <= Decimal(bid) < Decimal(ask) <= Decimal("0.95") or Decimal(ask) - Decimal(bid) > Decimal("0.10"):
                 raise ExperimentError("unsuitable_book")
-            # Allow the entire serial collection budget plus a close buffer.
+            # All markets are visited each round. Allow two seconds per market
+            # for HTTP work; this is an estimate, not a runtime guarantee.
             required = max(config["min_seconds_to_close"], config["markets"] * config["samples"] * (config["interval_seconds"] + 2) + 60)
             if (timestamp(market["close_time"]) - now).total_seconds() < required:
                 raise ExperimentError("closing_too_soon")
@@ -182,15 +183,30 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
     output_dir.mkdir(parents=True, exist_ok=False)
     _write_json(output_dir / "config.json", config)
     implementation = implementation_hash()
-    rows, datasets = [], []
+    rows, datasets, excluded = [], [], []
     for index, path in enumerate(paths):
-        frame_count = sum(event["type"] == "market_frame" for event in read_capture(path))
+        digest = hashlib.sha256()
+        frame_count = 0
+        first_at = last_at = ticker = None
+        for event in read_capture(path, digest=digest):
+            if event["type"] == "capture_start":
+                ticker = event["ticker"]
+            elif event["type"] == "market_frame":
+                frame_count += 1
+                last_at = timestamp(event["snapshot"]["observed_at"])
+                first_at = first_at or last_at
         split = int(Decimal(frame_count) * (1 - Decimal(config["evaluation_fraction"])))
-        if not 1 <= split < frame_count:
-            raise ExperimentError("Each capture needs at least two frames for chronological evaluation")
-        dataset = {"path": str(path), "development_frames": split, "evaluation_frames": frame_count - split}
+        partitions = [("development", 0, split), ("evaluation", split, frame_count)] if 1 <= split < frame_count else []
+        if not partitions:
+            excluded.append({"path": str(path), "sha256": digest.hexdigest(), "frames": frame_count,
+                             "reason": "not_enough_frames_for_requested_periods"})
+            continue
+        split = partitions[0][2]
+        dataset = {"path": str(path), "sha256": digest.hexdigest(), "development_frames": split,
+                   "evaluation_frames": frame_count - split,
+                   "partitions": [{"name": name, "start": first, "end": last} for name, first, last in partitions]}
         datasets.append(dataset)
-        for partition, first, last in (("development", 0, split), ("evaluation", split, frame_count)):
+        for partition, first, last in partitions:
             for profile in config["profiles"]:
                 for stress in config["stresses"]:
                     quote = _policy(QuotePolicy, profile["quotes"])
@@ -217,7 +233,8 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                     if profile["strategy"] == "cash": reasons = ["cash_control"]
                     metrics = ("frames", "duration_seconds", "public_trades", "fill_count", "contracts_filled", "fees",
                                "simulated_midpoint_pnl", "max_midpoint_drawdown", "max_abs_inventory",
-                               "net_yes_inventory", "mean_markout_after_fees", "failed_frames", "gaps_skipped")
+                               "net_yes_inventory",
+                               "mean_markout_after_fees", "failed_frames", "gaps_skipped")
                     rows.append({"ticker": report["ticker"], "dataset": index, "partition": partition,
                                  "profile": profile["name"], "stress": stress["name"],
                                  **{key: report[key] for key in metrics}, "markout_coverage": str(coverage),
@@ -225,8 +242,12 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
                                  "reasons": ";".join(reasons), "report": filename})
     if implementation_hash() != implementation:
         raise ExperimentError("Research implementation changed during comparison; rerun with stable code")
+    _write_json(output_dir / "excluded-captures.json", {"captures": excluded})
+    if not rows:
+        raise ExperimentError("No captures have enough frames to compare; inspect excluded-captures.json")
     result = {"schema_version": 1, "implementation_sha256": implementation, "config": config,
-              "settings_fixed_before_capture": prospective, "datasets": datasets, "comparisons": rows,
+              "settings_fixed_before_capture": prospective, "datasets": datasets, "excluded_datasets": excluded,
+              "comparisons": rows,
               "interpretation": "No strategy is selected automatically. Thresholds are screening rules, not statistical proof or trading approval.",
               "capital_assumption": "Each dataset/partition/case starts with its own bankroll; rows are not a pooled portfolio."}
     _write_json(output_dir / "summary.json", result)
@@ -242,7 +263,8 @@ def compare_captures(paths: list[Path], config: dict, output_dir: Path, *, prosp
             values = (row[key] for key in ("ticker", "partition", "profile", "stress", "fill_count", "fees", "simulated_midpoint_pnl", "max_midpoint_drawdown", "evidence"))
             handle.write("| " + " | ".join(str(value).replace("|", "\\|").replace("\n", " ") for value in values) + " |\n")
     return {"output_dir": str(output_dir), "summary": str(output_dir / "summary.json"),
-            "cases": len(rows), "datasets": len(paths), "evidence_sufficient_cases": sum(row["evidence"] == "simulation_thresholds_met" for row in rows)}
+            "cases": len(rows), "datasets": len(datasets), "excluded_datasets": len(excluded),
+            "evidence_sufficient_cases": sum(row["evidence"] == "simulation_thresholds_met" for row in rows)}
 
 
 def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | None = None, progress=None) -> dict:
@@ -254,6 +276,7 @@ def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | N
     run_dir.mkdir(parents=True, exist_ok=False)
     implementation = implementation_hash()
     _write_json(run_dir / "plan.json", {"schema_version": 1, "config": config, "implementation_sha256": implementation,
+                                      "sampling_mode": "round_robin",
                                       "created_at": datetime.now(timezone.utc).isoformat()})
     captures = []
     try:
@@ -261,15 +284,15 @@ def run_experiment(config: dict, data_dir: Path, *, client: MarketDataClient | N
         _write_json(run_dir / "selection.json", selection)
         if len(selection["selected"]) < config["collection"]["markets"]:
             raise ExperimentError("Not enough eligible active markets; inspect selection.json or use existing captures")
-        for market in selection["selected"]:
-            ticker = market["ticker"]
-            if progress: progress({"run_dir": str(run_dir), "ticker": ticker, "stage": "collecting"})
-            collection = collect_production(ticker, run_dir, samples=config["collection"]["samples"],
-                                            interval=config["collection"]["interval_seconds"], client=client,
-                                            progress=progress)
-            captures.append(collection)
-            if collection["reason"] == "interrupted":
-                raise ExperimentError("Collection interrupted; captures are preserved for offline comparison")
+        tickers = [market["ticker"] for market in selection["selected"]]
+        if progress:
+            progress({"run_dir": str(run_dir), "tickers": tickers, "stage": "collecting"})
+        collection = collect_markets(tickers, run_dir, samples=config["collection"]["samples"],
+                                     interval=config["collection"]["interval_seconds"], client=client, progress=progress)
+        captures = collection["captures"]
+        _write_json(run_dir / "collection.json", collection)
+        if collection["interrupted"]:
+            raise KeyboardInterrupt
         if implementation_hash() != implementation:
             raise ExperimentError("Research code changed after the plan was saved; compare captures as retrospective research")
         result = compare_captures([Path(c["path"]) for c in captures], config, run_dir / "reports", prospective=True)

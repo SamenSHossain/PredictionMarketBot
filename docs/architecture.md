@@ -12,7 +12,7 @@ examples to stay aligned with future code changes.
 | `config.py` | Literal local environment loading and settings validation |
 | `logging.py` | JSON process logs with explicit structured context |
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
-| `capture.py` | Explicitly keyless production books/trades capture, overlap deduplication, timing and validation |
+| `capture.py` | Keyless recording in market rounds, with independent files, timing, deduplication, activity and error budgets |
 | `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
 | `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
 | `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |

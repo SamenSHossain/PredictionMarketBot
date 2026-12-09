@@ -265,3 +265,29 @@ on macOS/Linux and Python 3.11/3.14, with read-only permissions and no credentia
 Document teammate setup and short imperative commit subjects. Hosted matrix success
 remains unverified until Actions runs pass. Revisit containers or cloud collection
 when measured workloads or reproducibility require them.
+
+## ADR-022 — Record selected markets in the same collection rounds
+
+Accepted 2026-12-09. The first two-market experiment found the second market quiet
+after waiting for the entire first capture. Visit every selected market each round
+with sequential GETs and a pause after the round. Keep independent files, watermarks,
+duplicate ledgers and three-error budgets. Continue healthy markets if one stops;
+finish every open capture on normal interruption. Preserve quiet data rather than
+substituting a more favorable market. Add group identifiers and activity summaries
+as optional version-1 fields, keeping old captures and single-market commands readable.
+
+Comparison excludes only inputs without enough frames for two periods, lists each
+exclusion and its hash, and still processes healthy inputs. If all are excluded,
+write the reasons and fail without a success summary. This prevents one unavailable
+market from hiding useful data while preserving failure evidence for reviewers.
+
+Costs: requests are still non-atomic, one slow request delays others, and repeated
+metadata/trade pagination adds to the sampling period. Discovery activity is still
+not a guarantee of sustained liquidity. Revisit streaming or bounded concurrent
+reads if measured delays prevent useful evaluation. This closes the current branch's
+collection/research workflow; further pricing hypotheses should use a separate PR.
+
+Validation update 2026-12-09: the bounded live follow-up completed thirty frames on
+each of two markets, recording 551 trades with no request errors or late exclusions.
+All sixty comparisons completed; none met the evidence screen. The local suite passes
+136 tests. See [the research note](research-2026-12-09.md) for the local artifact path.
