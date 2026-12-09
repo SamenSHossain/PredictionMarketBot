@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
-import hashlib
 import json
 import math
 import os
@@ -110,7 +109,7 @@ def run_market_maker(executor: DemoExecutor, ticker: str, *, cycles: int = 3, in
             deadline = time.monotonic() + max_runtime_seconds
             emit("run_start", ticker=ticker, cycles=cycles, interval_seconds=interval,
                  policy=asdict(policy), reference_mode="external_forecast" if forecasts else "book_microprice",
-                 forecast_sha256=hashlib.sha256(forecast_path.read_bytes()).hexdigest() if forecast_path else None)
+                 forecast_sha256=forecasts.sha256 if forecasts else None)
             try:
                 start = executor.reconcile()
                 if start["stopped"]:

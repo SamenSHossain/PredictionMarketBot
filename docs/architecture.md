@@ -21,7 +21,7 @@ examples to stay aligned with future code changes.
 | `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
 | `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |
 | `research.py` | Bounded recording, versioned event files, offline replay and observation-quality summaries |
-| `models.py` | Timestamped external probabilities and a continuous normal-threshold baseline |
+| `models.py` | Bounded forecast loading, exact hashes, point-in-time probabilities and threshold baseline |
 | `strategy.py` | Validated research policy, configurable fee estimates, pure YES/NO entry decisions |
 | `paper.py` | Offline next-observation entry simulation, cash/size checks, and settlement scenarios |
 | `demo_api.py` | Key loading, signing, demo-host/route restrictions, authenticated transport |

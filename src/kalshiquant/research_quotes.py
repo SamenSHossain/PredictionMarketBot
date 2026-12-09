@@ -11,13 +11,14 @@ STRATEGIES = {"adaptive", "fixed", "join", "cash"}
 
 
 def research_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy,
-                    state: QuoteState, strategy: str) -> tuple[dict, QuoteState]:
+                    state: QuoteState, strategy: str, *, probability_yes: Decimal | None = None,
+                    source: str | None = None) -> tuple[dict, QuoteState]:
     if strategy not in STRATEGIES:
         raise ModelError("Unknown research strategy")
     if strategy == "cash":
         return {"action": "pause", "reason": "cash_control", "legs": []}, state
     if strategy == "adaptive":
-        return plan_quotes(snapshot, inventory, policy, state)
+        return plan_quotes(snapshot, inventory, policy, state, probability_yes=probability_yes, source=source)
     # Disable smoothing, skew and volatility widening for simple controls.
     baseline = replace(policy, reference_mode="midpoint", alpha=Decimal("1"),
                        inventory_skew=Decimal("0"), inventory_edge_relief=Decimal("0"), volatility_multiplier=Decimal("0"),

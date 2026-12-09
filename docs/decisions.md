@@ -386,3 +386,13 @@ holdings unvalued. Mark equal holdings as cash plus their fixed $1 pair payout; 
 unknown midpoint value for unmatched exposure. This is a valuation identity, not
 immediate collateral redemption or an available book exit. Post-trade price checks
 still require an actual timely midpoint observation.
+
+## ADR-031 — Reuse point-in-time forecasts in maker backtests
+
+Accepted 2026-12-09. Connect existing forecast files to offline adaptive quotes.
+Require ticker identity, newest-available selection and explicit freshness, with no
+market-price fallback when a file was supplied. Cap order expiry at forecast expiry,
+so a stale prediction cannot fill between observations. Reject forecast files on
+controls that would ignore them. Store per-observation selection and the loaded-byte
+SHA-256; share bounded loading/hashing with paper and demo. This validates causal
+plumbing, not a forecast's authenticity or predictive accuracy.

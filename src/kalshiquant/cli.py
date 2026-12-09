@@ -50,6 +50,8 @@ def main() -> int:
     backtest.add_argument("--output", type=Path)
     backtest.add_argument("--strategy", choices=["adaptive", "fixed", "join", "cash"], default="adaptive")
     backtest.add_argument("--queue-model", choices=["strict", "price_levels"], default="strict")
+    backtest.add_argument("--forecasts", type=Path)
+    backtest.add_argument("--max-forecast-age", type=int, default=300)
     research = commands.add_parser("research-run", help="Discover active real markets, record public data, and compare strategies without credentials.")
     research.add_argument("--config", type=Path, default=Path("experiments/maker.json"))
     research.add_argument("--samples", type=int, help="Override the bounded sample count per market.")
@@ -146,11 +148,13 @@ def main() -> int:
                     bankroll=decimal_value(args.bankroll, "bankroll"),
                     loss_stop=decimal_value(args.loss_stop, "loss_stop"),
                     exit_fee_rate=decimal_value(args.exit_fee_rate, "exit_fee_rate"),
+                    max_forecast_age_seconds=args.max_forecast_age,
                     latency_seconds=decimal_value(args.latency, "latency"),
                     queue_multiplier=decimal_value(args.queue_multiplier, "queue_multiplier"),
                     fee_rounding=decimal_value(args.fee_rounding, "fee_rounding"),
                     max_gross_contracts=decimal_value(args.max_gross_contracts, "max_gross_contracts"))
-                result = backtest_maker(args.path, quote_policy(), simulation, strategy=args.strategy)
+                result = backtest_maker(args.path, quote_policy(), simulation, strategy=args.strategy,
+                                        forecast_path=args.forecasts)
             elif args.command == "quote-plan":
                 snapshot = json.loads(args.path.read_text(encoding="utf-8"))
                 plan, state = plan_quotes(snapshot, decimal_value(args.inventory, "inventory"), quote_policy())

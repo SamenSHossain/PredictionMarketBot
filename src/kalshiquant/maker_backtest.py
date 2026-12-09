@@ -14,7 +14,7 @@ from kalshiquant.fees import rounded_cash_change
 from kalshiquant.liquidation import estimate_exit, midpoint_value
 from kalshiquant.market_data import normalize_orderbook
 from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
-from kalshiquant.models import ModelError, timestamp
+from kalshiquant.models import ForecastSeries, ModelError, timestamp
 from kalshiquant.research_quotes import STRATEGIES, research_quotes
 
 
@@ -35,6 +35,7 @@ class SimulationPolicy:
     max_observation_gap_seconds: int = 30
     markout_seconds: int = 10
     max_markout_delay_seconds: int = 5
+    max_forecast_age_seconds: int = 300
 
     def __post_init__(self):
         if not isinstance(self.queue_model, str) or self.queue_model not in QUEUE_MODELS:
@@ -52,6 +53,8 @@ class SimulationPolicy:
                       self.max_markout_delay_seconds):
             if type(value) is not int or not 1 <= value <= 300:
                 raise ModelError("Simulation time limits must be whole seconds between 1 and 300")
+        if type(self.max_forecast_age_seconds) is not int or not 1 <= self.max_forecast_age_seconds <= 86400:
+            raise ModelError("Forecast age must be between one second and one day")
 
 
 def fill_fee(price, quantity, quotes: QuotePolicy, policy: SimulationPolicy):
@@ -62,10 +65,14 @@ def fill_fee(price, quantity, quotes: QuotePolicy, policy: SimulationPolicy):
 
 def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                    policy: SimulationPolicy | None = None, *, strategy: str = "adaptive",
-                   start_frame: int = 0, end_frame: int | None = None) -> dict:
+                   start_frame: int = 0, end_frame: int | None = None, forecast_path: Path | None = None) -> dict:
     quotes, policy = quotes or QuotePolicy(), policy or SimulationPolicy()
     if strategy not in STRATEGIES:
         raise ModelError("Unknown research strategy")
+    if forecast_path is not None and strategy != "adaptive":
+        raise ModelError("External forecasts apply only to the adaptive strategy; run controls without them")
+    forecasts = ForecastSeries.load(forecast_path) if forecast_path else None
+    forecast_observations = []
     if (type(start_frame) is not int or start_frame < 0 or
             end_frame is not None and (type(end_frame) is not int or end_frame <= start_frame)):
         raise ModelError("Invalid evaluation frame range")
@@ -112,6 +119,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
         kind = event["type"]
         if kind == "capture_start":
             start = event
+            if forecasts and forecasts.ticker != start["ticker"]:
+                raise ModelError("Forecast ticker does not match the recorded market")
             continue
         if kind == "capture_end":
             footer = event["summary"]
@@ -240,7 +249,20 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
 
         track_exposure(now)
         inventory = held["yes"] - held["no"]
-        plan, state = research_quotes(snapshot, inventory, quotes, state, strategy)
+        forecast = forecasts.at(now, policy.max_forecast_age_seconds) if forecasts else None
+        if forecast and now >= forecast.as_of + timedelta(seconds=policy.max_forecast_age_seconds):
+            forecast = None
+        if forecasts:
+            forecast_observations.append({"observed_at": now.isoformat(),
+                                          "as_of": forecast.as_of.isoformat() if forecast else None,
+                                          "source": forecast.source if forecast else None,
+                                          "probability_yes": forecast.probability_yes if forecast else None})
+        if forecasts and forecast is None:
+            plan = {"reason": "no_available_fresh_forecast", "legs": []}
+        else:
+            plan, state = research_quotes(snapshot, inventory, quotes, state, strategy,
+                                         probability_yes=forecast.probability_yes if forecast else None,
+                                         source=forecast.source if forecast else None)
         if loss_stop_triggered_at is not None:
             reducing = []
             for leg in plan["legs"]:
@@ -282,6 +304,8 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             levels = snapshot["orderbook_response"]["orderbook_fp"][side + "_dollars"]
             queue = FillQueue.from_book(levels, leg["price"], policy.queue_multiplier, policy.queue_model)
             expires_at = now + timedelta(seconds=policy.quote_ttl_seconds)
+            if forecast:
+                expires_at = min(expires_at, forecast.as_of + timedelta(seconds=policy.max_forecast_age_seconds))
             active[side] = {**leg, "remaining": quantity, "queue": queue,
                             "fee_reserve": fee_reserve,
                             "activates_at": now + timedelta(seconds=float(policy.latency_seconds)),
@@ -306,6 +330,9 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                         for reason in ("pending", "data_gap", "missed_window")}
     return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v2", "ticker": start["ticker"],
                  "strategy": strategy, "frame_range": {"start": start_frame, "end": end_frame},
+                 "reference_mode": "external_forecast" if forecasts else quotes.reference_mode,
+                 "forecast_sha256": forecasts.sha256 if forecasts else None,
+                 "forecast_observations": forecast_observations,
                  "performance_evidence": "insufficient_no_fills" if not fills else "simulation_only",
                  "input_path": str(path), "input_sha256": digest.hexdigest(), "capture_complete": footer["complete"],
                  "quote_policy": asdict(quotes), "simulation_policy": asdict(policy),
