@@ -22,11 +22,24 @@ make research SAMPLES=120 MARKETS=2
 
 The example is synthetic. The short research run discovers active real markets,
 records public books/trades and compares five strategies under three stress settings.
-`make research` requests a longer run of 1,800 samples per market, roughly two hours
-plus network time. Both modes use public reads and need no production key or money.
+`make research` requests a longer run of 1,800 samples per market, at least one hour
+plus network time. Every round visits each market before pausing. Both modes use
+public reads and need no production key or money.
 Settings are saved before collection. Reports separate earlier/later periods and
 show fills, fees, drawdown, inventory and adverse markouts.
 See [developer setup](docs/development.md) and [experiments](docs/experiments.md).
+
+Research now includes alternate queue assumptions, controlled position reduction,
+loss stops, partial exits, recorded market fees, separate evaluation windows, and
+depth-limited exit values. Runs save their source code and settings for replay.
+The extended public-data test recorded 1,200 observations and 5,602 trades; results
+remain mixed after estimated exits. See the [research findings](docs/research-2026-12-09.md#extended-simulator-and-algorithm-tests).
+
+```bash
+make research CONFIG=experiments/recorded-fees.json SAMPLES=120 MARKETS=2
+.venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl \
+  --forecasts examples/maker-forecasts.json
+```
 
 The local foundation, **read-only market data**, **recording/replay**, and an
 **offline forecast-to-paper-entry loop**, and **authenticated demo execution**

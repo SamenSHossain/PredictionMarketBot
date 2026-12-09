@@ -13,11 +13,11 @@ examples to stay aligned with future code changes.
 | `logging.py` | JSON process logs with explicit structured context |
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
 | `capture.py` | Keyless recording in market rounds, with independent files, timing, deduplication, activity and error budgets |
+| `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
 | `fill_queue.py` | Strict and price-level queue assumptions with forward-only volume accounting |
 | `fees.py` | Timestamped public maker-fee metadata, event overrides and offline availability checks |
-| `evaluation_windows.py` | Disjoint later-period partitions and consistency summaries without selecting a winner |
 | `liquidation.py` | Hypothetical exits through displayed bid depth with explicit taker-fee assumptions |
-| `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
+| `evaluation_windows.py` | Disjoint later-period partitions and consistency summaries without selecting a winner |
 | `research_quotes.py` | Research-only cash, fixed-midpoint and best-book controls; adaptive reuses the actual planner |
 | `experiments.py` | Validated settings, activity discovery, saved plans, chronological evaluation and JSON/CSV reports |
 | `research.py` | Bounded recording, versioned event files, offline replay and observation-quality summaries |
@@ -47,6 +47,21 @@ reproducibility. See [experiments](experiments.md) and [development](development
 Capture hashes are computed from the bytes consumed during validation, rather than
 a later second read. Comparisons reject a changed input hash between cases, and
 source hashes include the model/fee helpers as well as the orchestration modules.
+New experiments archive every package Python source file under `source/kalshiquant/`
+and record per-file hashes plus Python/platform information in `source-manifest.json`.
+The combined implementation hash covers the canonical file-hash manifest. Configuration
+is copied before a run so caller mutations cannot rewrite its saved plan. Archive
+contents exclude local environments, credentials and account data.
+Experiments may explicitly select recorded fee metadata. Before collection, public
+market/event/series reads resolve identities and event overrides into `fee-records.json`.
+Offline replay validates the file hash, rejects unknown/flat schedules, future metadata
+and stale records, then replaces pricing/accounting fee rates consistently. Default
+experiments retain their explicit assumed fees; no online lookup occurs during replay.
+Optional `evaluation_windows` splits the later period into up to ten disjoint windows.
+Each starts flat and creates quotes from its own observations. Window consistency
+counts traded wins/losses separately from no-fill or missing-value windows; it does
+not pool datasets or claim statistical independence. JSON/CSV summaries accompany
+the complete per-window reports.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
 
@@ -143,7 +158,17 @@ observations are recorded as failed attempts. Unsupported schemas fail explicitl
 ## Interpretation limits
 
 Production capture requires 1–10,000 attempts and 1–60 second pauses. It stops after
-three consecutive errors, preserves failures, and writes a footer on Ctrl-C. Trades
+three consecutive errors per market, preserves failures, and writes a footer on Ctrl-C.
+One coordinator polls up to four markets each round, then pauses. Every market owns
+its file, watermark and duplicate ledger. Requests are sequential; they are not
+simultaneous snapshots and a slow request delays the next market. Failed markets
+stop independently; quiet markets remain in the data. New headers add a collection
+ID, market count and sampling mode without changing the version-1 envelope. Footers
+add accepted-trade counts, first/last trade times and the longest observed trade gap.
+These gaps describe observed prints, not proof that the venue published every trade.
+`collection.json` preserves group results. Reports list captures with too few frames
+in `excluded-captures.json` and still compare valid inputs; all-excluded inputs fail
+explicitly without a success summary. Trades
 are fetched through complete bounded pagination (at most ten 1,000-row pages per
 window), with two seconds of overlap, ID deduplication, direction validation, and
 explicit exclusions for late prints. Startup overlap is ignored rather than called
@@ -157,6 +182,13 @@ fills, and fully funded YES/NO holdings. Partial fills charge rounded fees separ
 Data gaps cancel simulated quotes and skip fills through recovery. Reports include
 input SHA-256, both policies, fill exclusion counts, midpoint valuation, settlement
 scenarios and delayed markouts. No-fill runs explicitly identify insufficient evidence.
+Reports now identify simulation version `maker_rest_trade_queue_v2`. The default
+strict queue retains its original fill rule; the optional price-level model also
+consumes known better-price queue at the exact observed trade price, without filling
+our order until its own limit is reached. Neither model credits cancellations.
+Ten-second markouts require a valid read within five further seconds and no intervening
+recorded gap. Missed, gap-affected and still-pending checks stay null and are counted
+separately, preventing stale observations from looking like timely measurements.
 See [maker research](maker-research.md) for exact defaults and known fill-model biases.
 
 REST polling misses changes between samples. Recorded quotes do not establish
