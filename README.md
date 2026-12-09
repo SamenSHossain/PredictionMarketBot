@@ -15,6 +15,15 @@ The local foundation, **read-only market data**, **recording/replay**, and an
 **offline forecast-to-paper-entry loop**, and **authenticated demo execution**
 are implemented.
 
+The first **two-sided demo market maker** is also implemented: inventory-aware quotes,
+fee/movement-aware spreads, a bounded runner, quote replacement, and automatic cleanup.
+Learn the algorithm and run the example in [market-making.md](docs/market-making.md).
+
+```bash
+.venv/bin/python -m kalshiquant.cli quote-plan examples/market-making-snapshot.json
+.venv/bin/python -m kalshiquant.cli demo-make YOUR_DEMO_TICKER --cycles 3 --interval 5
+```
+
 Phase 0 deliberately avoids AWS, Redis, Docker, and live execution. Those pieces matter later,
 but they add cost and complexity before we have proven the research loop.
 
@@ -71,6 +80,11 @@ outcomes, and checks account exposure. `demo-stop` blocks new placements; cancel
 is a separate command. Read [demo-execution.md](docs/demo-execution.md) for setup,
 limits, state-directory coordination, cancellation recovery, and validation status.
 Never paste private key material into chat.
+
+Validation: an actual one-contract $0.01 post-only demo order was accepted, observed
+resting, canceled, and reconciled on 2026-12-08. It produced no fills or positions.
+See [demo execution validation](docs/demo-execution.md) for the private report path
+and the remaining unverified execution paths.
 
 ## Run the Research Loop
 
@@ -166,6 +180,8 @@ src/kalshiquant/
   demo_api.py     # restricted authenticated demo transport and signing
   execution.py    # journal, risk limits, order lifecycle, emergency stop
   demo_cycle.py   # one forecast-driven demo entry
+  market_maker.py # pure two-sided inventory-aware quoting
+  maker_runner.py # bounded quote sessions and cleanup
 docs/
   phase-0.md
   git-guidelines.md
@@ -173,6 +189,7 @@ docs/
   decisions.md
   research-workflow.md
   demo-execution.md
+  market-making.md
 tests/
   test_config.py
 ```
@@ -206,3 +223,5 @@ Current code slices and suggested commit messages:
 - Forecasts and decisions: `Add point-in-time forecasts and fee-adjusted trade decisions`
 - Evaluation loop: `Add cash-limited paper evaluation with delayed fills and reproducible reports`
 - Demo execution: `Add secure demo execution with risk limits and persistent order recovery`
+- Quoting algorithm: `Add inventory-aware two-sided market-making quotes`
+- Bounded runner: `Run demo market making with quote replacement and automatic cleanup`

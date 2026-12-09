@@ -18,6 +18,7 @@ from kalshiquant.paper import evaluate_recording
 from kalshiquant.strategy import ResearchPolicy
 from kalshiquant.demo_api import ExecutionError
 from kalshiquant.execution import DemoExecutor, stop_execution
+from kalshiquant.market_maker import QuotePolicy, plan_quotes, wire
 
 
 def main() -> int:
@@ -65,7 +66,26 @@ def main() -> int:
     cycle.add_argument("ticker")
     cycle.add_argument("--forecasts", type=Path, required=True)
     cycle.add_argument("--state-dir", type=Path)
+    preview = commands.add_parser("quote-plan", help="Explain two-sided quotes for a saved snapshot, offline.")
+    preview.add_argument("path", type=Path)
+    preview.add_argument("--inventory", default="0")
+    maker = commands.add_parser("demo-make", help="Run a finite inventory-aware demo market-making session.")
+    maker.add_argument("ticker")
+    maker.add_argument("--cycles", type=int, default=3)
+    maker.add_argument("--interval", type=float, default=5)
+    maker.add_argument("--max-runtime", type=int, default=120)
+    maker.add_argument("--forecasts", type=Path)
+    maker.add_argument("--state-dir", type=Path)
+    for command in (preview, maker):
+        for option, default in (("half-spread", "0.03"), ("min-edge", "0.01"), ("inventory-skew", "0.01"),
+                                ("max-inventory", "2"), ("maker-fee-rate", "0.0175"), ("fee-multiplier", "1")):
+            command.add_argument("--" + option, default=default)
     args = parser.parse_args()
+
+    def quote_policy():
+        return QuotePolicy(min_half_spread=decimal_value(args.half_spread, "half_spread"),
+                           **{name: decimal_value(getattr(args, name), name) for name in
+                              ("min_edge", "inventory_skew", "max_inventory", "maker_fee_rate", "fee_multiplier")})
 
     if args.command == "demo-stop":
         try:
@@ -77,10 +97,14 @@ def main() -> int:
         return 0
 
     # Offline analysis must not depend on current API credentials or .env state.
-    if args.command in {"replay", "evaluate"}:
+    if args.command in {"replay", "evaluate", "quote-plan"}:
         try:
             if args.command == "replay":
                 result = replay_recording(args.path)
+            elif args.command == "quote-plan":
+                snapshot = json.loads(args.path.read_text(encoding="utf-8"))
+                plan, state = plan_quotes(snapshot, decimal_value(args.inventory, "inventory"), quote_policy())
+                result = wire(plan)
             else:
                 decimal_fields = {name: decimal_value(getattr(args, name), name) for name in
                                   ("bankroll", "min_edge", "slippage", "fee_rate", "fee_multiplier", "fee_rounding")}
@@ -93,7 +117,7 @@ def main() -> int:
                 with args.output.open("x", encoding="utf-8") as handle:
                     handle.write(rendered + "\n")
             print(rendered)
-        except (RecordingError, ModelError, OSError) as exc:
+        except (RecordingError, ModelError, MarketDataError, OSError, json.JSONDecodeError) as exc:
             parser.exit(1, f"Offline research failed: {exc}\n")
         return 0
 
@@ -116,9 +140,18 @@ def main() -> int:
             elif args.command == "demo-cycle":
                 from kalshiquant.demo_cycle import run_demo_cycle
                 result = run_demo_cycle(executor, args.ticker, args.forecasts)
+            elif args.command == "demo-make":
+                from kalshiquant.maker_runner import run_market_maker
+                result = run_market_maker(executor, args.ticker, cycles=args.cycles, interval=args.interval,
+                                         policy=quote_policy(), forecast_path=args.forecasts,
+                                         max_runtime_seconds=args.max_runtime)
             else:
                 result = executor.reconcile()
             print(json.dumps(result, indent=2, allow_nan=False))
+            if result.get("interrupted"):
+                return 130
+            if args.command == "demo-make" and (result.get("reason") not in {"completed", "runtime_limit"} or not result.get("cleanup_complete")):
+                return 1
             return 1 if result.get("failed_order_ids") or result.get("unresolved_submissions") else 0
         except (ExecutionError, ModelError) as exc:
             parser.exit(1, f"Demo command failed: {exc}\n")

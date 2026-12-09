@@ -19,6 +19,8 @@ examples to stay aligned with future code changes.
 | `demo_api.py` | Key loading, signing, demo-host/route restrictions, authenticated transport |
 | `execution.py` | Persistent journal, locking, risk checks, order placement/cancellation/reconciliation |
 | `demo_cycle.py` | At most one freshness-limited forecast-driven demo IOC entry |
+| `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees |
+| `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
@@ -39,6 +41,15 @@ Demo path: CLI -> demo destination/credential checks -> private signer -> serial
 risk preflight and persistent intent -> signed V2 order -> acknowledgement -> later
 order/fill reconciliation. The forecast bridge adds a fresh demo snapshot and model
 before that same guarded path. See [demo-execution.md](demo-execution.md).
+
+Market-making path: reconcile -> subtract own resting size -> reference/volatility
+estimate -> inventory-adjusted quote plan -> retain or cancel/reconcile old quotes
+-> sequential guarded post-only placement -> final owned-order cleanup and account
+reconciliation. See [market-making.md](market-making.md) for the equations and worked
+examples. The runner reuses the existing execution journal and risk controls.
+It holds the writer lock across the whole bounded session; same-thread nested
+executor calls reuse its connection. A terminal order with a complete fill ledger
+is not repeatedly fetched from the exchange, avoiding redundant history requests.
 
 ## Commands
 
@@ -134,9 +145,12 @@ checks verify actual adapter/recorder/replay integration, not forecast accuracy 
 execution quality. Live data files remain local and ignored by Git.
 
 The configured demo key also passed authenticated read-only balance and position
-requests on 2026-12-08. This confirms valid-key signing and account read access;
-actual exchange order placement/cancellation and fills remain unverified. The check
-did not place or cancel orders, and no credential values are stored in these docs.
+requests on 2026-12-08. This confirms valid-key signing and account read access.
+A subsequent authorized lifecycle check placed one post-only demo YES contract at
+$0.01, observed it resting, canceled it, and reconciled the terminal canceled state
+with zero filled and zero remaining. No positions resulted. Actual exchange fills
+and continuous-operation reliability remain unverified. No credential values are
+stored in these docs; the private report is referenced in [demo-execution.md](demo-execution.md).
 
 ## Next implementation boundaries
 

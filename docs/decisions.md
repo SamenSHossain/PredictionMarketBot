@@ -151,3 +151,48 @@ The forecast bridge submits at most one IOC entry per invocation. Require
 point-in-time forecasts, fresh local observations, and a deadline checked after
 preflight. This is a concrete execution baseline with limited strategy coverage;
 continuous two-sided market making and production execution remain future work.
+
+Validation update 2026-12-08: the one-contract $0.01 post-only demo lifecycle passed
+on `feat/demo-order-lifecycle` using the existing adapter: accepted, resting,
+cancellation acknowledged, and final canceled state reconciled with no fill or
+remaining quantity. This verifies placement/cancellation and the no-fill recovery
+path, not the actual exchange-fill path or strategy performance. No implementation
+change was needed for this test.
+
+## ADR-015 — A transparent inventory-aware quoting baseline
+
+Accepted 2026-12-08. Add two-sided whole-cent quotes around a smoothed external-book
+microprice, optionally replaced by a point-in-time independent probability. Remove
+own resting size before computing the book estimate. Widen for movement and fees,
+pause on discontinuities, shift the reservation price against inventory, and suppress
+the risk-increasing leg at the inventory cap. The book model is not independent
+evidence of fair value or profitability. Keep model calculations pure and explainable.
+Revisit reference selection and parameters using measured post-fill adverse moves.
+
+## ADR-016 — Finite quote sessions, one writer, and explicit cleanup
+
+Accepted 2026-12-08. Hold one execution-journal lease across a bounded maker session,
+with same-thread nested calls reusing the existing connection. Keep unchanged quotes;
+cancel and reconcile changed quotes before replacement. Place sequential post-only
+legs under the existing caps and a short plan deadline. Preserve uncertain writes,
+always attempt owned-order cleanup, and persist a stop if final orders/fills/inventory
+cannot be reconciled. Stop-marker writes remain independent of the writer lease.
+
+Confirmed terminal orders are skipped only when their stored fills sum to the
+confirmed filled count; incomplete ledgers continue reconciliation. Log plans,
+snapshot paths, orders, fees, and account state locally. Cash change is not labeled
+strategy P&L. Costs are conservative inventory accounting, REST latency, a limited
+session budget, and sequential rather than atomic quote placement.
+
+## ADR-017 — Accept real decimal-strike tickers without accepting URL controls
+
+Accepted 2026-12-08. Live discovery returned a weather ticker containing a decimal
+point. Permit dots after an initial alphanumeric character in identifiers and the
+single-segment route patterns. Continue rejecting slashes, percent escapes, query
+strings, fragments, header delimiters, and dot-only path components. Preserve the
+exact demo-host allowlist. A regression test covers the discovered ticker shape.
+
+Validation update 2026-12-08: the bounded maker completed three real demo cycles,
+submitted a YES bid/ask pair, retained unchanged quotes, canceled both on exit,
+and reconciled flat inventory with unchanged $100 demo cash. No fills occurred.
+The report path and exact quote prices are recorded in [market-making.md](market-making.md).
