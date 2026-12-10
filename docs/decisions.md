@@ -407,3 +407,18 @@ copy credentials, environments or account data. Deep-copy configuration before
 validation/use so caller mutations cannot alter an active plan. A separate-process
 test replays a comparison using only the archived package and verifies matching
 source IDs/results. Earlier hash-only reports retain their original limitations.
+
+## ADR-033 — Keep external strategy studies outside the package
+
+Accepted 2026-12-10. Worked answers to LB Trading's three public challenges, a gauge
+of its published statistics and a public-tape study live in `studies/lbtrading/`, with
+tests in `tests/test_lbtrading_*.py`. They are standard-library scripts that the bot
+does not import, so the package stays Kalshi-only (ADR-006) and experiment archives
+(ADR-032) still contain exactly the code that produced a result. The study reads
+public, keyless endpoints of Kalshi and Polymarket and public files from lbtrading.com;
+it sends no orders and no credentials. Its Polymarket parsing is a research reference
+for exact matching, not a second venue adapter. Costs: a small public GET helper is
+duplicated, the pinned team and rule-text reference must be re-audited whenever either
+venue rewords its rules, and study results are not covered by experiment archives.
+Move a model into the package only together with an experiment that uses it through
+the existing forecast or quote interfaces. See [the research note](research-2026-12-10.md).

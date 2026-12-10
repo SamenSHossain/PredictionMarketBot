@@ -241,6 +241,13 @@ docs/
   maker-research.md
 tests/
   test_config.py
+studies/lbtrading/      # external strategy study; not imported by the package
+  window_binary.py      # fair YES for start-versus-end window contracts
+  market_match.py       # exact Kalshi/Polymarket game matching, false when unsure
+  complement_quotes.py  # event-level YES offers under YES-biased taker flow
+  taker_flow.py         # public-tape sample of taker direction
+  window_tape.py        # late-window prices of averaged and point-fixed contracts
+  stats_gauge.py        # recompute LB Trading's published metrics
 ```
 
 ## Next Milestones
@@ -274,3 +281,10 @@ Current code slices and suggested commit messages:
 - Demo execution: `Add secure demo execution with risk limits and persistent order recovery`
 - Quoting algorithm: `Add inventory-aware two-sided market-making quotes`
 - Bounded runner: `Run demo market making with quote replacement and automatic cleanup`
+- Window model study: `Add window binary fair-value study`
+- Matcher study: `Add exact Kalshi-Polymarket game matcher study`
+- Event quote study: `Add event-level quote study for YES-biased flow`
+- Tape study: `Add public tape taker-flow study`
+- Fixing check: `Add tape check of averaged and point-fixed window contracts`
+- Stats gauge: `Add LB Trading stats gauge`
+- Study records: `Document LB Trading study and study boundary`

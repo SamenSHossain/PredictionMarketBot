@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-09. Working implementation, not a production trading system.
+Last updated: 2026-12-10. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -228,6 +228,34 @@ $0.01, observed it resting, canceled it, and reconciled the terminal canceled st
 with zero filled and zero remaining. No positions resulted. Actual exchange fills
 and continuous-operation reliability remain unverified. No credential values are
 stored in these docs; the private report is referenced in [demo-execution.md](demo-execution.md).
+
+## External strategy studies
+
+`studies/lbtrading/` holds research that is deliberately not part of the package
+(ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
+cannot place orders. Each file runs on the standard library alone.
+
+| File | Purpose |
+| --- | --- |
+| `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
+| `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
+| `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
+| `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
+| `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
+| `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
+
+```bash
+python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
+python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
+python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
+python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
+python3 studies/lbtrading/window_tape.py report data/lbtrading/tape
+```
+
+The three scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+`window_tape.py` reads the `trades.csv` that `taker_flow.py fetch` wrote.
+Results, verification status and limits are in
+[the 2026-12-10 research note](research-2026-12-10.md).
 
 ## Next implementation boundaries
 
