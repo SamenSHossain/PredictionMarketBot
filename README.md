@@ -299,3 +299,4 @@ Current code slices and suggested commit messages:
 - Fetch checks: `Refuse answers the report could not read in the round-trip fetch`
 - Test gaps: `Close test gaps found by mutation testing`
 - Bitcoin review: `Correct the Bitcoin reading in the round-trip note`
+- Queue place: `Report the Bitcoin replay by queue place, entry size and delay`

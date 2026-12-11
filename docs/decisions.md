@@ -434,26 +434,31 @@ a replay of complete public tapes under explicit queue assumptions for the exit 
 in the queue, a stated number of contracts ahead with no credit for cancellations, and
 last in the queue), and a measurement of how far past each exit price the market first
 traded. On 48 settled Ether and Solana 15-minute markets a fixed exit one, two or five
-cents from every maker fill between 10¢ and 90¢ lost money under each assumption;
-outside that band a one-cent exit could not be told from zero. On ten Bitcoin markets,
-which traded far more contracts, the one-cent exit could not be told from zero in the
-best case, each trip alone at the front of its queue (-0.09¢, -0.44 to +0.23). It lost
-there with entries of up to 1,000 contracts or a one-second delay, and it lost 1.0¢
-behind 1,000 contracts and 1.4¢ at the back of the queue under the default settings.
-Books read after the sampled windows held a median of 6,300 contracts at the best
-Bitcoin price, which would put a new order between those two. Between 10¢ and 90¢ no row
-for all entries showed a blind fixed exit earning money at settlement, under any
-assumption or setting. Outside that band the Bitcoin rows were positive (+0.2¢ for a
-one-cent exit, +0.7¢ for five cents) in a sample where no market turned after trading
-beyond 90¢ or below 10¢: a rare loss that ten windows did not contain, not an edge. The
-package's maker therefore keeps quoting around its reference price with inventory skew
-([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
+cents from every maker fill between 10¢ and 90¢ lost money under each assumption and
+each setting of the replay; outside that band a one-cent exit could not be told from
+zero. On ten Bitcoin markets, which traded far more contracts, the result of the
+one-cent exit turned on its place in the queue. First in its queue, each trip alone, it
+could not be told from zero at the default settings (-0.09¢, -0.44 to +0.23) and lost
+with entries of up to 1,000 contracts or a one-second delay. With entries of up to 10
+contracts and the exit resting within a tenth of a second of the fill it made +0.32¢ to
++0.48¢ (+0.48¢ with no delay, +0.33 to +0.60): the replay's most generous case, an order
+already first in its queue when the entry fills, picked after the single settings had
+been seen. With 100 contracts ahead no setting showed a gain that could be told from
+zero, and from 1,000 contracts back the exit lost under every setting (-0.66¢ to
+-2.11¢). Books read after the sampled windows held a median of 6,300 contracts at the
+best Bitcoin price, behind which the replay gives -1.38¢ (-2.20 to -0.62). So the replay
+showed a gain only from a place at the front of the queue, which the rule does not
+provide. Outside 10¢ to 90¢ the Bitcoin rows were positive (+0.2¢ for a one-cent exit,
++0.7¢ for five cents) in a sample where no market turned after trading beyond 90¢ or
+below 10¢: a rare loss that ten windows did not contain, and so no evidence of an edge.
+The package's maker therefore keeps quoting around its reference price with inventory
+skew ([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
 floor to the maker only together with a recorded-book experiment that runs it through
 `backtest-maker` and its queue models (ADR-019, ADR-023). Study files stay under the
 git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of each sampled market,
 oldest first, `slot_ts` holding the market's close), `windows.csv` (one row per market
 with its result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and
-limits: a tape has prints only, with no books and no cancellations; replayed entries
-are fills that went to other traders; the sample is one week; and the description of
-the mechanism has no published source. See section 6 of
+limits: a tape has prints only, with no books and no cancellations; replayed entries are
+fills that went to other traders; the sample is one week; and the description of the
+mechanism has no published source. See section 6 of
 [the research note](research-2026-12-10.md).
