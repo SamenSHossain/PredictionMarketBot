@@ -3,6 +3,7 @@
 import contextlib
 import csv
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 from pathlib import Path
@@ -28,12 +29,17 @@ FILLED, RESULT, HELD = (3, 5, 7, 9), (4, 6, 8, 10), (11, 12, 13, 14)
 TIMES = ("1s", "5s", "30s", "close")
 
 
-def percentile_interval(tops, bottoms, resamples, seed=0):
-    """The report's interval, written out: whole rows drawn with replacement, 2.5th and 97.5th percentile of the ratio."""
+def resampled(tops, bottoms, resamples, seed=0):
+    """What the report takes its intervals from, written out: ratios of sums in cents over whole rows drawn with replacement, sorted."""
     count = len(tops)
     rng = random.Random(seed * 1_000_003 + count)
-    values = sorted(100 * sum(tops[index] for index in draw) / sum(bottoms[index] for index in draw)
-                    for draw in (rng.choices(range(count), k=count) for _ in range(resamples)))
+    return sorted(100 * sum(tops[index] for index in draw) / sum(bottoms[index] for index in draw)
+                  for draw in (rng.choices(range(count), k=count) for _ in range(resamples)))
+
+
+def percentile_interval(tops, bottoms, resamples, seed=0):
+    """The report's interval: the 2.5th and 97.5th percentile of the resampled ratios, at rounded positions."""
+    values = resampled(tops, bottoms, resamples, seed)
     return values[round(0.025 * (resamples - 1))], values[round(0.975 * (resamples - 1))]
 
 
@@ -147,6 +153,7 @@ class ArithmeticTests(TestCase):
         self.assertIsNone(required_completion(0.01, 0.05, 0.006))                      # more than half the threshold per contract
         self.assertIsNone(required_completion(0.01, 0.05, 0.006, settles=True))
         self.assertIsNone(required_completion(0.01, 0.00, 0.02, settles=True))
+        self.assertIsNone(required_completion(0.01, 0.00, 0.01, settles=True))        # nothing left to divide by
         self.assertAlmostEqual(required_completion(0.01, 0.0, 0.005), 1.0)
         for bad in ((0.0, 0.05, 0.0), (0.01, -0.01, 0.0), (0.01, 0.05, -0.001), (0.01, float("inf"), 0.0)):
             with self.assertRaises(TripError):
@@ -169,6 +176,11 @@ class ArithmeticTests(TestCase):
                          {"yes_price": 0.46, "bid_side": "no", "bid_price": 0.54, "basis": "released", "locks": -0.04})
         self.assertEqual(exit_order(0.50, False, 0.01, fair=0.56, edge=0.005, release=0.03),
                          {"yes_price": 0.55, "bid_side": "yes", "bid_price": 0.55, "basis": "released", "locks": -0.05})
+        # Sums that binary fractions put a hair off the grid land on their own tick: 0.13 + 0.01 is just above 14 ticks,
+        # 0.06 - 0.01 just below 5, and 57 ticks of 0.01 are not exactly 0.57.
+        self.assertEqual(exit_order(0.13, True, 0.01)["yes_price"], 0.14)
+        self.assertEqual(exit_order(0.06, False, 0.01)["yes_price"], 0.05)
+        self.assertEqual(exit_order(0.56, True, 0.01), {"yes_price": 0.57, "bid_side": "no", "bid_price": 0.43, "basis": "threshold", "locks": 0.01})
         # Tapered grid near the ends, and no price left inside (0, 1).
         self.assertEqual(exit_order(0.985, True, 0.002, tick=0.001)["yes_price"], 0.987)
         self.assertIsNone(exit_order(0.985, True, 0.01))
@@ -183,7 +195,7 @@ class AccountTests(TestCase):
     TAPE = [pr(0, False, 10, 0.50),      # maker buys 10 at 50
             pr(1, False, 5, 0.48),       # maker buys 5 at 48
             pr(2, True, 8, 0.51),        # maker sells 8
-            pr(70, True, 12, 0.47)]      # maker sells 12: 7 close the rest, 5 open a short
+            pr(30, True, 12, 0.47)]      # maker sells 12: 7 close the rest, 5 open a short
 
     def test_newest_first_pairs_quick_round_trips(self):
         account = maker_account(self.TAPE, 1.0)
@@ -191,14 +203,19 @@ class AccountTests(TestCase):
         self.assertAlmostEqual(account["margin"], 5 * 0.03 + 3 * 0.01 + 7 * -0.03)
         self.assertEqual((account["contracts"], account["paired"], account["open"]), (35.0, 15.0, 5.0))
         self.assertAlmostEqual(account["open_result"], 5 * (0.47 - 1.0))
-        self.assertEqual(account["paired_within"], {"1s": 5.0, "10s": 8.0, "60s": 8.0})
+        self.assertEqual(account["paired_within"], {"1s": 5.0, "10s": 8.0, "60s": 15.0})
 
     def test_oldest_first_moves_result_between_the_parts_only(self):
         first, last = maker_account(self.TAPE, 1.0, oldest_first=True), maker_account(self.TAPE, 1.0)
         # 8 sold at 51 against the 50 lot; 12 sold at 47: 2 against 50, 5 against 48, 5 open.
         self.assertAlmostEqual(first["margin"], 8 * 0.01 + 2 * -0.03 + 5 * -0.01)
-        self.assertEqual(first["paired_within"], {"1s": 0.0, "10s": 8.0, "60s": 8.0})
+        self.assertEqual(first["paired_within"], {"1s": 0.0, "10s": 8.0, "60s": 15.0})
         self.assertAlmostEqual(first["margin"] + first["open_result"], last["margin"] + last["open_result"])
+
+    def test_pairs_are_counted_by_how_long_the_contract_was_held(self):
+        # One lot bought at time 0 is sold off after exactly 1, 10 and 60 seconds, and the last contract after 60.5.
+        tape = [pr(0, False, 4, 0.50), pr(1, True, 1, 0.51), pr(10, True, 1, 0.51), pr(60, True, 1, 0.51), pr(60.5, True, 1, 0.51)]
+        self.assertEqual(maker_account(tape, 0.0)["paired_within"], {"1s": 1.0, "10s": 2.0, "60s": 3.0})
 
     def test_total_is_minus_the_takers_result(self):
         rng = random.Random(7)
@@ -299,12 +316,21 @@ class ReplayTests(TestCase):
         self.assertNotIn((0.01, TOUCH, SOLD, TAIL, LAST), cells)
         self.assertEqual(self.cell(cells, TOUCH, SOLD, threshold=0.002, band=TAIL, bucket=LAST)[0], 1)
         self.assertEqual(cells[(None, HOLD, BOUGHT, TAIL, LAST)][0], 1)
+        firsts = crossings(tape, self.WINDOW, (0.01, 0.002))
+        self.assertEqual(sorted(key for key in firsts if key[2:4] == (TAIL, LAST)),
+                         [(0.002, BOUGHT, TAIL, LAST, 0.995), (0.002, SOLD, TAIL, LAST, 0.004)])
+        # An exit exactly at 0 or at 1 is no exit either.
+        ends = [pr(100, False, 1, 0.99), pr(101, True, 1, 0.01)]
+        self.assertEqual(crossings(ends, self.WINDOW, (0.01,)), {})
+        self.assertEqual({key[1] for key in replay(ends, self.WINDOW, (0.01,))}, {HOLD})
         for bad in ({"thresholds": ()}, {"thresholds": (0.0,)}, {"thresholds": (0.01,), "lot": 0}, {"thresholds": (0.01,), "delay": -1},
                     {"thresholds": (0.01,), "queues": (0,)}, {"thresholds": (0.01,), "horizons": (0.0,)},
-                    {"thresholds": (0.01, 0.01)}, {"thresholds": (0.01,), "queues": (5, 5)}, {"thresholds": (0.01,), "marks": "mid"}):
+                    {"thresholds": (0.01, 0.01)}, {"thresholds": (0.01,), "queues": (5, 5)}, {"thresholds": (0.01,), "marks": "mid"},
+                    {"thresholds": (0.01,), "delay": float("inf")}, {"thresholds": (0.01,), "lot": float("inf")}):
             with self.assertRaises(TripError):
                 replay(tape, self.WINDOW, **bad)
-        for bad in ({"thresholds": ()}, {"thresholds": (0.01, 0.01)}, {"thresholds": (0.01,), "lot": 0}, {"thresholds": (0.01,), "delay": -1}):
+        for bad in ({"thresholds": ()}, {"thresholds": (0.01, 0.01)}, {"thresholds": (0.01,), "lot": 0}, {"thresholds": (0.01,), "delay": -1},
+                    {"thresholds": (0.01,), "delay": float("inf")}, {"thresholds": (0.01,), "lot": float("inf")}):
             with self.assertRaises(TripError):
                 crossings(tape, self.WINDOW, **bad)
         # A tape out of time order would be replayed against the wrong later prints.
@@ -314,8 +340,9 @@ class ReplayTests(TestCase):
 
     def test_bands_and_buckets_at_their_edges(self):
         # 10 and 90 cents belong to the middle; 300 seconds left is no longer early and 60 no longer late.
-        tape = [pr(699.5, False, 1, 0.10), pr(700, False, 1, 0.099), pr(700, True, 1, 0.90), pr(700, True, 1, 0.901),
-                pr(939.5, False, 1, 0.50), pr(940, False, 1, 0.50)]
+        # The time that counts is the entry's: the two entries just before an edge are less than the delay away from it.
+        tape = [pr(699.9, False, 1, 0.10), pr(700, False, 1, 0.099), pr(700, True, 1, 0.90), pr(700, True, 1, 0.901),
+                pr(939.9, False, 1, 0.50), pr(940, False, 1, 0.50)]
         cells = replay(tape, self.WINDOW, (0.002,))
         count = lambda side, band, bucket: cells.get((None, HOLD, side, band, bucket), [0])[0]  # noqa: E731
         self.assertEqual((count(BOUGHT, MIDDLE, EARLY), count(BOUGHT, TAIL, LATE), count(SOLD, MIDDLE, LATE), count(SOLD, TAIL, LATE)), (1, 1, 1, 1))
@@ -355,6 +382,22 @@ class ReplayTests(TestCase):
         # Until both kinds of taker have traded there is only the last print to go by.
         one_sided = [pr(0, False, 1, 0.50), pr(1, False, 1, 0.48), pr(40, False, 1, 0.45)]
         self.assertEqual(replay(one_sided, self.WINDOW, (0.01,), marks=MARK_SIDES), replay(one_sided, self.WINDOW, (0.01,)))
+
+    def test_prices_are_read_to_the_fourth_decimal(self):
+        # Takers sold at 50.01 and bought at 50.02: halfway is 50.015, which is not a price on the grid.
+        tape = [pr(0, False, 1, 0.5001), pr(0.5, True, 1, 0.5002)]
+        cells = replay(tape, self.WINDOW, (0.01,), marks=MARK_SIDES)
+        for side, held in ((BOUGHT, (0.00005, 0.00005, 0.00005, 0.4999)), (SOLD, (0.00005, 0.00005, 0.00005, -0.4998))):
+            for index, want in zip(RESULT, held):
+                self.assertAlmostEqual(cells[(None, HOLD, side, MIDDLE, EARLY)][index], want, places=9)
+        last = replay(tape, self.WINDOW, (0.01,))
+        self.assertAlmostEqual(last[(None, HOLD, BOUGHT, MIDDLE, EARLY)][RESULT[0]], 0.0001, places=9)
+        self.assertAlmostEqual(last[(None, HOLD, SOLD, MIDDLE, EARLY)][RESULT[0]], 0.0, places=9)
+        self.assertEqual(sorted(key[4] for key in crossings(tape, self.WINDOW, (0.01,))), [0.5001, 0.5002])
+        # Off the grid by a tenth of a step, by almost half a step, from below, and by far less than any price moves.
+        for bad in (0.50001, 0.500049, 0.49996, 0.5000000002):
+            with self.assertRaises(TripError):
+                replay([pr(0, False, 1, bad)], self.WINDOW, (0.01,))
 
     def test_replay_equals_a_print_by_print_recount(self):
         # Random tape on a one-cent grid with tied instants; every cell is recomputed by walking all later prints.
@@ -618,9 +661,14 @@ class ReportTests(TestCase):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
             self.write(directory, [("R-1", "KXREP15M", 1_796_000_400, 1.0, rows(ReplayTests.TAPE)),
-                                   ("A-1", "KXACC15M", 1_796_001_300, 1.0, rows(AccountTests.TAPE))])
+                                   ("A-1", "KXACC15M", 1_796_001_300, 1.0, rows(AccountTests.TAPE)),
+                                   ("E-1", "KXREP15M", 1_796_002_200, 0.0, []),                     # listed, never traded
+                                   ("O-1", "KXONE15M", 1_796_003_100, 0.0, [(10.0, "no", 3.0, 0.40)])])
             result = report(directory, thresholds=(0.01,), queues=(2, 5), resamples=100)
-        self.assertEqual((result["markets"], result["clock_windows"], result["prints"], result["marks"]), (2, 2, 10, "last"))
+            with self.assertRaises(TripError):
+                report(directory, resamples=-1)
+        self.assertEqual((result["markets"], result["clock_windows"], result["prints"], result["marks"]), (3, 3, 11, "last"))
+        self.assertEqual((result["markets_without_prints"], result["series"]), (["E-1"], ["KXACC15M", "KXONE15M", "KXREP15M"]))
         pick = lambda kind, **want: next(row for row in result[kind] if all(row[name] == value for name, value in want.items()))  # noqa: E731
         group = {"band": MIDDLE, "seconds_left": "all", "maker": "both", "series": "KXREP15M"}
         # Bought and sold cells of the replay tape at the front of the queue: filled, result, and value with no exit.
@@ -655,13 +703,20 @@ class ReportTests(TestCase):
         self.assertAlmostEqual(first["no_edge_reached_share"]["with_overshoot"], sum(size * room / (room + 0.01 + jump) for size, room in rooms) / 44)
         self.assertAlmostEqual(first["no_edge_reached_share"]["with_overshoot"],
                                sum(size * no_edge_completion(room, 0.01, overshoot=jump) for size, room in rooms) / 44)
-        # The account tape: 35 contracts, 15 pairs (5 within a second, 8 within ten) for -0.03, 5 left open at 47.
+        # One maker buy of 3 at 40 and nothing after it: the exit is never reached, so there is no jump to describe.
+        never = pick("exit_first_reached", threshold=0.01, **{**group, "series": "KXONE15M"})
+        self.assertEqual((never["contracts"], never["reached_share"], never["first_print_beyond_share_of_reached"]), (3.0, 0.0, None))
+        self.assertEqual(never["overshoot_cents"], {"per_reached_contract": None, "when_beyond": None})
+        self.assertAlmostEqual(never["no_edge_reached_share"]["with_overshoot"], 0.40 / 0.41)
+        self.assertAlmostEqual(never["sold_at_exit_price_cents_per_contract"]["value"], -40.0)
+        self.assertAlmostEqual(never["given_away_cents_per_contract"]["value"], 0.0)
+        # The account tape: 35 contracts, 15 pairs (5 within a second, 8 within ten, all within a minute) for -0.03, 5 left open at 47.
         account = result["maker_account"]["KXACC15M"]
         self.assertEqual((account["clock_windows"], account["contracts"]), (1, 35.0))
         self.assertAlmostEqual(account["paired_share_of_contracts"], 30 / 35)
         self.assertAlmostEqual(account["open_share_of_contracts"], 5 / 35)
         self.assertAlmostEqual(account["margin_cents_per_pair"], 100 * -0.03 / 15)
-        self.assertEqual(account["paired_within_share"], {"1s": 5 / 15, "10s": 8 / 15, "60s": 8 / 15})
+        self.assertEqual(account["paired_within_share"], {"1s": 5 / 15, "10s": 8 / 15, "60s": 15 / 15})
         self.assertAlmostEqual(account["open_result_cents_per_open_contract"], -53.0)
         self.assertAlmostEqual(account["margin_cents_per_contract"]["value"], 100 * -0.03 / 35)
         self.assertAlmostEqual(account["open_result_cents_per_contract"]["value"], 100 * -2.65 / 35)
@@ -672,45 +727,117 @@ class ReportTests(TestCase):
         self.assertEqual(LEAST_WINDOWS, 10)
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            self.write(directory, self.markets(windows=10))
-            ten = report(directory, thresholds=(0.01,), queues=(), resamples=120, seed=4)
+            self.write(directory, self.markets(windows=12))
+            twelve = report(directory, thresholds=(0.01,), queues=(), resamples=60, seed=4)
             windows, by_market = read_windows(directory / "windows.csv"), tapes(read_prints(directory / "trades.csv"))
+            self.write(directory, self.markets(windows=10))
+            ten = report(directory, thresholds=(0.01,), queues=(), resamples=60, seed=4)
             self.write(directory, self.markets(windows=9))
-            nine = report(directory, thresholds=(0.01,), queues=(), resamples=120, seed=4)
+            nine = report(directory, thresholds=(0.01,), queues=(), resamples=60, seed=4)
         group = {"band": MIDDLE, "seconds_left": "all", "maker": "both", "series": "all"}
-        pick = lambda result, **want: next(row for row in result["threshold_exits"]  # noqa: E731
-                                           if all(row[name] == value for name, value in {**group, **want}.items()))
-        self.assertEqual((ten["markets"], ten["clock_windows"], nine["clock_windows"]), (26, 10, 9))
+        pick = lambda result, kind="threshold_exits", **want: next(row for row in result[kind]  # noqa: E731
+                                                                   if all(row[name] == value for name, value in {**group, **want}.items()))
+        self.assertEqual((twelve["markets"], twelve["clock_windows"], ten["clock_windows"], nine["clock_windows"]), (30, 12, 10, 9))
+        self.assertIsNotNone(pick(ten, rule=TOUCH)["result_cents_per_contract"]["close"]["low"])
+        self.assertIsNotNone(pick(ten, "exit_first_reached")["given_away_cents_per_contract"]["low"])
         self.assertIsNone(pick(nine, rule=TOUCH)["result_cents_per_contract"]["close"]["low"])
+        self.assertIsNone(pick(nine, "exit_first_reached")["given_away_cents_per_contract"]["low"])
         self.assertIsNone(nine["maker_account"]["all"]["total_cents_per_contract"]["high"])
-        # The same sums per clock window, from the replay of each market, and the percentiles written out.
-        sums = {}
+        # The same sums per clock window, from each market's own measurements, and the percentiles written out. The
+        # tickers that end in -10 and -11 sort before -2; the windows are drawn in time order all the same.
+        sums, reach, accounts = {}, {}, {}
+
+        def add(rows, close, cell):
+            rows[close] = [have + more for have, more in zip(rows.get(close, [0.0] * len(cell)), cell)]
+
         for ticker, tape in by_market.items():
-            cells = replay(tape, windows[ticker], (0.01,))
-            for (_, rule, _, band, _), cell in cells.items():
+            window = windows[ticker]
+            for (_, rule, _, band, _), cell in replay(tape, window, (0.01,)).items():
                 if (rule, band) == (TOUCH, MIDDLE):
-                    row = sums.setdefault(windows[ticker].close, [0.0] * len(cell))
-                    row[:] = [have + more for have, more in zip(row, cell)]
-        per_window = [sums[close] for close in sorted(sums)]
-        self.assertEqual(len(per_window), 10)
+                    add(sums, window.close, cell)
+            for (_, _, band, _, _), cell in crossings(tape, window, (0.01,)).items():
+                if band == MIDDLE:
+                    add(reach, window.close, cell)
+            account = maker_account(tape, window.settlement)
+            add(accounts, window.close, [account["contracts"], account["margin"] + account["open_result"]])
+        per_window, reached, traded = ([rows[close] for close in sorted(rows)] for rows in (sums, reach, accounts))
+        self.assertEqual((len(per_window), len(reached), len(traded)), (12, 12, 12))
         contracts = [row[1] for row in per_window]
-        for position, name in enumerate(TIMES):
-            got = pick(ten, rule=TOUCH)["result_cents_per_contract"][name]
-            low, high = percentile_interval([row[RESULT[position]] for row in per_window], contracts, 120, seed=4)
+
+        def same(got, tops, bottoms):
+            low, high = percentile_interval(tops, bottoms, 60, seed=4)
             self.assertAlmostEqual(got["low"], low)
             self.assertAlmostEqual(got["high"], high)
-            change = pick(ten, rule=TOUCH)["change_from_hold_cents_per_contract"][name]
-            low, high = percentile_interval([row[RESULT[position]] - row[HELD[position]] for row in per_window], contracts, 120, seed=4)
-            self.assertAlmostEqual(change["low"], low)
-            self.assertAlmostEqual(change["high"], high)
-        close = pick(ten, rule=TOUCH)["result_cents_per_contract"]["close"]
+            self.assertAlmostEqual(got["value"], 100 * sum(tops) / sum(bottoms))
+
+        for position, name in enumerate(TIMES):
+            same(pick(twelve, rule=TOUCH)["result_cents_per_contract"][name], [row[RESULT[position]] for row in per_window], contracts)
+            same(pick(twelve, rule=TOUCH)["change_from_hold_cents_per_contract"][name],
+                 [row[RESULT[position]] - row[HELD[position]] for row in per_window], contracts)
+        close = pick(twelve, rule=TOUCH)["result_cents_per_contract"]["close"]
         self.assertLess(close["low"], close["high"])
-        # Another seed draws other windows; no resamples, no interval.
-        self.assertNotEqual(round_trips._Resampler(120, 5).interval(per_window, RESULT[3], 1)["low"], close["low"])
+        first = pick(twelve, "exit_first_reached", threshold=0.01)
+        self.assertEqual((first["clock_windows"], first["contracts"]), (12, sum(row[1] for row in reached)))
+        same(first["sold_at_exit_price_cents_per_contract"], [row[5] for row in reached], [row[1] for row in reached])
+        same(first["sold_at_first_print_cents_per_contract"], [row[6] for row in reached], [row[1] for row in reached])
+        same(first["given_away_cents_per_contract"], [row[6] - row[5] for row in reached], [row[1] for row in reached])
+        same(twelve["maker_account"]["all"]["total_cents_per_contract"], [row[1] for row in traded], [row[0] for row in traded])
+        # Another seed draws other windows; no resamples, no interval; one resample is its own low and high.
+        self.assertNotEqual(round_trips._Resampler(60, 5).interval(per_window, RESULT[3], 1)["low"], close["low"])
         self.assertIsNone(round_trips._Resampler(0, 4).interval(per_window, RESULT[3], 1)["low"])
+        closes = [row[RESULT[3]] for row in per_window]
+        once = round_trips._Resampler(1, 4).interval(per_window, RESULT[3], 1)
+        self.assertEqual((once["low"], once["high"]), percentile_interval(closes, contracts, 1, seed=4))
+        self.assertEqual(once["low"], once["high"])
+        # The positions are rounded, not cut off: 60 resamples put them at 1.475 and 57.525, 120 put the low one at 2.975.
+        values = resampled(closes, contracts, 60, seed=4)
+        self.assertTrue(values[1] < values[2] and values[57] < values[58])
+        self.assertAlmostEqual(close["low"], values[1])
+        self.assertAlmostEqual(close["high"], values[58])
+        values = resampled(closes, contracts, 120, seed=4)
+        more = round_trips._Resampler(120, 4).interval(per_window, RESULT[3], 1)
+        self.assertLess(values[2], values[3])
+        self.assertEqual((more["low"], more["high"]), (values[3], values[116]))
         # Rows that all have the same ratio leave nothing to resample.
         flat = round_trips._Resampler(50, 0).interval([[2.0 * size, size] for size in range(1, 12)], 0, 1)
         self.assertEqual((round(flat["low"], 9), round(flat["value"], 9), round(flat["high"], 9)), (200.0, 200.0, 200.0))
+
+    def test_report_hands_its_options_to_both_measurements(self):
+        # Bought 10 at 50; takers then buy 4 at 53 within the default delay and 3 at 52. Every option changes something here.
+        options = {"thresholds": (0.02,), "lot": 6.0, "delay": 0.0, "queues": (3.0,), "marks": MARK_SIDES}
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            prints = [(0.0, "no", 10.0, 0.50), (0.1, "yes", 4.0, 0.53), (5.0, "yes", 3.0, 0.52)]
+            self.write(directory, [("R-1", "KXREP15M", 1_796_000_400, 1.0, prints)])
+            with mock.patch.object(round_trips, "replay", wraps=replay) as replayed, \
+                    mock.patch.object(round_trips, "crossings", wraps=crossings) as crossed:
+                result = report(directory, resamples=0, **options)
+            tape, window = tapes(read_prints(directory / "trades.csv"))["R-1"], read_windows(directory / "windows.csv")["R-1"]
+        for measure, called, names in ((replay, replayed, ("lot", "delay", "queues", "marks")), (crossings, crossed, ("lot", "delay"))):
+            given = inspect.signature(measure).bind(*called.call_args.args, **called.call_args.kwargs).arguments
+            self.assertEqual({name: given[name] for name in ("thresholds", *names)}, {name: options[name] for name in ("thresholds", *names)})
+        self.assertEqual((result["lot"], result["delay_seconds"], result["queues"], result["marks"]), (6.0, 0.0, [3.0], "sides"))
+        # The rows are those measurements: 6 + 4 + 3 contracts, the print at 0.1 s counting for the exit.
+        group = {"band": MIDDLE, "seconds_left": "all", "maker": "both", "series": "all"}
+        pick = lambda kind, **want: next(row for row in result[kind]  # noqa: E731
+                                         if all(row[name] == value for name, value in {**group, **want}.items()))
+        direct, firsts = replay(tape, window, **options), crossings(tape, window, (0.02,), lot=6.0, delay=0.0)
+        total = lambda cells, index: sum(cell[index] for cell in cells)  # noqa: E731
+        for rule in (TOUCH, "queue_3", THROUGH):
+            row, cells = pick("threshold_exits", rule=rule), [cell for key, cell in direct.items() if key[1] == rule]
+            self.assertEqual(row["contracts"], 13.0)
+            for position, name in enumerate(TIMES):
+                self.assertAlmostEqual(row["completed_share"][name], total(cells, FILLED[position]) / 13)
+                self.assertAlmostEqual(row["result_cents_per_contract"][name]["value"], 100 * total(cells, RESULT[position]) / 13)
+        held = [cell for key, cell in direct.items() if key[1] == HOLD]
+        self.assertAlmostEqual(pick("entry_markout")["result_cents_per_contract"]["1s"]["value"], 100 * total(held, RESULT[0]) / 13)
+        first = pick("exit_first_reached")
+        self.assertEqual((first["contracts"], first["reached_share"]), (13.0, total(firsts.values(), 2) / 13))
+        self.assertEqual(first["first_print_beyond_share_of_reached"], 1.0)
+        for name, other in (("lot", 100.0), ("delay", 0.25), ("marks", "last")):
+            self.assertNotEqual(direct, replay(tape, window, **{**options, name: other}))
+        for name, other in (("lot", 100.0), ("delay", 0.25)):
+            self.assertNotEqual(firsts, crossings(tape, window, (0.02,), **{"lot": 6.0, "delay": 0.0, name: other}))
 
     def test_report_can_be_limited_to_named_series(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1001,6 +1128,9 @@ class DepthTests(TestCase):
         self.assertEqual(book_top(self.BOOK), {"yes_bid": 0.49, "bid_size": 120.0, "yes_ask": 0.5, "ask_size": 80.0,
                                                "bid_size_2c": 170.0, "ask_size_2c": 120.0})
         self.assertIsNone(book_top({"yes_dollars": [["0.4900", "0.00"]], "no_dollars": [["0.5000", "80.00"]]}))
+        # Within one cent behind the best price: the level at 47 and the NO bid at 48 are two cents behind and stay out.
+        deeper = {"yes_dollars": self.BOOK["yes_dollars"] + [["0.4700", "1000.00"]], "no_dollars": self.BOOK["no_dollars"] + [["0.4800", "700.00"]]}
+        self.assertEqual(book_top(deeper), book_top(self.BOOK))
         with self.assertRaises(KeyError):
             book_top({"yes_dollars": []})
         with self.assertRaisesRegex(TripError, "price inf is not on the published grid"):
@@ -1011,10 +1141,11 @@ class DepthTests(TestCase):
         market = lambda ticker, opened, close: {"ticker": ticker, "open_time": stamp(opened), "close_time": stamp(close)}  # noqa: E731
         listings = {"KXAAA15M": [market("A-2", 1300, 2200), market("A-1", 400, 1300)],       # the later market is listed but not trading yet
                     "KXBBB15M": [market("B-9", 5000, 5900)],                                 # nothing trading
-                    "KXCCC15M": [market("C-1", 400, 9000)], "KXDDD15M": [market("D-1", 400, 9000)]}
+                    # Two markets trading at once: the one that closes first is read.
+                    "KXCCC15M": [market("C-2", 400, 9900), market("C-1", 400, 9000)], "KXDDD15M": [market("D-1", 400, 9000)]}
         thin = {"yes_dollars": [], "no_dollars": [["0.5000", "80.00"]]}
         wide = {"yes_dollars": [["0.4000", "10.00"]], "no_dollars": [["0.5500", "30.00"]]}
-        reader = DepthReader(listings, {"A-1": self.BOOK, "A-2": wide, "C-1": thin, "D-1": None})
+        reader = DepthReader(listings, {"A-1": self.BOOK, "A-2": wide, "C-1": thin, "C-2": self.BOOK, "D-1": None})
         clock = iter([1000.0] * 4 + [1290.0] * 4 + [1300.0] * 4)       # the third read falls on the first market's close
         pauses, lines = [], []
         with tempfile.TemporaryDirectory() as folder:
@@ -1110,6 +1241,24 @@ class CommandTests(TestCase):
             self.assertEqual({name: depth.call_args.kwargs[name] for name in ("samples", "pause")}, {"samples": 7, "pause": 1.5})
             # Both wait out the venue's stated rate-limit reset many times before giving a request up.
             self.assertEqual([call.kwargs for call in reader.call_args_list], [{"tries": 60}, {"tries": 60}])
+
+    def test_commands_default_to_the_settings_the_note_reports(self):
+        self.assertEqual((round_trips.QUEUES, round_trips.HORIZONS, LEAST_WINDOWS), ((10.0, 100.0, 1000.0), (1.0, 5.0, 30.0), 10))
+        with mock.patch.object(round_trips, "PublicReader"), \
+                mock.patch.object(round_trips, "fetch_tapes", return_value={"skipped": []}) as fetch, \
+                mock.patch.object(round_trips, "sample_depth", return_value={}) as depth, \
+                mock.patch.object(round_trips, "report", return_value={}) as show:
+            self.run_main(["fetch", "folder", "--plan", "KXAAA15M=2"])
+            self.run_main(["depth", "folder", "--series", "KXAAA15M"])
+            self.run_main(["report", "folder"])
+        self.assertEqual({name: fetch.call_args.kwargs[name] for name in ("days", "seed")}, {"days": 7, "seed": 0})
+        self.assertEqual({name: depth.call_args.kwargs[name] for name in ("samples", "pause")}, {"samples": 12, "pause": 20.0})
+        self.assertEqual((show.call_args.args, show.call_args.kwargs),
+                         ((Path("folder"),), {"thresholds": (0.01, 0.02, 0.05), "lot": 100.0, "delay": 0.25, "queues": (10.0, 100.0, 1000.0),
+                                              "resamples": 1000, "series": (), "marks": "last"}))
+        for name, default in (("thresholds", (0.01, 0.02, 0.05)), ("lot", 100.0), ("delay", 0.25), ("queues", (10.0, 100.0, 1000.0)),
+                              ("resamples", 1000), ("seed", 0), ("series", ()), ("marks", "last")):
+            self.assertEqual(inspect.signature(report).parameters[name].default, default)
 
     def test_bad_plans_are_refused(self):
         for plan in ("KXBTC15M", "KXBTC15M=0", "=3", "KXBTC15M=x"):

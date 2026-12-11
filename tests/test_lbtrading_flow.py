@@ -309,6 +309,23 @@ class PublicReaderTests(unittest.TestCase):
         with self.assertRaises(tf.FlowError):
             reader.get("/markets")
         self.assertEqual(len(self.requests), 6)
+        self.assertEqual(self.sleeps, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0])       # each wait a second longer
+
+    def test_waits_are_bounded_and_have_defaults(self):
+        error = lambda code, headers: HTTPError("https://example.invalid", code, "No", headers, None)  # noqa: E731
+        # A stated reset far away is not waited out in one go; without one the wait is three seconds; 500 is an outage too.
+        reader = self.reader([error(429, {"x-ratelimit-reset": "100"}), error(429, {}), error(500, {}), Response({"ok": 1}, {})])
+        self.assertEqual(reader.get("/markets"), {"ok": 1})
+        self.assertEqual(self.sleeps, [30.0, 3.5, 4.0, 0.25])
+
+    def test_an_answer_that_is_not_json_is_asked_for_again(self):
+        class Page(Response):
+            def read(self):
+                return b"<html>maintenance</html>"
+
+        reader = self.reader([Page({}), Response({"ok": 1}, {})])
+        self.assertEqual(reader.get("/markets"), {"ok": 1})
+        self.assertEqual(self.sleeps, [2.0, 0.25])
 
     def test_answers_cut_off_while_they_are_read_are_retried(self):
         class Torn(Response):
