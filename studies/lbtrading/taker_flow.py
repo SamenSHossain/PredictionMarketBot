@@ -26,7 +26,7 @@ from collections import defaultdict
 import csv
 from dataclasses import dataclass
 from datetime import datetime
-from http.client import HTTPException
+from http.client import HTTPException, InvalidURL
 import json
 from math import fsum, isfinite
 from pathlib import Path
@@ -299,6 +299,8 @@ class PublicReader:
                     self.sleep(2.0 + attempt)
                 else:
                     raise FlowError(f"request refused with status {code}") from None
+            except InvalidURL:
+                raise       # the request itself is malformed; asking again cannot help
             except (OSError, HTTPException, ValueError):
                 # No answer, an answer cut off while it was read (a reset, an incomplete body), or one that is not JSON.
                 self.sleep(2.0 + attempt)

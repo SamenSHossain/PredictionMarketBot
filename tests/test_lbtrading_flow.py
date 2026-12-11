@@ -5,7 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
-from http.client import IncompleteRead, RemoteDisconnected
+from http.client import IncompleteRead, InvalidURL, RemoteDisconnected
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -328,6 +328,12 @@ class PublicReaderTests(unittest.TestCase):
         with self.assertRaises(tf.FlowError):
             reader.get("/markets")
         self.assertEqual(len(self.requests), 6)
+
+    def test_a_request_that_cannot_be_sent_is_not_asked_again(self):
+        reader = self.reader([InvalidURL("URL can't contain control characters")] * 6)
+        with self.assertRaises(InvalidURL):
+            reader.get("/markets")
+        self.assertEqual((len(self.requests), self.sleeps), (1, []))
 
 
 if __name__ == "__main__":
