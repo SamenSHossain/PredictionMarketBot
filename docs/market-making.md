@@ -174,13 +174,15 @@ In this maker the opposite quote already is the exit, and its price follows the
 reference and the inventory skew, not the entry price. Tying the exit to the entry
 was measured on public tapes in `studies/lbtrading/round_trips.py` and is not
 implemented here (ADR-034). On 48 settled Ether and Solana 15-minute markets a fixed
-exit one, two or five cents from every maker fill between 10¢ and 90¢ lost money
-under each queue assumption, and for 41% of the contracts whose one-cent exit was
-reached the market had already traded beyond it. On ten Bitcoin markets, a much
-deeper book, the one-cent exit broke even within noise at the front of its queue and
-lost about a cent or more behind 1,000 contracts, which is where a new order there
-starts. Those were other traders' fills replayed with a blind rule, so they say
-nothing about this maker's own quotes.
+exit one, two or five cents from every maker fill between 10¢ and 90¢ lost money under
+each queue assumption, and for 41% of the contracts whose one-cent exit was reached
+the market had already traded beyond it. On ten Bitcoin markets, which traded far more
+contracts, the one-cent exit could not be told from zero in the best case (each trip
+alone at the front of its queue), lost there with larger entries or a one-second
+delay, and lost 1.0¢ behind 1,000 contracts and 1.4¢ at the back. The one book sample
+we have, a median of 6,300 contracts at the best price, puts a new order between those
+two. Those were other traders' fills replayed with a blind rule, so they say nothing
+about this maker's own quotes.
 
 If a threshold enters this maker it would be an optional floor on risk-reducing
 quotes, the opposite of `inventory_edge_relief`: the relief accepts a worse exit to

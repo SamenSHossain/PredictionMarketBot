@@ -436,10 +436,17 @@ last in the queue), and a measurement of how far past each exit price the market
 traded. On 48 settled Ether and Solana 15-minute markets a fixed exit one, two or five
 cents from every maker fill between 10¢ and 90¢ lost money under each assumption;
 outside that band a one-cent exit could not be told from zero. On ten Bitcoin markets,
-a much deeper book, the one-cent exit broke even within noise at the front of its queue
-and lost about a cent or more behind 1,000 contracts, which is where a new order there
-starts. No assumption showed a blind fixed exit earning money. The package's maker
-therefore keeps quoting around its reference price with inventory skew
+which traded far more contracts, the one-cent exit could not be told from zero in the
+best case, each trip alone at the front of its queue (-0.09¢, -0.44 to +0.23). It lost
+there with entries of up to 1,000 contracts or a one-second delay, and it lost 1.0¢
+behind 1,000 contracts and 1.4¢ at the back of the queue under the default settings.
+Books read after the sampled windows held a median of 6,300 contracts at the best
+Bitcoin price, which would put a new order between those two. Between 10¢ and 90¢ no row
+for all entries showed a blind fixed exit earning money at settlement, under any
+assumption or setting. Outside that band the Bitcoin rows were positive (+0.2¢ for a
+one-cent exit, +0.7¢ for five cents) in a sample where no market turned after trading
+beyond 90¢ or below 10¢: a rare loss that ten windows did not contain, not an edge. The
+package's maker therefore keeps quoting around its reference price with inventory skew
 ([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
 floor to the maker only together with a recorded-book experiment that runs it through
 `backtest-maker` and its queue models (ADR-019, ADR-023). Study files stay under the
