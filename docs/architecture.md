@@ -252,7 +252,7 @@ python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py report data/lbtrading/tape --resamples 2000
 python3 studies/lbtrading/round_trips.py terms
-python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC15M=2,KXETH15M=24,KXSOL15M=24
+python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC15M=10,KXETH15M=24,KXSOL15M=24
 python3 studies/lbtrading/round_trips.py report data/lbtrading/trips
 python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
 ```

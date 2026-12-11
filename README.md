@@ -294,3 +294,4 @@ Current code slices and suggested commit messages:
 - Reader retries: `Retry dropped connections in the public reader`
 - Exit crossings: `Measure how round-trip exits are first reached`
 - Review records: `Record jump and marking checks in the round-trip note`
+- Bitcoin sample: `Report ten Bitcoin windows in the round-trip note`
