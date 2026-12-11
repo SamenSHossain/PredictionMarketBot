@@ -5,8 +5,9 @@ import json
 import sys
 import tempfile
 import unittest
+from http.client import IncompleteRead, RemoteDisconnected
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
 
@@ -305,6 +306,25 @@ class PublicReaderTests(unittest.TestCase):
             reader.get("/series/NONE")
         self.assertEqual(len(self.requests), 1)
         reader = self.reader([HTTPError("https://example.invalid", 503, "Unavailable", {}, None)] * 6)
+        with self.assertRaises(tf.FlowError):
+            reader.get("/markets")
+        self.assertEqual(len(self.requests), 6)
+
+    def test_answers_cut_off_while_they_are_read_are_retried(self):
+        class Torn(Response):
+            def __init__(self, error):
+                super().__init__({}, {})
+                self.error = error
+
+            def read(self):
+                raise self.error
+
+        failures = [Torn(ConnectionResetError(104, "reset")), Torn(IncompleteRead(b"{", 10)), RemoteDisconnected("closed"),
+                    URLError("unreachable"), TimeoutError("timed out")]
+        reader = self.reader(failures + [Response({"markets": [1]}, {})])
+        self.assertEqual(reader.get("/markets"), {"markets": [1]})
+        self.assertEqual(self.sleeps, [2.0, 3.0, 4.0, 5.0, 6.0, 0.25])
+        reader = self.reader([Torn(ConnectionResetError(104, "reset"))] * 6)
         with self.assertRaises(tf.FlowError):
             reader.get("/markets")
         self.assertEqual(len(self.requests), 6)

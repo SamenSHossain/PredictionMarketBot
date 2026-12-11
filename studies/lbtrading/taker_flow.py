@@ -26,6 +26,7 @@ from collections import defaultdict
 import csv
 from dataclasses import dataclass
 from datetime import datetime
+from http.client import HTTPException
 import json
 from math import fsum, isfinite
 from pathlib import Path
@@ -34,7 +35,7 @@ from statistics import median
 import sys
 import time
 from typing import Callable, Iterable
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -298,7 +299,8 @@ class PublicReader:
                     self.sleep(2.0 + attempt)
                 else:
                     raise FlowError(f"request refused with status {code}") from None
-            except (URLError, TimeoutError, ValueError):
+            except (OSError, HTTPException, ValueError):
+                # No answer, an answer cut off while it was read (a reset, an incomplete body), or one that is not JSON.
                 self.sleep(2.0 + attempt)
         raise FlowError("request kept failing")
 
