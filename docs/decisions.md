@@ -475,3 +475,36 @@ result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and limi
 tape has prints only, with no books and no cancellations; replayed entries are fills
 that went to other traders; the sample is one week; and the description of the mechanism
 has no published source. See section 6 of [the research note](research-2026-12-10.md).
+
+## ADR-035 — Offer a per-fill exit floor in the offline maker only
+
+Accepted 2026-12-11. Experiment 5 of [the research note](research-2026-12-10.md) runs
+rule 3 of F, the threshold as a floor under the exit, through the package's own maker
+on recorded books, as ADR-034 required. `QuotePolicy` gains `exit_floor` (θ; zero, the
+default, turns it off) and `exit_release` (one, the default, never releases);
+`backtest-maker` takes `--exit-floor` and `--exit-release`, and `research-compare`
+profiles may set both. The rule is the pure function `exit_floor` beside the planner.
+The open (unpaired) simulated buys of one outcome, oldest first, price the leg that
+buys the other outcome: that leg keeps the planner's price when it already lies θ
+beyond the cheapest open buy, and otherwise moves to that floor in its place among the
+legs, or is dropped, the buy held, when no price above zero is left. A buy whose
+outcome's fair value, the plan's reference, is more than the release distance below
+its price is released, and the exit then keeps the planner's price. The backtester
+pairs each fill with open buys of the other outcome, the one its order was priced for
+first and then the oldest, and reports the closed trips with their profit per contract
+after both fees (a YES and NO pair locks it whatever the result), completion, the buys
+still open, and how often the exit leg kept its quote, was held, released or dropped.
+Every fill also records the contracts displayed at or better than its order's price
+when the order was placed and how long it rested, summarised in `queue_at_fill`: the
+place in the queue that the Bitcoin result of section 6 turns on. With the floor off,
+every figure that existed before is unchanged, field by field on the example and the
+first recordings, so the simulation keeps the label `maker_rest_trade_queue_v2`. The
+demo runner refuses a floor because it keeps no per-fill prices. The experiment's two
+study files import the package, the only studies that do (an exception to the
+standard-library rule of ADR-033; the package still imports no study):
+`window_capture.py` records consecutive windows of the 15-minute crypto series with
+`collect_markets`, the code behind `collect-live`, through a client that paces by the
+venue's rate headers, and `exit_compare.py` runs the comparison and saves the same
+markets' complete tapes for `round_trips.py report`. Costs: one more option whose
+default must stay off, per-fill bookkeeping in every report, and a recording client
+that only the study uses.

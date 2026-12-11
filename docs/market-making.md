@@ -190,8 +190,12 @@ queue that the series' books would give a new order, and at the default settings
 the front of the queue as well. Those were other traders' fills replayed with a blind
 rule, so they say nothing about this maker's own quotes.
 
-If a threshold enters this maker it would be an optional floor on risk-reducing
-quotes, the opposite of `inventory_edge_relief`: the relief accepts a worse exit to
-shorten the time at risk, a floor waits for a better one. It needs its own decision
-entry and a recorded-book comparison under both queue models first. See section 6 of
-the [2026-12-10 research note](research-2026-12-10.md).
+The offline maker now offers that threshold as an optional floor on risk-reducing
+quotes, off by default (`exit_floor`, `exit_release`; ADR-035). It is the opposite of
+`inventory_edge_relief`: the relief accepts a worse exit to shorten the time at risk,
+the floor waits for a better one. The leg that sells an open simulated buy at b stays
+at b + θ or beyond until fair value is more than the release distance below b, after
+which it follows the planner again. The demo runner refuses a floor because it keeps
+no per-fill prices. Its comparison with the inventory-skew exit on recorded books is
+experiment 5; see sections 6 and 7 of the
+[2026-12-10 research note](research-2026-12-10.md).

@@ -48,6 +48,12 @@ class MakerRunnerTests(TestCase):
     def run_maker(self, **kwargs):
         return run_market_maker(self.executor, 'TEST', wait=self.wait, **kwargs)
 
+    def test_exit_floor_is_refused_before_any_request(self):
+        from kalshiquant.market_maker import QuotePolicy
+        with self.assertRaisesRegex(ExecutionError, "offline maker"):
+            self.run_maker(policy=QuotePolicy(exit_floor=D('0.01')))
+        self.assertEqual((self.frames, self.exchange.orders()), (0, []))
+
     def test_quotes_both_sides_keeps_unchanged_quotes_and_cleans_up(self):
         result = self.run_maker(cycles=3)
         self.assertEqual(result['reason'], 'completed')

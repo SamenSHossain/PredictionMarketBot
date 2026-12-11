@@ -115,11 +115,17 @@ def main() -> int:
     for command in (preview, backtest):
         command.add_argument("--inventory-edge-relief", default="0",
                              help="Research allowance for reducing existing inventory, in dollars per contract.")
+    backtest.add_argument("--exit-floor", default="0",
+                          help="Hold the exit of each simulated buy at b plus this many dollars or beyond (0: off; ADR-035).")
+    backtest.add_argument("--exit-release", default="1",
+                          help="Give the floor up once fair value is this far below b (1: never).")
     args = parser.parse_args()
 
     def quote_policy():
         return QuotePolicy(min_half_spread=decimal_value(args.half_spread, "half_spread"),
                            inventory_edge_relief=decimal_value(getattr(args, "inventory_edge_relief", "0"), "inventory_edge_relief"),
+                           exit_floor=decimal_value(getattr(args, "exit_floor", "0"), "exit_floor"),
+                           exit_release=decimal_value(getattr(args, "exit_release", "1"), "exit_release"),
                            **{name: decimal_value(getattr(args, name), name) for name in
                               ("min_edge", "inventory_skew", "max_inventory", "maker_fee_rate", "fee_multiplier")})
 

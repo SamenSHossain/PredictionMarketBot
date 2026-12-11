@@ -7,18 +7,20 @@ from datetime import timedelta
 from decimal import Decimal
 import hashlib
 from pathlib import Path
+from statistics import median
 
 from kalshiquant.capture import CaptureError, normalize_trade, read_capture
 from kalshiquant.fill_queue import FillQueue, QUEUE_MODELS
 from kalshiquant.fees import rounded_cash_change
 from kalshiquant.liquidation import estimate_exit, midpoint_value
 from kalshiquant.market_data import normalize_orderbook
-from kalshiquant.market_maker import QuotePolicy, QuoteState, wire
+from kalshiquant.market_maker import QuotePolicy, QuoteState, exit_floor, wire
 from kalshiquant.models import ForecastSeries, ModelError, timestamp
 from kalshiquant.research_quotes import STRATEGIES, research_quotes
 
 
 ZERO = Decimal("0")
+EXIT_KEYS = ("closes", "exit_basis", "exit_entry_price", "quote_price")
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,37 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     digest = hashlib.sha256()
     exposure_last_time = None
     inventory_abs_seconds = time_at_inventory_limit_seconds = ZERO
+    # Unpaired buys, oldest first, all of one outcome: a fill of the other outcome closes
+    # them (ADR-035). They price the exit floor and give the round-trip records.
+    open_entries, trips = [], []
+    entry_sequence = 0
+    floor_counts = dict.fromkeys(("quote", "floor", "released", "held"), 0)
+
+    def pair_fill(side, price, quantity, fee, executed, trade_id, designated, basis):
+        """Close open buys of the other outcome, the designated one first, then the oldest."""
+        nonlocal entry_sequence
+        opposite = "no" if side == "yes" else "yes"
+        fee_each = fee / quantity
+        remaining = quantity
+        for entry in sorted((entry for entry in open_entries if entry["side"] == opposite),
+                            key=lambda entry: (entry["id"] != designated, entry["id"])):
+            if remaining == 0:
+                break
+            taken = min(remaining, entry["quantity"])
+            trips.append({"entry_side": opposite, "entry_price": entry["price"], "exit_price": price,
+                          "quantity": taken, "entry_at": entry["executed_at"].isoformat(),
+                          "exit_at": executed.isoformat(),
+                          "seconds_open": (executed - entry["executed_at"]).total_seconds(),
+                          "profit_per_contract": 1 - entry["price"] - price - entry["fee_each"] - fee_each,
+                          "exit_basis": basis, "entry_trade_id": entry["trade_id"], "exit_trade_id": trade_id})
+            entry["quantity"] -= taken
+            remaining -= taken
+        open_entries[:] = [entry for entry in open_entries if entry["quantity"] > 0]
+        if remaining > 0:
+            entry_sequence += 1
+            open_entries.append({"id": entry_sequence, "side": side, "price": price, "quantity": remaining,
+                                 "executed_at": executed, "fee_each": fee_each, "trade_id": trade_id})
+        return quantity - remaining
 
     def track_exposure(at):
         nonlocal exposure_last_time, inventory_abs_seconds, time_at_inventory_limit_seconds
@@ -216,10 +249,15 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                 total_fees += fee
                 trade_filters["fills"] += 1
                 order["remaining"] -= quantity
+                closed = pair_fill(side, order["price"], quantity, fee, executed, trade["trade_id"],
+                                   order.get("closes"), order.get("exit_basis", "quote"))
                 fills.append({"trade_id": trade["trade_id"], "side": side, "quantity": quantity,
                               "price": order["price"], "yes_price": order["yes_price"], "fee": fee,
                               "executed_at": executed.isoformat(), "markout_per_contract": None,
-                              "markout_status": "pending"})
+                              "markout_status": "pending", "closed_quantity": closed,
+                              "exit_basis": order.get("exit_basis"),
+                              "queue_ahead_at_placement": order["queue_ahead_at_placement"],
+                              "seconds_resting": (executed - order["placed_at"]).total_seconds()})
                 if order["remaining"] == 0:
                     del active[side]
 
@@ -263,6 +301,19 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             plan, state = research_quotes(snapshot, inventory, quotes, state, strategy,
                                          probability_yes=forecast.probability_yes if forecast else None,
                                          source=forecast.source if forecast else None)
+        if quotes.exit_floor > 0 and open_entries:
+            if len({entry["side"] for entry in open_entries}) != 1:
+                raise ModelError("Open simulated buys of both outcomes should have been paired")
+            plan, chosen = exit_floor(plan, [entry["price"] for entry in open_entries], open_entries[0]["side"], quotes)
+            if chosen is not None:
+                designated = open_entries[chosen]["id"]
+                plan = {**plan, "legs": [{**leg, "closes": designated} if "exit_basis" in leg else leg
+                                         for leg in plan["legs"]]}
+                for leg in plan["legs"]:
+                    if "exit_basis" in leg:
+                        floor_counts[leg["exit_basis"]] += 1
+                if "exit_floor_held" in plan:
+                    floor_counts["held"] += 1
         if loss_stop_triggered_at is not None:
             reducing = []
             for leg in plan["legs"]:
@@ -284,6 +335,13 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                   or order["remaining"] > Decimal(leg["quantity"])):
                 replacements += 1
                 del active[side]
+            else:
+                # The order keeps its place in the queue; which buy it closes follows the plan.
+                for key in EXIT_KEYS:
+                    if key in leg:
+                        order[key] = leg[key]
+                    else:
+                        order.pop(key, None)
         for side, leg in desired.items():
             if side in active:
                 continue
@@ -307,6 +365,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             if forecast:
                 expires_at = min(expires_at, forecast.as_of + timedelta(seconds=policy.max_forecast_age_seconds))
             active[side] = {**leg, "remaining": quantity, "queue": queue,
+                            "queue_ahead_at_placement": sum(queue.levels.values(), ZERO), "placed_at": now,
                             "fee_reserve": fee_reserve,
                             "activates_at": now + timedelta(seconds=float(policy.latency_seconds)),
                             "expires_at": expires_at}
@@ -328,6 +387,21 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
     marked_quantity = sum((f["quantity"] for f in marked), ZERO)
     missing_markouts = {reason: sum(f["markout_status"] == reason for f in fills)
                         for reason in ("pending", "data_gap", "missed_window")}
+    closed_contracts = sum((trip["quantity"] for trip in trips), ZERO)
+    open_contracts = sum((entry["quantity"] for entry in open_entries), ZERO)
+
+    def trip_summary(rows):
+        contracts = sum((row["quantity"] for row in rows), ZERO)
+        return {"trips": len(rows), "contracts": contracts,
+                "mean_profit_per_contract": (sum((row["profit_per_contract"] * row["quantity"] for row in rows), ZERO)
+                                             / contracts if contracts else None)}
+
+    def queue_summary(rows):
+        ahead = sorted(row["queue_ahead_at_placement"] for row in rows)
+        return {"fills": len(ahead), "at_front": sum(value == 0 for value in ahead),
+                "median_ahead": median(ahead) if ahead else None,
+                "mean_ahead": sum(ahead, ZERO) / len(ahead) if ahead else None,
+                "max_ahead": ahead[-1] if ahead else None}
     return wire({"schema_version": 1, "simulation": "maker_rest_trade_queue_v2", "ticker": start["ticker"],
                  "strategy": strategy, "frame_range": {"start": start_frame, "end": end_frame},
                  "reference_mode": "external_forecast" if forecasts else quotes.reference_mode,
@@ -357,7 +431,23 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                  "settlement_pnl_if_yes": cash + held["yes"] - policy.bankroll,
                  "settlement_pnl_if_no": cash + held["no"] - policy.bankroll,
                  "mean_markout_after_fees": sum((f["markout_per_contract"] * f["quantity"] for f in marked), ZERO) / marked_quantity if marked_quantity else None,
-                 "markout_contracts": marked_quantity, "fills": fills,
+                 "markout_contracts": marked_quantity,
+                 "exit_floor": {"enabled": quotes.exit_floor > 0, "threshold": quotes.exit_floor,
+                                "release": quotes.exit_release, "exit_legs_by_basis": floor_counts},
+                 "round_trips": {**trip_summary(trips), "contracts_open": open_contracts,
+                                 "completion": (closed_contracts / (closed_contracts + open_contracts)
+                                                if closed_contracts + open_contracts else None),
+                                 "by_basis": {basis: trip_summary([trip for trip in trips if trip["exit_basis"] == basis])
+                                              for basis in ("quote", "floor", "released")},
+                                 "open_entries": [{"side": entry["side"], "price": entry["price"],
+                                                   "quantity": entry["quantity"],
+                                                   "executed_at": entry["executed_at"].isoformat(),
+                                                   "trade_id": entry["trade_id"]} for entry in open_entries],
+                                 "closed": trips},
+                 "queue_at_fill": {"all": queue_summary(fills),
+                                   "opening": queue_summary([f for f in fills if f["closed_quantity"] == 0]),
+                                   "closing": queue_summary([f for f in fills if f["closed_quantity"] > 0])},
+                 "fills": fills,
                  "missing_markouts": missing_markouts,
                  "limitations": ["Simulated fills and P&L, not actual executions or evidence of profitability.",
                                  "REST books are not atomic with trades; missing events and cancel races can bias results.",

@@ -13,7 +13,7 @@ examples to stay aligned with future code changes.
 | `logging.py` | JSON process logs with explicit structured context |
 | `market_data.py` | Kalshi public GET requests, metadata verification, exact decimal quote normalization, single-snapshot storage |
 | `capture.py` | Keyless recording in market rounds, with independent files, timing, deduplication, activity and error budgets |
-| `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory |
+| `maker_backtest.py` | Offline maker simulation with aggressor direction, queues, latency, fees, cash and inventory; round trips, queue place at fill and the optional exit floor |
 | `fill_queue.py` | Strict and price-level queue assumptions with forward-only volume accounting |
 | `fees.py` | Timestamped public maker-fee metadata, event overrides and offline availability checks |
 | `liquidation.py` | Hypothetical exits through displayed bid depth with explicit taker-fee assumptions |
@@ -27,7 +27,7 @@ examples to stay aligned with future code changes.
 | `demo_api.py` | Key loading, signing, demo-host/route restrictions, authenticated transport |
 | `execution.py` | Persistent journal, locking, risk checks, order placement/cancellation/reconciliation |
 | `demo_cycle.py` | At most one freshness-limited forecast-driven demo IOC entry |
-| `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees |
+| `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees; the pure exit-floor rule |
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 
@@ -186,6 +186,15 @@ Reports now identify simulation version `maker_rest_trade_queue_v2`. The default
 strict queue retains its original fill rule; the optional price-level model also
 consumes known better-price queue at the exact observed trade price, without filling
 our order until its own limit is reached. Neither model credits cancellations.
+Every fill records the contracts displayed ahead of its order when the order was
+placed and how long it rested; `queue_at_fill` summarises them for opening and
+closing fills. Each fill closes open buys of the other outcome (the one its order was
+priced for first, then the oldest), and `round_trips` reports the closed trips with
+their profit after both fees, completion and the buys still open. The optional exit
+floor (`exit_floor`, `exit_release`; off by default, ADR-035) holds the exit of an
+open buy at b + θ or beyond until fair value is more than the release distance below
+b. With it off every earlier figure is unchanged. Only the offline maker applies it:
+the demo runner keeps no per-fill prices and refuses a floor.
 Ten-second markouts require a valid read within five further seconds and no intervening
 recorded gap. Missed, gap-affected and still-pending checks stay null and are counted
 separately, preventing stale observations from looking like timely measurements.

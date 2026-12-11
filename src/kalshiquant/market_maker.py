@@ -30,13 +30,20 @@ class QuotePolicy:
     fee_multiplier: Decimal = Decimal("1")
     fee_rounding: Decimal = Decimal("0.01")
     min_seconds_to_close: int = 60
+    # F rule 3 of the 2026-12-10 note (ADR-035): the exit of an open buy at b is held at
+    # b + exit_floor or beyond until fair value is more than exit_release below b. Zero
+    # turns the floor off; a release of one never gives it up. Only the offline maker,
+    # which keeps the price of every simulated fill, applies it.
+    exit_floor: Decimal = Decimal("0")
+    exit_release: Decimal = Decimal("1")
 
     def __post_init__(self):
         if self.reference_mode not in {"microprice", "midpoint"}:
             raise ModelError("Quote reference must be microprice or midpoint")
         values = (self.min_half_spread, self.min_edge, self.inventory_skew, self.inventory_edge_relief, self.max_inventory,
                   self.alpha, self.volatility_multiplier, self.max_reference_jump, self.max_half_spread,
-                  self.max_book_spread, self.min_top_size, self.maker_fee_rate, self.fee_multiplier, self.fee_rounding)
+                  self.max_book_spread, self.min_top_size, self.maker_fee_rate, self.fee_multiplier, self.fee_rounding,
+                  self.exit_floor, self.exit_release)
         if any(not isinstance(value, Decimal) or not value.is_finite() or value < 0 for value in values):
             raise ModelError("Quote parameters must be finite nonnegative decimals")
         if type(self.quantity) is not int or not 1 <= self.quantity <= 10:
@@ -51,6 +58,8 @@ class QuotePolicy:
             raise ModelError("Inventory edge relief cannot exceed ten cents per contract")
         if type(self.min_seconds_to_close) is not int or self.min_seconds_to_close < 5:
             raise ModelError("The market-close buffer must be at least five seconds")
+        if self.exit_floor > Decimal("0.50") or self.exit_release > 1:
+            raise ModelError("The exit floor cannot exceed fifty cents nor its release one dollar")
 
     def fee_policy(self) -> ResearchPolicy:
         return ResearchPolicy(max_contracts=self.quantity, min_edge=self.min_edge, slippage=Decimal("0"),
@@ -189,3 +198,53 @@ def plan_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy | None =
             "source": source, "raw_reference": raw, "reference": reference, "reservation_price": reservation,
             "volatility": volatility, "half_spread": half_spread, "inventory": inventory,
             "external_bid": bid, "external_ask": ask, "legs": legs}, next_state
+
+
+def exit_floor(plan: dict, entries: list[Decimal], entry_side: str, policy: QuotePolicy) -> tuple[dict, int | None]:
+    """Hold the exit of open buys at least ``exit_floor`` beyond their price (ADR-035).
+
+    ``entries`` are the prices of the open (unpaired) buys of ``entry_side``, oldest first,
+    each on its own outcome's axis. Their exit is the leg that buys the other outcome: a
+    YES bought at b is closed by a NO bought at 1 - b - floor or less, which is a YES sale
+    at b + floor or more. The leg keeps the planner's price when that already lies beyond
+    the floor of the cheapest open buy; otherwise it is moved to the floor, or dropped
+    when no price is left above zero, and the buy is held. A buy whose outcome's fair
+    value (the plan's reference) is more than ``exit_release`` below its price is
+    released: the exit then keeps the planner's price and closes the oldest such buy.
+
+    Returns the plan and the index in ``entries`` of the buy the exit is priced for, or
+    None when no exit leg was planned. The leg records ``exit_basis`` (quote, floor,
+    released) and the planner's own price. With the floor off the plan is unchanged.
+    """
+    if entry_side not in {"yes", "no"}:
+        raise ModelError("Entries must be YES or NO buys")
+    exit_side = "no" if entry_side == "yes" else "yes"
+    leg = next((leg for leg in plan.get("legs", []) if leg["side"] == exit_side), None)
+    if policy.exit_floor == 0 or not entries or leg is None or plan.get("reference") is None:
+        return plan, None
+    fair = plan["reference"] if entry_side == "yes" else 1 - plan["reference"]
+    released = [index for index, price in enumerate(entries) if fair < price - policy.exit_release]
+
+    def replaced(moved):      # keep the planner's order of legs: placement reserves cash in that order
+        return {**plan, "legs": [moved if other is leg else other for other in plan["legs"]]}
+
+    if released:
+        index = released[0]
+        return replaced({**leg, "exit_basis": "released", "exit_entry_price": entries[index],
+                         "quote_price": leg["price"]}), index
+    index = min(range(len(entries)), key=lambda position: (entries[position], position))
+    tick = Decimal("0.01")
+    cap = (1 - entries[index] - policy.exit_floor).quantize(tick, rounding=ROUND_FLOOR)
+    if leg["price"] <= cap:
+        return replaced({**leg, "exit_basis": "quote", "exit_entry_price": entries[index],
+                         "quote_price": leg["price"]}), index
+    if cap <= 0:
+        others = [other for other in plan["legs"] if other is not leg]
+        return {**plan, "legs": others, "action": "quote" if others else "pause",
+                "exit_floor_held": {"entry_price": entries[index], "quote_price": leg["price"]}}, index
+    quantity = int(leg["quantity"]) if Decimal(leg["quantity"]) == int(leg["quantity"]) else policy.quantity
+    fee = estimated_fee(cap, quantity, policy.fee_policy())
+    exit_fair = 1 - fair
+    return replaced({**leg, "price": cap, "yes_price": cap if exit_side == "yes" else 1 - cap, "estimated_fee": fee,
+                     "estimated_edge": exit_fair - cap - fee / quantity, "exit_basis": "floor",
+                     "exit_entry_price": entries[index], "quote_price": leg["price"]}), index

@@ -304,3 +304,4 @@ Current code slices and suggested commit messages:
 - Listed draw: `Draw only listed windows in the round-trip fetch`
 - Other series: `Report the round-trip replay on the other 15-minute series`
 - Other-series review: `Correct the other-series reading in the round-trip note`
+- Exit floor: `Add an optional per-fill exit floor to the offline maker`

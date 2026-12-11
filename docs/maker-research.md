@@ -34,6 +34,12 @@ and ignored by Git. Reports contain the exact capture hash and policies. Analysi
 works without network or valid API configuration. Adjust `--maker-fee-rate` and
 `--fee-multiplier` for the series; defaults are assumptions, not verified billing.
 
+`--exit-floor 0.01` holds the exit of each simulated buy at the buy price plus one
+cent or beyond, and `--exit-release 0.05` gives that floor up once fair value is more
+than five cents below the buy (ADR-035). The floor is off at 0 and never released at
+1, the defaults; `research-compare` profiles can set `exit_floor` and `exit_release`
+in their `quotes`. The demo runner refuses a floor.
+
 ## How a hypothetical fill happens
 
 The same quote planner used in demo reads each book and the simulated inventory.
@@ -78,6 +84,18 @@ The example demonstrates bookkeeping; it is not a result obtained in a real mark
   observation time is retained; unobserved markouts stay null.
 - `performance_evidence: insufficient_no_fills`: zero fills tell us nothing about
   return performance. A zero P&L in this case is arithmetic, not a successful strategy.
+- `round_trips`: each fill closes open buys of the other outcome, the one its order
+  was priced for first and then the oldest. `closed` lists the trips with their
+  profit per contract after both fees, which a YES and NO pair locks whatever the
+  result; `completion` is the closed contracts over all contracts bought;
+  `open_entries` are still held. The pairing is bookkeeping: trips and open buys add
+  up to the settlement figures.
+- `queue_at_fill` and each fill's `queue_ahead_at_placement` and `seconds_resting`:
+  the contracts displayed at or better than the order's price when it was placed,
+  which its fills had to wait behind, for opening and closing fills.
+- `exit_floor`: the settings and how often the exit leg kept the planner's price
+  (`quote`), was held at the floor (`floor`), followed the planner after release
+  (`released`) or was dropped because no price above zero was left (`held`).
 
 REST books/trades are separate requests. Queue arrivals during activation, intervening
 book changes, cancel races and publication delays remain unknown. Conservative
