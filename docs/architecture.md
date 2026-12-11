@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-10. Working implementation, not a production trading system.
+Last updated: 2026-12-11. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -249,7 +249,7 @@ python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
 python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
 python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
-python3 studies/lbtrading/window_tape.py report data/lbtrading/tape
+python3 studies/lbtrading/window_tape.py report data/lbtrading/tape --resamples 2000
 ```
 
 The three scripts use keyless GETs only and write under the Git-ignored `data/` folder.
