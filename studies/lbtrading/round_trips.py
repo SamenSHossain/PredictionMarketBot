@@ -683,10 +683,9 @@ def _add(total: list[float], row: Sequence[float]) -> None:
 
 def _units(value: float, scale: int, what: str) -> int:
     scaled = value * scale
-    nearest = round(scaled)
-    if not isfinite(scaled) or abs(scaled - nearest) > 1e-6:
-        raise TripError(f"{what} {value!r} is finer than the published grid")
-    return nearest
+    if not isfinite(scaled) or abs(scaled - round(scaled)) > 1e-6:
+        raise TripError(f"{what} {value!r} is not on the published grid")
+    return round(scaled)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -730,9 +729,11 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                 max_pages: int = 400, progress=None) -> dict:
     """Save every print of each chosen market, and only markets whose tape was read to its end.
 
-    A market with a print that ``report`` could not read is skipped as a whole. The files
-    are written under temporary names and take their place once every market has been
-    tried, so a run that is interrupted leaves an earlier download as it was.
+    A market with a print or a settlement that ``report`` could not read is skipped as a
+    whole. The files are written under temporary names and renamed once every market has
+    been tried, so a run that is interrupted before that leaves an earlier download as it
+    was; an interruption between the two renames can leave a pair that ``report``
+    refuses. A run that could save no market is an error and changes nothing.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -755,10 +756,14 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                         continue
                     market = markets[0]
                     ticker, value = market["ticker"], market.get("settlement_value_dollars")
-                    closed = datetime.fromisoformat(market["close_time"].replace("Z", "+00:00")).timestamp()
+                    closing = datetime.fromisoformat(market["close_time"].replace("Z", "+00:00"))
+                    _require(closing.tzinfo is not None, "the market's close time names no zone")
+                    closed = closing.timestamp()
                     if closed != close or value in (None, ""):
                         skipped.append({"event": event, "reason": "closed at another time" if closed != close else "not settled"})
                         continue
+                    _require(isinstance(ticker, str) and bool(ticker) and 0 <= _units(_read_back(value), PRICE_UNITS, "settlement") <= PRICE_UNITS,
+                             "the market lacks a usable ticker or settlement")
                     rows, seen, cursor, pages = [], set(), None, 0
                     while True:
                         requests += 1
@@ -774,33 +779,58 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                             break
                         if pages >= max_pages:
                             raise FlowError("tape longer than max_pages")
+                    listed = _writable((ticker, series, close, market.get("open_time", ""), market["close_time"], market.get("result", ""),
+                                        value, len(rows), pages))
                 except (FlowError, KeyError, TypeError, AttributeError, ValueError) as exc:
                     skipped.append({"event": event, "reason": _reason(exc)})
                     continue
                 trades.writerows(reversed(rows))        # the venue lists newest first; save oldest first
-                listing.writerow((ticker, series, close, market.get("open_time", ""), market["close_time"], market.get("result", ""), value,
-                                  len(rows), pages))
+                listing.writerow(listed)
                 trades_file.flush()
                 windows_file.flush()
                 rows_written += len(rows)
                 if progress:
                     progress(f"{ticker}: {len(rows)} prints in {pages} pages")
+    saved = sum(len(closes) for closes in chosen.values()) - len(skipped)
+    if not saved:
+        for part in parts:
+            part.unlink()
+        raise TripError(f"no market could be saved ({len(skipped)} skipped, the first because: {skipped[0]['reason']}); "
+                        "the files in the folder were left as they were")
     for part in parts:
         part.replace(part.with_suffix(""))
     meta = {"fetched_at": now, "days": days, "seed": seed, "plan": counts, "requests": requests, "prints": rows_written,
-            "markets_saved": sum(len(closes) for closes in chosen.values()) - len(skipped), "skipped": skipped}
+            "markets_saved": saved, "skipped": skipped}
     (directory / "fetch_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return meta
 
 
 def _saved_print(close: int, ticker: str, trade: dict) -> tuple:
-    """One row of ``trades.csv`` from a print as the venue lists it; refuses what ``read_prints`` would refuse later."""
+    """One row of ``trades.csv`` from a print as the venue lists it.
+
+    Refuses what ``read_prints`` or ``report`` would refuse later, and a time without a
+    zone, which they would read in the zone of the machine.
+    """
     side = trade.get("taker_outcome_side") or trade.get("taker_side")
-    contracts, price = float(trade["count_fp"]), float(trade["yes_price_dollars"])
-    datetime.fromisoformat(trade["created_time"].replace("Z", "+00:00"))
-    _require(side in ("yes", "no") and isfinite(contracts) and contracts > 0 and 0 <= price <= 1 and trade["ticker"] == ticker,
-             "a print lacks a usable taker side, size, price or ticker")
-    return (close, trade["created_time"], ticker, side, trade["count_fp"], trade["yes_price_dollars"], trade["trade_id"])
+    row = _writable((close, trade["created_time"], ticker, side, trade["count_fp"], trade["yes_price_dollars"], trade["trade_id"]))
+    contracts, price = _read_back(row[4]), _read_back(row[5])
+    zone = datetime.fromisoformat(str(row[1]).replace("Z", "+00:00")).tzinfo
+    _require(side in ("yes", "no") and isfinite(contracts) and contracts > 0 and 0 <= price <= 1 and zone is not None
+             and trade["ticker"] == ticker, "a print lacks a usable taker side, size, price, time or ticker")
+    _units(contracts, SIZE_UNITS, "size")
+    _units(price, PRICE_UNITS, "price")
+    return row
+
+
+def _read_back(value) -> float:
+    """The number a saved field is read back as: the files hold text."""
+    return float(str(value))
+
+
+def _writable(row: tuple) -> tuple:
+    """``row``, once the file is known to be able to hold it: text from the venue need not be valid UTF-8."""
+    "".join(map(str, row)).encode("utf-8")
+    return row
 
 
 def _reason(exc: Exception) -> str:

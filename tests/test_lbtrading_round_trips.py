@@ -215,6 +215,10 @@ class AccountTests(TestCase):
             maker_account([pr(0, True, 1, 0.12345)], 1.0)
         with self.assertRaises(TripError):
             maker_account([pr(0, True, 1.005, 0.5)], 1.0)
+        # A value that is not a number at all is refused the same way, not with an error from the rounding.
+        for price, settlement in ((float("inf"), 1.0), (float("nan"), 1.0), (0.5, float("inf")), (0.5, float("nan"))):
+            with self.assertRaisesRegex(TripError, "is not on the published grid"):
+                maker_account([pr(0, True, 1, price)], settlement)
 
 
 class ReplayTests(TestCase):
@@ -771,6 +775,9 @@ class FakeReader:
         return {"trades": pages[index], "cursor": str(index + 1) if index + 1 < len(pages) else ""}
 
 
+MISSING = object()         # a field the venue left out
+
+
 def trade(ticker, stamp, side, count, price, identity):
     return {"created_time": stamp, "ticker": ticker, "taker_outcome_side": side, "taker_side": side, "count_fp": count,
             "yes_price_dollars": price, "trade_id": identity}
@@ -802,40 +809,45 @@ class FetchTests(TestCase):
                 choose_windows(self.NOW, bad, days=2)
 
     def test_fetch_saves_only_complete_settled_tapes_oldest_first(self):
-        closes = choose_windows(self.NOW, {"KXAAA15M": 5}, days=1, seed=1)["KXAAA15M"]
+        closes = choose_windows(self.NOW, {"KXAAA15M": 7}, days=1, seed=1)["KXAAA15M"]
         stamp = lambda close: datetime.fromtimestamp(close, timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
         events = [event_ticker("KXAAA15M", close) for close in closes]
         market = lambda number, **changes: {"ticker": f"{events[number]}-00", "close_time": stamp(closes[number]), "open_time": "o",  # noqa: E731
                                             "result": "yes", "settlement_value_dollars": "1.0000", **changes}
         markets = {events[0]: [market(0)], events[1]: [market(1)],
                    events[2]: [market(2, settlement_value_dollars=None)],
-                   events[3]: [market(3, close_time=stamp(closes[3] + 900))]}       # events[4] is not listed
+                   events[3]: [market(3, close_time=stamp(closes[3] + 900))],        # events[4] is not listed
+                   events[5]: [market(5), market(5)], events[6]: [market(6, settlement_value_dollars="")]}
         good, torn = f"{events[0]}-00", f"{events[1]}-00"
-        pages = {good: [[trade(good, "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", "c"),
-                         trade(good, "2026-12-10T10:00:02Z", "no", "1.50", "0.5000", "b")],
-                        [trade(good, "2026-12-10T10:00:02Z", "no", "1.50", "0.5000", "b"),
-                         trade(good, "2026-12-10T10:00:01Z", "yes", "0.25", "0.0050", "a")]],
+        # The newer field names the side when both are given; older answers carry taker_side only.
+        newest = {**trade(good, "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", "c"), "taker_side": "no"}
+        older = trade(good, "2026-12-10T10:00:02Z", "no", "1.50", "0.5000", "b")
+        del older["taker_outcome_side"]
+        pages = {good: [[newest, older], [older, trade(good, "2026-12-10T10:00:01Z", "yes", "0.25", "0.0050", "a")]],
                  torn: [[trade(torn, "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", "z")], []]}
         reader = FakeReader(markets, pages, broken={(torn, 1)})
         lines = []
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            meta = fetch_tapes(reader, directory, {"KXAAA15M": 5}, days=1, seed=1, now=self.NOW, progress=lines.append)
+            meta = fetch_tapes(reader, directory, {"KXAAA15M": 7}, days=1, seed=1, now=self.NOW, progress=lines.append)
             with open(directory / "trades.csv", newline="", encoding="utf-8") as handle:
                 rows = list(csv.reader(handle))
             with open(directory / "windows.csv", newline="", encoding="utf-8") as handle:
-                listing = list(csv.DictReader(handle))
+                listing = list(csv.reader(handle))
             saved = json.loads((directory / "fetch_meta.json").read_text(encoding="utf-8"))
             self.assertEqual(sorted(read_windows(directory / "windows.csv")), [good])
         self.assertEqual(rows[0], ["slot_ts", "created_time", "ticker", "taker_side", "count", "yes_price", "trade_id"])
-        self.assertEqual([row[-1] for row in rows[1:]], ["a", "b", "c"])                   # oldest first, repeat dropped
+        self.assertEqual([(row[3], row[-1]) for row in rows[1:]], [("yes", "a"), ("no", "b"), ("yes", "c")])    # oldest first, repeat dropped
         self.assertEqual(rows[1][:6], [str(closes[0]), "2026-12-10T10:00:01Z", good, "yes", "0.25", "0.0050"])
-        self.assertEqual([(row["ticker"], row["series"], row["close_ts"], row["prints"], row["pages"]) for row in listing],
-                         [(good, "KXAAA15M", str(closes[0]), "3", "2")])
+        self.assertEqual(listing[0][:7], ["ticker", "series", "close_ts", "open_time", "close_time", "result", "settlement_value_dollars"])
+        self.assertEqual(listing[0][7:], ["prints", "pages"])
+        self.assertEqual(listing[1:], [[good, "KXAAA15M", str(closes[0]), "o", stamp(closes[0]), "yes", "1.0000", "3", "2"]])
         self.assertEqual(meta, saved)
-        self.assertEqual((meta["markets_saved"], meta["prints"], meta["requests"], meta["fetched_at"], meta["seed"]), (1, 3, 9, self.NOW, 1))
-        self.assertEqual(sorted(item["reason"] for item in meta["skipped"]),
-                         ["closed at another time", "not listed", "not settled", "request kept failing"])
+        self.assertEqual({name: value for name, value in meta.items() if name != "skipped"},
+                         {"fetched_at": self.NOW, "days": 1, "seed": 1, "plan": {"KXAAA15M": 7}, "requests": 11, "prints": 3, "markets_saved": 1})
+        self.assertEqual({item["event"]: item["reason"] for item in meta["skipped"]},
+                         {events[1]: "request kept failing", events[2]: "not settled", events[3]: "closed at another time",
+                          events[4]: "not listed", events[5]: "more than one market", events[6]: "not settled"})
         self.assertEqual(lines, [f"{good}: 3 prints in 2 pages"])
         self.assertEqual(reader.calls[1], ("/markets/trades", {"ticker": good, "limit": 1000, "cursor": None}))
 
@@ -847,33 +859,94 @@ class FetchTests(TestCase):
         markets = {event: [{"ticker": ticker, "close_time": stamp, "settlement_value_dollars": "0.0000"}]}
         pages = {ticker: [[trade(ticker, "2026-12-10T10:00:03Z", "yes", "1.00", "0.5000", str(index))] for index in range(5)]}
         with tempfile.TemporaryDirectory() as folder:
-            meta = fetch_tapes(FakeReader(markets, pages), Path(folder), {"KXAAA15M": 1}, days=1, seed=1, now=self.NOW, max_pages=3)
-            self.assertEqual(read_windows(Path(folder) / "windows.csv"), {})
+            for too_few in (3, 4):
+                short = FakeReader(markets, pages)
+                with self.assertRaisesRegex(TripError, r"no market could be saved \(1 skipped, the first because: tape longer than max_pages\)"):
+                    fetch_tapes(short, Path(folder), {"KXAAA15M": 1}, days=1, seed=1, now=self.NOW, max_pages=too_few)
+                self.assertEqual((len(short.calls), list(Path(folder).iterdir())), (1 + too_few, []))
             # A tape that ends on the last allowed page is complete.
             whole = fetch_tapes(FakeReader(markets, pages), Path(folder), {"KXAAA15M": 1}, days=1, seed=1, now=self.NOW, max_pages=5)
             self.assertEqual(sorted(read_windows(Path(folder) / "windows.csv")), [ticker])
-        self.assertEqual((meta["markets_saved"], meta["skipped"]), (0, [{"event": event, "reason": "tape longer than max_pages"}]))
+            # A page without prints ends the tape even when a cursor comes with it.
+            pages[ticker][1] = []
+            ended = FakeReader(markets, pages)
+            cut = fetch_tapes(ended, Path(folder), {"KXAAA15M": 1}, days=1, seed=1, now=self.NOW)
         self.assertEqual((whole["markets_saved"], whole["prints"], whole["skipped"]), (1, 5, []))
+        self.assertEqual((cut["prints"], cut["requests"], len(ended.calls)), (1, 3, 3))
 
-    def test_fetch_skips_markets_with_prints_the_report_could_not_read(self):
-        closes = choose_windows(self.NOW, {"KXAAA15M": 5}, days=1, seed=1)["KXAAA15M"]
+    def test_fetch_skips_markets_with_answers_the_report_could_not_read(self):
+        lacking, unusable = "a print lacks a usable taker side, size, price, time or ticker", "the market lacks a usable ticker or settlement"
+        same_without_zone = "the market's own close time, written without a zone"
+        print_flaws = [({"taker_outcome_side": None, "taker_side": ""}, lacking), ({"yes_price_dollars": "1.5000"}, lacking),
+                       ({"count_fp": "0.00"}, lacking), ({"count_fp": "many"}, "failed: ValueError"), ({"ticker": "another"}, lacking),
+                       ({"count_fp": "0.005"}, "size 0.005 is not on the published grid"),
+                       ({"yes_price_dollars": "0.12345"}, "price 0.12345 is not on the published grid"),
+                       ({"count_fp": True}, "failed: ValueError"), ({"yes_price_dollars": False}, "failed: ValueError"),
+                       ({"count_fp": 10 ** 400}, lacking), ({}, None), ({"created_time": 5}, "failed: ValueError"),
+                       ({"yes_price_dollars": "-0.0100"}, lacking), ({"trade_id": MISSING}, "failed: KeyError"),
+                       ({"created_time": "2026-12-10T10:00:03"}, lacking), ({"trade_id": "\ud800"}, "failed: UnicodeEncodeError"),
+                       ({"count_fp": "inf"}, lacking), ({"yes_price_dollars": "nan"}, lacking)]
+        market_flaws = [({"settlement_value_dollars": "n/a"}, "failed: ValueError"), ({"settlement_value_dollars": True}, "failed: ValueError"),
+                        ({"settlement_value_dollars": "0.33333"}, "settlement 0.33333 is not on the published grid"),
+                        ({"settlement_value_dollars": "inf"}, "settlement inf is not on the published grid"),
+                        ({"settlement_value_dollars": "nan"}, "settlement nan is not on the published grid"),
+                        ({"settlement_value_dollars": "1.5000"}, unusable), ({"settlement_value_dollars": "-0.5000"}, unusable),
+                        ({"ticker": ""}, unusable), ({"ticker": 7}, unusable),
+                        ({"close_time": None}, "failed: AttributeError"), ({"ticker": MISSING}, "failed: KeyError"),
+                        ({"close_time": same_without_zone}, "the market's close time names no zone"),
+                        ({"result": "\ud800"}, "failed: UnicodeEncodeError")]
+        count = len(print_flaws) + len(market_flaws) + 1
+        closes = choose_windows(self.NOW, {"KXAAA15M": count}, days=1, seed=1)["KXAAA15M"]
         events = [event_ticker("KXAAA15M", close) for close in closes]
         stamp = lambda close: datetime.fromtimestamp(close, timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
-        markets = {event: [{"ticker": f"{event}-00", "close_time": stamp(close), "settlement_value_dollars": "0.0000"}]
-                   for event, close in zip(events, closes)}
         good = trade("x", "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", "g")
-        flaws = [{"taker_outcome_side": None, "taker_side": ""}, {"yes_price_dollars": "1.5000"}, {"count_fp": "0.00"},
-                 {"count_fp": "many"}, {"ticker": "another"}]
-        pages = {f"{event}-00": [[{**good, "ticker": f"{event}-00"}, {**good, "ticker": f"{event}-00", "trade_id": "h", **flaw}]]
-                 for event, flaw in zip(events, flaws)}
+        markets, pages, expected = {}, {}, {}
+        flaws = [(flaw, {}, reason) for flaw, reason in print_flaws] + [({}, flaw, reason) for flaw, reason in market_flaws] + [({}, {}, "")]
+        without = lambda fields: {name: value for name, value in fields.items() if value is not MISSING}  # noqa: E731
+        for event, close, (in_print, in_market, reason) in zip(events, closes, flaws):
+            ticker = f"{event}-00"
+            markets[event] = [without({"ticker": ticker, "close_time": stamp(close), "settlement_value_dollars": "0.0000", **in_market})]
+            if in_market.get("close_time") == same_without_zone:
+                markets[event][0]["close_time"] = stamp(close).removesuffix("Z")
+            pages[markets[event][0].get("ticker")] = [[{**good, "ticker": ticker}, without({**good, "ticker": ticker, "trade_id": "h", **in_print})]]
+            expected[event] = reason
+        markets[events[-1]], expected[events[-1]] = [None], "failed: TypeError"            # an answer that is not a market at all
+        sound = next(event for event, reason in expected.items() if reason is None)       # the one market without a flaw
+        del expected[sound]
+        reader = FakeReader(markets, pages)
         with tempfile.TemporaryDirectory() as folder:
-            meta = fetch_tapes(FakeReader(markets, pages), Path(folder), {"KXAAA15M": 5}, days=1, seed=1, now=self.NOW)
-            self.assertEqual(read_windows(Path(folder) / "windows.csv"), {})
-            self.assertEqual(read_prints(Path(folder) / "trades.csv"), [])
-        lacking = "a print lacks a usable taker side, size, price or ticker"
-        self.assertEqual({item["event"]: item["reason"] for item in meta["skipped"]},
-                         dict(zip(events, [lacking, lacking, lacking, "failed: ValueError", lacking])))
-        self.assertEqual((meta["markets_saved"], meta["prints"]), (0, 0))
+            meta = fetch_tapes(reader, Path(folder), {"KXAAA15M": count}, days=1, seed=1, now=self.NOW)
+            self.assertEqual(sorted(read_windows(Path(folder) / "windows.csv")), [f"{sound}-00"])
+            self.assertEqual([(item.ticker, item.contracts, item.price) for item in read_prints(Path(folder) / "trades.csv")],
+                             [(f"{sound}-00", 2.0, 0.51)] * 2)
+            measured = report(Path(folder), resamples=0)
+        self.assertEqual({item["event"]: item["reason"] for item in meta["skipped"]}, expected)
+        self.assertEqual((meta["markets_saved"], meta["prints"], measured["markets"], measured["prints"]), (1, 2, 1, 2))
+        # A market that is refused for its own listing costs no tape request; the last one is refused when its row is built.
+        self.assertEqual(sum(path == "/markets/trades" for path, _ in reader.calls), len(print_flaws) + 1)
+
+    def test_a_fetch_that_saves_nothing_is_an_error_and_keeps_the_earlier_files(self):
+        close = choose_windows(self.NOW, {"KXAAA15M": 1}, days=1, seed=1)["KXAAA15M"][0]
+        event = event_ticker("KXAAA15M", close)
+        ticker = f"{event}-00"
+        stamp = datetime.fromtimestamp(close, timezone.utc).isoformat().replace("+00:00", "Z")
+        markets = {event: [{"ticker": ticker, "close_time": stamp, "settlement_value_dollars": "0.0000"}]}
+        pages = {ticker: [[trade(ticker, "2026-12-10T10:00:03Z", "yes", "1.00", "0.5000", "a")]]}
+
+        class Refused(FakeReader):
+            def get(self, path, params=None):
+                raise FlowError("request refused with status 403")
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            fetch_tapes(FakeReader(markets, pages), directory, {"KXAAA15M": 1}, days=1, seed=1, now=self.NOW)
+            names = ("fetch_meta.json", "trades.csv", "windows.csv")
+            before = [(directory / name).read_bytes() for name in names]
+            refusal = r"\(3 skipped, the first because: request refused with status 403\); the files in the folder were left"
+            with self.assertRaisesRegex(TripError, refusal):
+                fetch_tapes(Refused(markets, pages), directory, {"KXAAA15M": 3}, days=1, seed=1, now=self.NOW + 5)
+            self.assertEqual(sorted(item.name for item in directory.iterdir()), list(names))
+            self.assertEqual([(directory / name).read_bytes() for name in names], before)
 
     def test_an_interrupted_fetch_keeps_the_earlier_files(self):
         close = choose_windows(self.NOW, {"KXAAA15M": 1}, days=1, seed=1)["KXAAA15M"][0]
@@ -930,6 +1003,8 @@ class DepthTests(TestCase):
         self.assertIsNone(book_top({"yes_dollars": [["0.4900", "0.00"]], "no_dollars": [["0.5000", "80.00"]]}))
         with self.assertRaises(KeyError):
             book_top({"yes_dollars": []})
+        with self.assertRaisesRegex(TripError, "price inf is not on the published grid"):
+            book_top({"yes_dollars": [["inf", "5.00"]], "no_dollars": [["0.5000", "80.00"]]})
 
     def test_depth_follows_the_open_market_and_records_failures(self):
         stamp = lambda seconds: datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731

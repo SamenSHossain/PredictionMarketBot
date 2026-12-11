@@ -260,11 +260,12 @@ python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXB
 The four scripts use keyless GETs only and write under the Git-ignored `data/` folder.
 `window_tape.py` reads the `trades.csv` that `taker_flow.py fetch` wrote.
 `round_trips.py fetch` saves every print of each sampled settled market
-(`trades.csv`, `windows.csv`, `fetch_meta.json`) and replaces an earlier download only
-once the run is complete; `depth` adds `depth.csv`, which `report` summarises by price
-band. `report --marks sides` values open contracts between the last taker buy and the
-last taker sale instead of at the last print. The exit rule in that file is a study
-function and is not wired into the maker.
+(`trades.csv`, `windows.csv`, `fetch_meta.json`). It skips a market whose answers
+`report` could not read, and replaces an earlier download only once the run is
+complete and has saved at least one market. `depth` adds `depth.csv`, which `report`
+summarises by price band. `report --marks sides` values open contracts between the
+last taker buy and the last taker sale instead of at the last print. The exit rule in
+that file is a study function and is not wired into the maker.
 Results, verification status and limits are in
 [the 2026-12-10 research note](research-2026-12-10.md).
 
