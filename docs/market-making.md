@@ -166,14 +166,15 @@ Prints from inside the previous book HTTP read are excluded with `response_overl
 the quote/cancel state for that earlier instant cannot be reconstructed from a later
 decision. Such exclusions count as data-quality limitations, not evidence of no risk.
 
-## A fixed exit per fill (studied, not adopted)
+## A fixed exit per fill (studied; offered offline as an optional floor)
 
 A variant of market making that was described to us rests an exit for every fill a
 set threshold away: buy at b and at once rest a sale at b + θ, or the mirror image.
-In this maker the opposite quote already is the exit, and its price follows the
-reference and the inventory skew, not the entry price. Tying the exit to the entry
-was measured on public tapes in `studies/lbtrading/round_trips.py` and is not
-implemented here (ADR-034). On 48 settled Ether and Solana 15-minute markets a fixed
+In this maker the opposite quote already is the exit, and by default its price
+follows the reference and the inventory skew, not the entry price. Tying the exit to
+the entry was measured on public tapes in `studies/lbtrading/round_trips.py`
+(ADR-034); the offline maker offers it only as the optional floor described below
+(ADR-035). On 48 settled Ether and Solana 15-minute markets a fixed
 exit one, two or five cents from every maker fill between 10¢ and 90¢ lost money under
 each queue assumption, and for 41% of the contracts whose one-cent exit was reached
 the market had already traded beyond it. On ten Bitcoin markets, which traded far more
@@ -193,9 +194,11 @@ rule, so they say nothing about this maker's own quotes.
 The offline maker now offers that threshold as an optional floor on risk-reducing
 quotes, off by default (`exit_floor`, `exit_release`; ADR-035). It is the opposite of
 `inventory_edge_relief`: the relief accepts a worse exit to shorten the time at risk,
-the floor waits for a better one. The leg that sells an open simulated buy at b stays
-at b + θ or beyond until fair value is more than the release distance below b, after
-which it follows the planner again. The demo runner refuses a floor because it keeps
-no per-fill prices. Its comparison with the inventory-skew exit on recorded books is
-experiment 5; see sections 6 and 7 of the
-[2026-12-10 research note](research-2026-12-10.md).
+the floor waits for a better one. An open simulated buy at b is sold only at b + θ or
+beyond while fair value is no more than the release distance below b; past that the
+exit follows the planner, and the test is repeated every round, so the floor returns
+if fair value recovers. The exit leg closes only the buys its price clears and no
+more than they hold. The demo runner refuses a floor because it does not pair its
+fills into open buys. Its comparison with the inventory-skew exit on recorded books is
+experiment 5 (item 5 of section 5 of the
+[2026-12-10 research note](research-2026-12-10.md)).

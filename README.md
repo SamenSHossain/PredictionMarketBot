@@ -307,3 +307,4 @@ Current code slices and suggested commit messages:
 - Exit floor: `Add an optional per-fill exit floor to the offline maker`
 - Window recorder: `Record consecutive 15-minute crypto windows for experiment 5`
 - Exit comparison: `Compare the exit floor with the inventory-skew exit on captures`
+- Floor pairing: `Close only the buys a floor exit's price clears`

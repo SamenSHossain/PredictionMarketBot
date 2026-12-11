@@ -478,33 +478,55 @@ has no published source. See section 6 of [the research note](research-2026-12-1
 
 ## ADR-035 — Offer a per-fill exit floor in the offline maker only
 
-Accepted 2026-12-11. Experiment 5 of [the research note](research-2026-12-10.md) runs
-rule 3 of F, the threshold as a floor under the exit, through the package's own maker
-on recorded books, as ADR-034 required. `QuotePolicy` gains `exit_floor` (θ; zero, the
-default, turns it off) and `exit_release` (one, the default, never releases);
-`backtest-maker` takes `--exit-floor` and `--exit-release`, and `research-compare`
-profiles may set both. The rule is the pure function `exit_floor` beside the planner.
-The open (unpaired) simulated buys of one outcome, oldest first, price the leg that
-buys the other outcome: that leg keeps the planner's price when it already lies θ
-beyond the cheapest open buy, and otherwise moves to that floor in its place among the
-legs, or is dropped, the buy held, when no price above zero is left. A buy whose
-outcome's fair value, the plan's reference, is more than the release distance below
-its price is released, and the exit then keeps the planner's price. The backtester
-pairs each fill with open buys of the other outcome, the one its order was priced for
-first and then the oldest, and reports the closed trips with their profit per contract
-after both fees (a YES and NO pair locks it whatever the result), completion, the buys
-still open, and how often the exit leg kept its quote, was held, released or dropped.
-Every fill also records the contracts displayed at or better than its order's price
-when the order was placed and how long it rested, summarised in `queue_at_fill`: the
-place in the queue that the Bitcoin result of section 6 turns on. With the floor off,
-every figure that existed before is unchanged, field by field on the example and the
-first recordings, so the simulation keeps the label `maker_rest_trade_queue_v2`. The
-demo runner refuses a floor because it keeps no per-fill prices. The experiment's two
-study files import the package, the only studies that do (an exception to the
-standard-library rule of ADR-033; the package still imports no study):
-`window_capture.py` records consecutive windows of the 15-minute crypto series with
-`collect_markets`, the code behind `collect-live`, through a client that paces by the
-venue's rate headers, and `exit_compare.py` runs the comparison and saves the same
-markets' complete tapes for `round_trips.py report`. Costs: one more option whose
-default must stay off, per-fill bookkeeping in every report, and a recording client
-that only the study uses.
+Accepted 2026-12-11; amended 2026-12-12 (below). Experiment 5 of
+[the research note](research-2026-12-10.md) runs rule 3 of F, the threshold as a floor
+under the exit, through the package's own maker on recorded books, as ADR-034
+required. `QuotePolicy` gains `exit_floor` (θ; zero, the default, turns it off) and
+`exit_release` (one, the default, never releases); `backtest-maker` takes
+`--exit-floor` and `--exit-release`, and `research-compare` profiles may set both.
+The rule is the pure function `exit_floor` beside the planner. The open (unpaired)
+simulated buys of one outcome, oldest first, price the leg that buys the other
+outcome. A buy whose outcome's fair value, the plan's reference, is more than the
+release distance below its price is released, a test repeated every round; with a
+released buy the leg keeps the planner's price. Otherwise the leg keeps the planner's
+price when it already lies θ beyond the cheapest open buy, moves to that floor in its
+place among the legs, or is dropped, the buys held, when no price above zero is
+left. The leg then closes only the buys its price clears, released ones oldest first
+and the others cheapest first, and its quantity is cut to what they hold, so no buy
+is sold inside its floor. Any other fill closes the oldest buys of the other outcome
+first. The backtester reports the closed trips with their profit per contract after
+both fees (a YES and NO pair locks it whatever the result), completion (closed entry
+contracts over all entry contracts), the buys still open, and the number of planning
+rounds in which the exit leg kept the planner's price, moved to the floor, was
+released or was dropped, and in which its quantity was cut. A close by an order the
+floor never priced is reported as `unchecked`. Every fill also records the contracts
+the book displayed at or better than its order's price when the order was placed
+(and the modelled queue, that size times the queue multiplier rounded up) and how
+long the order rested after it became live; `queue_at_fill` summarises the displayed
+size: the place in the queue that the Bitcoin result of section 6 turns on. With the
+floor off, every figure that existed before is unchanged, so the simulation keeps the
+label `maker_rest_trade_queue_v2`; tests pin those figures against the code before
+the floor. The demo runner refuses a floor because it does not pair its fills into
+open buys. The experiment's two study files import the package, the only studies
+that do (an exception to the standard-library rule of ADR-033; the package still
+imports no study): `window_capture.py` records consecutive windows of the 15-minute
+crypto series with `collect_markets`, the code behind `collect-live`, through a
+client that paces by the venue's rate headers, and `exit_compare.py` runs the
+comparison and saves the same markets' complete tapes for `round_trips.py report`.
+Costs: one more option whose default must stay off, per-fill bookkeeping in every
+report, and a recording client that only the study uses.
+
+Amended 2026-12-12 after an adversarial review of the first version. That version
+priced the exit for the cheapest open buy but left the leg at the planner's quantity,
+so a fill larger than that buy, such as one closing a fractional remnant, also closed
+older and dearer buys at the same price, inside their floors, and was still counted
+as a floor or quote exit. On synthetic markets with fractional prints, 87 of the
+study's 653 join-case trips closed inside the floor this way; the reviewer found none
+in the first 15 recordings under the study's cases. The leg is now cut and paired as
+above, and the backtester raises an error if a floor exit ever fills beyond its buys.
+Closes the floor never priced were reported as `quote` and are now `unchecked`. The
+report key `exit_legs_by_basis` became `exit_rounds_by_basis`, with
+`exit_rounds_capped` beside it; fills gained `displayed_ahead_at_placement`, because
+`queue_ahead_at_placement` already includes the queue multiplier; and
+`seconds_resting` now starts when the order becomes live rather than when it was
+placed.

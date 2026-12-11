@@ -172,7 +172,7 @@ def run_one(job: tuple) -> dict:
             "midpoint_pnl": float(Decimal(report["simulated_midpoint_pnl"])) if report["simulated_midpoint_pnl"] is not None else None,
             "closed_contracts": float(Decimal(trips["contracts"])), "open_contracts": float(Decimal(trips["contracts_open"])),
             "trip_total": trip_total, "open_total": open_total,
-            "exit_legs": report["exit_floor"]["exit_legs_by_basis"],
+            "exit_legs": report["exit_floor"]["exit_rounds_by_basis"],
             "by_basis": {basis: {"contracts": float(Decimal(row["contracts"])),
                                  "total": fsum(float(Decimal(t["profit_per_contract"]) * Decimal(t["quantity"]))
                                                for t in trips["closed"] if t["exit_basis"] == basis)}
@@ -249,7 +249,7 @@ def summarise(rows: list[dict], resamples: int = 2000, seed: int = 0) -> dict:
                                     for basis in ("quote", "floor", "released", "held")},
                       "trips_by_basis": {basis: {"contracts": fsum(row["by_basis"][basis]["contracts"] for row in members),
                                                  "dollars": fsum(row["by_basis"][basis]["total"] for row in members)}
-                                         for basis in ("quote", "floor", "released")},
+                                         for basis in ("quote", "floor", "released", "unchecked")},
                       "queue_ahead_opening": _quantiles([f["ahead"] for row in members for f in row["queue"] if not f["closing"]]),
                       "queue_ahead_closing": _quantiles([f["ahead"] for row in members for f in row["queue"] if f["closing"]])})
     paired = []

@@ -78,8 +78,8 @@ def run_market_maker(executor: DemoExecutor, ticker: str, *, cycles: int = 3, in
     if policy.quantity > executor.limits.max_order_contracts:
         raise ExecutionError("Quote size exceeds the execution limit")
     if policy.exit_floor:
-        raise ExecutionError("The exit floor needs the price of every fill, which the demo runner does not keep; "
-                             "it is applied only by the offline maker")
+        raise ExecutionError("The exit floor needs fills paired into open buys, which the demo runner does not "
+                             "track; it is applied only by the offline maker")
     forecasts = ForecastSeries.load(forecast_path) if forecast_path else None
     if forecasts and forecasts.ticker != ticker:
         raise ExecutionError("Forecast ticker does not match the market-making ticker")

@@ -30,10 +30,10 @@ class QuotePolicy:
     fee_multiplier: Decimal = Decimal("1")
     fee_rounding: Decimal = Decimal("0.01")
     min_seconds_to_close: int = 60
-    # F rule 3 of the 2026-12-10 note (ADR-035): the exit of an open buy at b is held at
-    # b + exit_floor or beyond until fair value is more than exit_release below b. Zero
-    # turns the floor off; a release of one never gives it up. Only the offline maker,
-    # which keeps the price of every simulated fill, applies it.
+    # F rule 3 of the 2026-12-10 note (ADR-035): an open buy at b is sold at b + exit_floor
+    # or beyond while fair value is no more than exit_release below b. Zero turns the floor
+    # off; a release of one never gives it up. Only the offline maker, which pairs its
+    # simulated fills into open buys, applies it.
     exit_floor: Decimal = Decimal("0")
     exit_release: Decimal = Decimal("1")
 
@@ -200,51 +200,72 @@ def plan_quotes(snapshot: dict, inventory: Decimal, policy: QuotePolicy | None =
             "external_bid": bid, "external_ask": ask, "legs": legs}, next_state
 
 
-def exit_floor(plan: dict, entries: list[Decimal], entry_side: str, policy: QuotePolicy) -> tuple[dict, int | None]:
-    """Hold the exit of open buys at least ``exit_floor`` beyond their price (ADR-035).
+def exit_floor(plan: dict, entries: list[tuple[Decimal, Decimal]], entry_side: str,
+               policy: QuotePolicy) -> tuple[dict, list[int]]:
+    """Hold the exit of every open buy at least ``exit_floor`` beyond its price (ADR-035).
 
-    ``entries`` are the prices of the open (unpaired) buys of ``entry_side``, oldest first,
-    each on its own outcome's axis. Their exit is the leg that buys the other outcome: a
-    YES bought at b is closed by a NO bought at 1 - b - floor or less, which is a YES sale
-    at b + floor or more. The leg keeps the planner's price when that already lies beyond
-    the floor of the cheapest open buy; otherwise it is moved to the floor, or dropped
-    when no price is left above zero, and the buy is held. A buy whose outcome's fair
-    value (the plan's reference) is more than ``exit_release`` below its price is
-    released: the exit then keeps the planner's price and closes the oldest such buy.
+    ``entries`` are the open (unpaired) buys of ``entry_side`` as (price, open quantity),
+    oldest first, each price on its own outcome's axis. Their exit is the leg that buys
+    the other outcome: a YES bought at b is closed by a NO bought at 1 - b - floor or
+    less (rounded down to the cent), which is a YES sale at b + floor or more. A buy
+    whose outcome's fair value (the plan's reference) is more than ``exit_release``
+    below its price is released and takes any exit price. The test is repeated every
+    round, so the floor returns if fair value recovers.
 
-    Returns the plan and the index in ``entries`` of the buy the exit is priced for, or
-    None when no exit leg was planned. The leg records ``exit_basis`` (quote, floor,
-    released) and the planner's own price. With the floor off the plan is unchanged.
+    With a released buy the leg keeps the planner's price. Otherwise it keeps that price
+    when it already clears the floor of the cheapest open buy, is moved to that floor,
+    or is dropped, holding the buys, when no price above zero is left. The leg closes
+    only the buys its price clears: released buys oldest first, then the others
+    cheapest first (ties to the oldest). Its quantity is cut to their open quantity, so
+    no buy is sold inside its floor; the estimated fee and edge stay the planner's.
+
+    Returns the plan and the indices in ``entries`` of the buys the exit closes, in
+    closing order: empty when no exit leg was planned or it was dropped. The leg records
+    ``exit_basis`` (quote, floor, released), the price of the first buy it closes, and
+    the planner's own price and quantity. With the floor off the plan is unchanged.
     """
     if entry_side not in {"yes", "no"}:
         raise ModelError("Entries must be YES or NO buys")
     exit_side = "no" if entry_side == "yes" else "yes"
     leg = next((leg for leg in plan.get("legs", []) if leg["side"] == exit_side), None)
-    if policy.exit_floor == 0 or not entries or leg is None or plan.get("reference") is None:
-        return plan, None
-    fair = plan["reference"] if entry_side == "yes" else 1 - plan["reference"]
-    released = [index for index, price in enumerate(entries) if fair < price - policy.exit_release]
-
-    def replaced(moved):      # keep the planner's order of legs: placement reserves cash in that order
-        return {**plan, "legs": [moved if other is leg else other for other in plan["legs"]]}
-
-    if released:
-        index = released[0]
-        return replaced({**leg, "exit_basis": "released", "exit_entry_price": entries[index],
-                         "quote_price": leg["price"]}), index
-    index = min(range(len(entries)), key=lambda position: (entries[position], position))
+    if policy.exit_floor == 0 or not entries or leg is None:
+        return plan, []
+    # A plan without a reference gives no fair value: nothing is released, the floor still holds.
+    reference = plan.get("reference")
+    fair = None if reference is None else reference if entry_side == "yes" else 1 - reference
+    released = [] if fair is None else [index for index, (price, _) in enumerate(entries)
+                                        if fair < price - policy.exit_release]
     tick = Decimal("0.01")
-    cap = (1 - entries[index] - policy.exit_floor).quantize(tick, rounding=ROUND_FLOOR)
-    if leg["price"] <= cap:
-        return replaced({**leg, "exit_basis": "quote", "exit_entry_price": entries[index],
-                         "quote_price": leg["price"]}), index
-    if cap <= 0:
-        others = [other for other in plan["legs"] if other is not leg]
-        return {**plan, "legs": others, "action": "quote" if others else "pause",
-                "exit_floor_held": {"entry_price": entries[index], "quote_price": leg["price"]}}, index
-    quantity = int(leg["quantity"]) if Decimal(leg["quantity"]) == int(leg["quantity"]) else policy.quantity
-    fee = estimated_fee(cap, quantity, policy.fee_policy())
-    exit_fair = 1 - fair
-    return replaced({**leg, "price": cap, "yes_price": cap if exit_side == "yes" else 1 - cap, "estimated_fee": fee,
-                     "estimated_edge": exit_fair - cap - fee / quantity, "exit_basis": "floor",
-                     "exit_entry_price": entries[index], "quote_price": leg["price"]}), index
+
+    def floor_price(price):  # the highest exit price that still sells a buy at ``price`` beyond its floor
+        return (1 - price - policy.exit_floor).quantize(tick, rounding=ROUND_FLOOR)
+
+    moved = dict(leg)
+    if released:
+        basis = "released"
+    else:
+        cheapest = min(range(len(entries)), key=lambda position: (entries[position][0], position))
+        cap = floor_price(entries[cheapest][0])
+        if leg["price"] <= cap:
+            basis = "quote"
+        elif cap <= 0:
+            others = [other for other in plan["legs"] if other is not leg]
+            return {**plan, "legs": others, "action": "quote" if others else "pause",
+                    "exit_floor_held": {"entry_price": entries[cheapest][0], "quote_price": leg["price"]}}, []
+        else:
+            basis = "floor"
+            quantity = int(leg["quantity"]) if Decimal(leg["quantity"]) == int(leg["quantity"]) else policy.quantity
+            fee = estimated_fee(cap, quantity, policy.fee_policy())
+            moved.update(price=cap, yes_price=cap if exit_side == "yes" else 1 - cap, estimated_fee=fee,
+                         estimated_edge=None if fair is None else 1 - fair - cap - fee / quantity)
+    cleared = sorted((index for index, (price, _) in enumerate(entries)
+                      if index not in released and floor_price(price) >= moved["price"]),
+                     key=lambda position: (entries[position][0], position))
+    closing = released + cleared
+    open_quantity = sum((entries[index][1] for index in closing), Decimal("0"))
+    if Decimal(leg["quantity"]) > open_quantity:
+        moved["quantity"] = open_quantity
+    moved.update(exit_basis=basis, exit_entry_price=entries[closing[0]][0], quote_price=leg["price"],
+                 quote_quantity=leg["quantity"])
+    # Keep the planner's order of legs: placement reserves cash in that order.
+    return {**plan, "legs": [moved if other is leg else other for other in plan["legs"]]}, closing
