@@ -306,3 +306,4 @@ Current code slices and suggested commit messages:
 - Other-series review: `Correct the other-series reading in the round-trip note`
 - Exit floor: `Add an optional per-fill exit floor to the offline maker`
 - Window recorder: `Record consecutive 15-minute crypto windows for experiment 5`
+- Exit comparison: `Compare the exit floor with the inventory-skew exit on captures`

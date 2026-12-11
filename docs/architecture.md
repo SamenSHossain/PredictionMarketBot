@@ -242,9 +242,8 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 
 `studies/lbtrading/` holds research that is deliberately not part of the package
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
-cannot place orders. Each file runs on the standard library alone, except
-`window_capture.py` of experiment 5 (ADR-035), which imports the package to write its
-captures.
+cannot place orders. Each file runs on the standard library alone, except the two of
+experiment 5 (ADR-035), which import the package to write and read its captures.
 
 | File | Purpose |
 | --- | --- |
@@ -256,6 +255,7 @@ captures.
 | `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions, how far past each exit the market first traded, and a sample of resting size at the best prices |
 | `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
 | `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
+| `exit_compare.py` | Runs `backtest_maker` on those captures with and without the exit floor under both queue models, sets the results against settlement, and saves the same markets' complete tapes for `round_trips.py report` (ADR-035) |
 
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
@@ -270,6 +270,9 @@ python3 studies/lbtrading/round_trips.py report data/lbtrading/trips
 python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
 PYTHONPATH=src python3 studies/lbtrading/window_capture.py record data/exp5/rec --windows 7
 PYTHONPATH=src python3 studies/lbtrading/window_capture.py outcomes data/exp5/rec
+PYTHONPATH=src python3 studies/lbtrading/exit_compare.py compare data/exp5/rec data/exp5/compare
+PYTHONPATH=src python3 studies/lbtrading/exit_compare.py tapes data/exp5/rec data/exp5/tapes
+python3 studies/lbtrading/round_trips.py report data/exp5/tapes
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
