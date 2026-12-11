@@ -242,7 +242,9 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 
 `studies/lbtrading/` holds research that is deliberately not part of the package
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
-cannot place orders. Each file runs on the standard library alone.
+cannot place orders. Each file runs on the standard library alone, except
+`window_capture.py` of experiment 5 (ADR-035), which imports the package to write its
+captures.
 
 | File | Purpose |
 | --- | --- |
@@ -253,6 +255,7 @@ cannot place orders. Each file runs on the standard library alone.
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
 | `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions, how far past each exit the market first traded, and a sample of resting size at the best prices |
 | `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
+| `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
 
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
@@ -265,9 +268,18 @@ python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC
 python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips_other --plan KXGOLD15M=12,KXEURUSD15M=20 --listed
 python3 studies/lbtrading/round_trips.py report data/lbtrading/trips
 python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
+PYTHONPATH=src python3 studies/lbtrading/window_capture.py record data/exp5/rec --windows 7
+PYTHONPATH=src python3 studies/lbtrading/window_capture.py outcomes data/exp5/rec
 ```
 
-The four scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+`window_capture.py record` writes ordinary captures under `<folder>/production`, one
+per market and window, and one line per window to `windows.jsonl`; a window's last
+round starts 20 seconds before its close, and a stop forced by slow rounds is an
+interrupted capture marked as planned. A run started less than a minute before a
+close waits for the next window. Its client waits when the budget the rate
+headers report is short and asks again after a refusal; a snapshot is asked again
+whole so that its timestamps keep their meaning.
 `window_tape.py` reads the `trades.csv` that `taker_flow.py fetch` wrote.
 `round_trips.py fetch` saves every print of each sampled settled market
 (`trades.csv`, `windows.csv`, `fetch_meta.json`). It skips a market whose answers

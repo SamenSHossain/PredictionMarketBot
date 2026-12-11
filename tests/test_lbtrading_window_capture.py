@@ -1,0 +1,320 @@
+"""Offline checks of the 15-minute window recorder (a fake venue, a fake clock, no network)."""
+
+from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
+import json
+from pathlib import Path
+import sys
+import tempfile
+from unittest import TestCase
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
+
+from kalshiquant.capture import PRODUCTION_URL, read_capture  # noqa: E402
+from kalshiquant.market_data import MarketDataError  # noqa: E402
+from window_capture import (  # noqa: E402
+    PacedClient, WindowCaptureError, find_markets, open_market, outcomes, record, record_window,
+)
+
+T0 = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+
+
+class Clock:
+    def __init__(self, start=T0):
+        self.now, self.sleeps = start, []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(round(seconds, 6))
+        self.now += timedelta(seconds=seconds)
+
+    def monotonic(self):
+        return self.now.timestamp()
+
+
+class Response:
+    def __init__(self, payload, headers=None):
+        self.body, self.headers = json.dumps(payload).encode(), headers or {}
+
+    def read(self, limit=-1):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def refusal(code, headers=None):
+    return HTTPError("https://example.invalid", code, "refused", headers or {}, None)
+
+
+class Venue:
+    """Answers by path. ``queue`` holds answers given first, in order, to requests of a kind."""
+
+    def __init__(self, clock=None, step=0.0, listing=None, results=None):
+        self.clock, self.step = clock, step
+        self.listing = listing or (lambda series, now: [])
+        self.results = results or {}
+        self.queue, self.paths = [], []
+
+    def __call__(self, request, timeout):
+        parsed = urlparse(request.full_url)
+        path = parsed.path.split("/trade-api/v2", 1)[1]
+        query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+        self.paths.append(path)
+        if self.clock:
+            self.clock.now += timedelta(seconds=self.step)
+        kind = "trades" if path == "/markets/trades" else "listing" if path == "/markets" else (
+            "orderbook" if path.endswith("/orderbook") else "market")
+        if self.queue and self.queue[0][0] == kind:
+            answer = self.queue.pop(0)[1]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        now = self.clock() if self.clock else T0
+        if kind == "listing":
+            return Response({"markets": self.listing(query["series_ticker"], now), "cursor": ""})
+        if kind == "trades":
+            return Response({"trades": [], "cursor": ""})
+        ticker = path.split("/")[2]
+        if kind == "orderbook":
+            return Response({"orderbook_fp": {"yes_dollars": [["0.4700", "30.00"], ["0.4800", "12.00"]],
+                                              "no_dollars": [["0.5000", "8.00"]]}})
+        return Response({"market": {"ticker": ticker, "status": self.results.get(ticker, {}).get("status", "active"),
+                                    "result": self.results.get(ticker, {}).get("result", ""),
+                                    "close_time": (T0 + timedelta(hours=1)).isoformat()}})
+
+
+def client_for(venue, clock=None, **options):
+    clock = clock or Clock()
+    return PacedClient(opener=venue, sleep=clock.sleep, clock=clock.monotonic, **options), clock
+
+
+class PacedClientTest(TestCase):
+    def test_refusal_inside_a_snapshot_asks_for_the_whole_snapshot_again(self):
+        venue = Venue()
+        venue.queue = [("orderbook", refusal(429, {"x-ratelimit-reset": "2"}))]
+        client, clock = client_for(venue)
+        snapshot = client.snapshot("KXBTC15M-A")
+        self.assertEqual(venue.paths, ["/markets/KXBTC15M-A", "/markets/KXBTC15M-A/orderbook"] * 2)
+        self.assertEqual(clock.sleeps, [0.5])           # half a second after a first refusal
+        self.assertEqual(snapshot["normalized"], {"yes_bid": "0.4800", "yes_ask": "0.5000", "yes_spread": "0.0200"})
+        self.assertEqual((client.stats["refused"], client.stats["retries"], client.stats["requests"]), (1, 1, 4))
+
+    def test_a_trade_page_is_asked_again_alone(self):
+        venue = Venue()
+        venue.queue = [("trades", refusal(429, {"x-ratelimit-reset": "1.5", "x-ratelimit-remaining": "20"}))]
+        client, clock = client_for(venue)
+        self.assertEqual(client.trades("KXBTC15M-A", min_ts=1, max_ts=2), [])
+        self.assertEqual(venue.paths, ["/markets/trades"] * 2)
+        # Half a second refills 100 units, more than the 70 a trade page plans for: no second wait.
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_waits_before_a_request_when_the_reported_budget_is_short(self):
+        venue = Venue()
+        venue.queue = [("orderbook", Response({"orderbook_fp": {"yes_dollars": [], "no_dollars": []}},
+                                              {"x-ratelimit-remaining": "30", "x-ratelimit-cost": "10"}))]
+        client, clock = client_for(venue)
+        client._get("/markets/KXBTC15M-A/orderbook")
+        client.trades("KXBTC15M-A", min_ts=1, max_ts=2)
+        self.assertEqual(clock.sleeps, [0.2])          # (50 + 20 - 30) / 200 units a second
+        self.assertEqual(client.stats["cost"], 10)
+        self.assertEqual(client.stats["lowest_remaining"], 30)
+
+    def test_a_cost_without_a_balance_is_charged_to_the_estimate(self):
+        venue = Venue()
+        venue.queue = [("orderbook", Response({}, {"x-ratelimit-remaining": "100", "x-ratelimit-cost": "10"})),
+                       ("orderbook", Response({}, {"x-ratelimit-cost": "10"}))]
+        client, _ = client_for(venue)
+        client._get("/markets/A/orderbook")
+        client._get("/markets/A/orderbook")
+        self.assertEqual(client.remaining, 90)
+
+    def test_other_refusals_are_not_asked_again(self):
+        venue = Venue()
+        venue.queue = [("market", refusal(404))]
+        client, clock = client_for(venue)
+        with self.assertRaisesRegex(MarketDataError, "HTTP 404"):
+            client.snapshot("KXBTC15M-A")
+        self.assertEqual((venue.paths, clock.sleeps), (["/markets/KXBTC15M-A"], []))
+
+    def test_server_errors_and_cut_off_reads_are_asked_again(self):
+        venue = Venue()
+        venue.queue = [("trades", refusal(503)), ("trades", IncompleteRead(b"{"))]
+        client, clock = client_for(venue)
+        self.assertEqual(client.trades("KXBTC15M-A", min_ts=1, max_ts=2), [])
+        self.assertEqual(clock.sleeps, [2.0, 3.0])
+        self.assertEqual((client.stats["transient"], client.stats["refused"]), (2, 0))
+
+    def test_refusals_back_off_up_to_the_time_to_a_full_bucket(self):
+        venue = Venue()
+        venue.queue = [("market", refusal(429, {"x-ratelimit-reset": "1.2"}))] * 4
+        client, clock = client_for(venue, tries=5)
+        client.snapshot("KXBTC15M-A")
+        self.assertEqual(clock.sleeps, [0.5, 1.0, 1.7, 1.7])
+
+    def test_gives_up_after_its_tries(self):
+        venue = Venue()
+        venue.queue = [("trades", refusal(429, {"x-ratelimit-reset": "0"}))] * 3
+        client, clock = client_for(venue, tries=3)
+        with self.assertRaisesRegex(MarketDataError, "kept failing"):
+            client.trades("KXBTC15M-A", min_ts=1, max_ts=2)
+        self.assertEqual((len(venue.paths), clock.sleeps, client.stats["failures"]), (3, [0.5, 0.5], 1))
+
+    def test_options_are_checked(self):
+        with self.assertRaises(WindowCaptureError):
+            PacedClient(rate=0)
+        with self.assertRaises(WindowCaptureError):
+            PacedClient(tries=0)
+
+
+def listed(ticker, close, status="active"):
+    return {"ticker": ticker, "status": status, "close_time": close.isoformat()}
+
+
+class WindowTest(TestCase):
+    def test_open_market_picks_the_current_window(self):
+        markets = [listed("KXETH15M-X", T0 + timedelta(minutes=5)), listed("KXBTC15M-OLD", T0 + timedelta(seconds=30)),
+                   listed("KXBTC15M-SHUT", T0 + timedelta(minutes=5), "closed"),
+                   listed("KXBTC15M-LATER", T0 + timedelta(minutes=25)), listed("KXBTC15M-NOW", T0 + timedelta(minutes=10)),
+                   {"ticker": "KXBTC15M-BAD", "status": "active", "close_time": "soon"}]
+        client, _ = client_for(Venue(listing=lambda series, now: markets))
+        self.assertEqual(open_market(client, "KXBTC15M", T0, 60), ("KXBTC15M-NOW", T0 + timedelta(minutes=10)))
+        self.assertIsNone(open_market(client, "KXSOL15M", T0, 60))
+
+    def test_a_series_missing_from_the_listing_is_looked_up_again(self):
+        calls = []
+
+        def listing(series, now):
+            calls.append(series)
+            if series == "KXSOL15M" and calls.count(series) == 1:
+                return []
+            return [listed(series + "-W", T0 + timedelta(minutes=10))]
+
+        clock = Clock()
+        client, _ = client_for(Venue(listing=listing), clock)
+        markets, missing = find_markets(client, ("KXBTC15M", "KXETH15M", "KXSOL15M"), 60, now=clock, sleep=clock.sleep)
+        self.assertEqual([ticker for ticker, _ in markets], ["KXBTC15M-W", "KXETH15M-W", "KXSOL15M-W"])
+        self.assertEqual((missing, clock.sleeps, calls.count("KXBTC15M")), ([], [5.0], 1))
+
+    def test_a_window_on_schedule_gives_complete_captures(self):
+        clock = Clock()
+        venue = Venue(clock, step=0.1)
+        client, _ = client_for(venue, clock)
+        markets = [("KXBTC15M-A", T0 + timedelta(seconds=65)), ("KXETH15M-A", T0 + timedelta(seconds=65))]
+        with tempfile.TemporaryDirectory() as directory:
+            window = record_window(client, markets, Path(directory), period=10, stop_before=20, now=clock,
+                                   sleep=clock.sleep)
+            self.assertEqual((window["rounds_requested"], window["rounds_done"]), (5, 5))
+            self.assertFalse(window["planned_stop"] or window["user_interrupt"])
+            self.assertAlmostEqual(window["busy_seconds_per_round"], 0.6)
+            for capture in window["captures"]:
+                self.assertEqual((capture["succeeded"], capture["failed"], capture["complete"]), (5, 0, True))
+                self.assertEqual(sum(event["type"] == "market_frame" for event in read_capture(Path(capture["path"]))), 5)
+        # Rounds start every ten seconds; the last starts no later than 20 seconds before the close.
+        self.assertEqual([round(pause, 1) for pause in clock.sleeps], [9.4] * 4)
+
+    def test_slow_rounds_stop_at_the_stop_time_as_planned(self):
+        clock = Clock()
+        client, _ = client_for(Venue(clock, step=8.0), clock)
+        markets = [("KXBTC15M-A", T0 + timedelta(seconds=120)), ("KXETH15M-A", T0 + timedelta(seconds=120))]
+        with tempfile.TemporaryDirectory() as directory:
+            window = record_window(client, markets, Path(directory), period=10, stop_before=20, now=clock,
+                                   sleep=clock.sleep)
+            self.assertEqual((window["rounds_requested"], window["rounds_done"]), (11, 3))
+            self.assertTrue(window["planned_stop"])
+            self.assertFalse(window["user_interrupt"])
+            self.assertEqual(window["busy_seconds_per_round"], 48)
+            for capture in window["captures"]:
+                self.assertEqual((capture["succeeded"], capture["reason"], capture["complete"]), (3, "interrupted", False))
+                list(read_capture(Path(capture["path"])))
+
+    def test_a_real_interrupt_is_told_from_the_planned_stop(self):
+        clock = Clock()
+        venue = Venue(clock, step=0.1, listing=lambda series, now: [listed(series + "-A", T0 + timedelta(seconds=100))])
+        venue.queue = [("market", Response({"market": {"ticker": "KXBTC15M-A", "status": "active"}})),
+                       ("orderbook", Response({"orderbook_fp": {"yes_dollars": [], "no_dollars": []}})),
+                       ("trades", Response({"trades": [], "cursor": ""})),
+                       ("market", KeyboardInterrupt())]
+        client, _ = client_for(venue, clock)
+        with tempfile.TemporaryDirectory() as directory:
+            result = record(Path(directory), series=("KXBTC15M",), windows=3, period=10, client=client, now=clock,
+                            sleep=clock.sleep)
+            journal = [json.loads(line) for line in (Path(directory) / "windows.jsonl").read_text().splitlines()]
+        self.assertEqual((result["windows"], result["interrupted"]), (1, True))
+        self.assertEqual((journal[0]["user_interrupt"], journal[0]["planned_stop"]), (True, False))
+
+    def test_window_arguments_are_checked(self):
+        client, clock = client_for(Venue())
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(WindowCaptureError):
+                record_window(client, [], Path(directory), period=10, stop_before=20, now=clock)
+            with self.assertRaises(WindowCaptureError):
+                record_window(client, [("A", T0 + timedelta(seconds=10))], Path(directory), period=10, stop_before=20,
+                              now=clock)
+            with self.assertRaises(WindowCaptureError):
+                record(Path(directory), windows=0, client=client)
+
+
+class RecordTest(TestCase):
+    def test_consecutive_windows_are_recorded_journaled_and_settled(self):
+        clock = Clock()
+
+        def listing(series, now):
+            if now < T0 + timedelta(seconds=100):
+                return [listed(series + "-A", T0 + timedelta(seconds=100))]
+            return [listed(series + "-A", T0 + timedelta(seconds=100)), listed(series + "-B", T0 + timedelta(seconds=200))]
+
+        venue = Venue(clock, step=0.1, listing=listing)
+        client, _ = client_for(venue, clock)
+        with tempfile.TemporaryDirectory() as directory:
+            result = record(Path(directory), series=("KXBTC15M", "KXETH15M"), windows=2, period=10, client=client,
+                            now=clock, sleep=clock.sleep)
+            journal = [json.loads(line) for line in (Path(directory) / "windows.jsonl").read_text().splitlines()]
+            venue.results = {"KXBTC15M-A": {"status": "finalized", "result": "yes"},
+                             "KXETH15M-A": {"status": "finalized", "result": "no"}}
+            settled = outcomes(Path(directory), client=client, now=clock)
+            written = json.loads((Path(directory) / "outcomes.json").read_text())
+        self.assertEqual((result["windows"], result["captures"], result["complete"]), (2, 4, 4))
+        self.assertEqual([[c["ticker"] for c in window["captures"]] for window in journal],
+                         [["KXBTC15M-A", "KXETH15M-A"], ["KXBTC15M-B", "KXETH15M-B"]])
+        # The two listings take 0.2 s of the fake clock, so each window has 8 starts of a round.
+        self.assertEqual([window["rounds_requested"] for window in journal], [8, 8])
+        self.assertEqual(journal[0]["requests"]["requests"], 8 * 6)
+        self.assertEqual((settled["markets"], settled["settled"], settled["failures"]), (4, 2, 0))
+        self.assertEqual(written["markets"]["KXETH15M-A"]["result"], "no")
+        self.assertIsNone(written["markets"]["KXBTC15M-B"]["result"])
+        self.assertEqual(client.base_url, PRODUCTION_URL)
+
+    def test_a_start_just_before_a_close_waits_for_the_next_window_before_looking(self):
+        boundary = T0 + timedelta(minutes=15)
+        clock = Clock(boundary - timedelta(seconds=14.5))
+
+        def listing(series, now):
+            markets = [listed(series + "-OLD", boundary)]
+            # The next window's markets appear after the close, Bitcoin and Ether five seconds late.
+            if now >= boundary + timedelta(seconds=0 if series == "KXSOL15M" else 5):
+                markets.append(listed(series + "-NEW", boundary + timedelta(minutes=2)))
+            return markets
+
+        client, _ = client_for(Venue(clock, step=0.1, listing=listing), clock)
+        with tempfile.TemporaryDirectory() as directory:
+            record(Path(directory), windows=1, period=10, client=client, now=clock, sleep=clock.sleep)
+            journal = [json.loads(line) for line in (Path(directory) / "windows.jsonl").read_text().splitlines()]
+        # Without the wait the fourth lookup, at 12:15:01.4, would find Solana alone and the window would start.
+        self.assertEqual(clock.sleeps[:2], [17.5, 5.0])
+        self.assertEqual([c["ticker"] for c in journal[0]["captures"]], ["KXBTC15M-NEW", "KXETH15M-NEW", "KXSOL15M-NEW"])
+        self.assertEqual(journal[0]["series_missing"], [])
+
+    def test_no_open_market_anywhere_ends_the_run(self):
+        clock = Clock()
+        client, _ = client_for(Venue(clock), clock)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(WindowCaptureError, "eight consecutive windows"):
+                record(Path(directory), series=("KXBTC15M",), windows=1, client=client, now=clock, sleep=clock.sleep)

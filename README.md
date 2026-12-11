@@ -305,3 +305,4 @@ Current code slices and suggested commit messages:
 - Other series: `Report the round-trip replay on the other 15-minute series`
 - Other-series review: `Correct the other-series reading in the round-trip note`
 - Exit floor: `Add an optional per-fill exit floor to the offline maker`
+- Window recorder: `Record consecutive 15-minute crypto windows for experiment 5`
