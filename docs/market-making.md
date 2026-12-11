@@ -184,8 +184,11 @@ contracts whose exit was already resting first in its queue when the entry fille
 ahead no setting showed a gain that could be told from zero, and from 1,000 contracts
 back the exit lost 0.7¢ to 2.1¢ under every setting. The books read afterwards held a
 median of 6,300 contracts at the best Bitcoin price, which would put a new order near
-the back. Those were other traders' fills replayed with a blind rule, so they say
-nothing about this maker's own quotes.
+the back. On 25 other 15-minute series (metals, energy, currencies, Treasury yields,
+the S&P 500 and six more coins) the same exit lost in every series at the place in its
+queue that the series' books would give a new order, and at the default settings at
+the front of the queue as well. Those were other traders' fills replayed with a blind
+rule, so they say nothing about this maker's own quotes.
 
 If a threshold enters this maker it would be an optional floor on risk-reducing
 quotes, the opposite of `inventory_edge_relief`: the relief accepts a worse exit to

@@ -453,18 +453,25 @@ alone, in a sample where six of ten markets resolved YES, also showed one with u
 contracts ahead. Outside 10¢ to 90¢ the Bitcoin rows were positive (+0.2¢ for a one-cent
 exit, +0.7¢ for five cents) in a sample where no market turned after trading beyond 90¢
 or below 10¢: a rare loss that ten windows did not contain, and so no evidence of an
-edge. The package's maker therefore keeps quoting around its reference price with
-inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit rule.
-Add an exit floor to the maker only together with a recorded-book experiment that runs
-it through `backtest-maker` and its queue models (ADR-019, ADR-023). For the series
-that trade on weekdays, `fetch --listed` (added the same day) lists each series' settled
-markets of the period once and draws, in the same seeded order, only windows in which the
-series had a market; a series listed in every window gets the windows the plain draw
-gives it, and `fetch_meta.json` also records how many markets each series listed. Study
-files stay under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of
-each sampled market, oldest first, `slot_ts` holding the market's close), `windows.csv`
-(one row per market with its result), `fetch_meta.json` and `depth.csv` (top-of-book
-samples). Costs and limits: a tape has prints only, with no books and no cancellations;
-replayed entries are fills that went to other traders; the sample is one week; and the
-description of the mechanism has no published source. See section 6 of
-[the research note](research-2026-12-10.md).
+edge. On the 25 other 15-minute series of the same contract (19 point-fixed series:
+metals, energy, currencies, Treasury yields and the S&P 500; and six more coins), read
+the same day with groups, settings and a rule for the place of a new exit in its queue
+written down before their tapes were replayed, the one-cent exit lost in every series at
+that place under each of three settings, and at the default settings at the front of the
+queue as well; no row between 10¢ and 90¢ lay above zero. At the default settings the
+least loss was XRP's, -0.48¢ first in its queue (-1.13 to -0.02). The package's maker
+therefore keeps quoting around its reference price with inventory skew
+([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
+floor to the maker only together with a recorded-book experiment that runs it through
+`backtest-maker` and its queue models (ADR-019, ADR-023). For the series that trade on
+weekdays, `fetch --listed` (added the same day) lists each series' settled markets of
+the period once and draws, in the same seeded order, only windows in which the series
+had a market; a series listed in every window gets the windows the plain draw gives it,
+and `fetch_meta.json` also records how many markets each series listed. Study files stay
+under the git-ignored `data/lbtrading/trips/` (the other series under `trips_other/` and
+`trips_coins/`): `trades.csv` (every print of each sampled market, oldest first,
+`slot_ts` holding the market's close), `windows.csv` (one row per market with its
+result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and limits: a
+tape has prints only, with no books and no cancellations; replayed entries are fills
+that went to other traders; the sample is one week; and the description of the mechanism
+has no published source. See section 6 of [the research note](research-2026-12-10.md).
