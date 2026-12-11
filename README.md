@@ -303,3 +303,4 @@ Current code slices and suggested commit messages:
 - Gain scope: `Qualify where the Bitcoin replay shows a gain`
 - Listed draw: `Draw only listed windows in the round-trip fetch`
 - Other series: `Report the round-trip replay on the other 15-minute series`
+- Other-series review: `Correct the other-series reading in the round-trip note`

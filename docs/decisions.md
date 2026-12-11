@@ -458,10 +458,10 @@ metals, energy, currencies, Treasury yields and the S&P 500; and six more coins)
 the same day with groups, settings and a rule for the place of a new exit in its queue
 written down before their tapes were replayed, the one-cent exit lost in every series at
 that place under each of three settings, and at the default settings at the front of the
-queue as well; no row between 10¢ and 90¢ lay above zero. At the default settings the
-least loss was XRP's, -0.48¢ first in its queue (-1.13 to -0.02). The package's maker
-therefore keeps quoting around its reference price with inventory skew
-([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
+queue as well; no exit row between 10¢ and 90¢ lay above zero at settlement. At the
+default settings the least loss was XRP's, -0.48¢ first in its queue (-1.13 to -0.02).
+The package's maker therefore keeps quoting around its reference price with inventory
+skew ([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
 floor to the maker only together with a recorded-book experiment that runs it through
 `backtest-maker` and its queue models (ADR-019, ADR-023). For the series that trade on
 weekdays, `fetch --listed` (added the same day) lists each series' settled markets of
