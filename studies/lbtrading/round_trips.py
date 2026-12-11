@@ -10,10 +10,11 @@ YES and a NO contract that pay one dollar together.
 The arithmetic answers what the threshold has to clear:
 
 * ``pair_net``: what a completed pair keeps after both maker fees;
-* ``no_edge_completion``: how often the exit of a fairly priced contract is reached before
-  settlement. A fair price is a martingale that ends at 0 or 1, so from ``b`` it reaches
-  ``b + threshold`` with probability ``b / (b + threshold)``: 98% at even odds for a
-  one-cent threshold. A trip that completes exactly that often earns nothing;
+* ``no_edge_completion``: the completion rate at which trips that are left to settle earn
+  nothing, ``b / (b + threshold)``: 98% at even odds for a one-cent threshold. A fair
+  price is a martingale that ends at 0 or 1, and it reaches the exit exactly that often
+  when it moves continuously. A price that jumps past the exit reaches it less often,
+  ``b / (b + threshold + mean overshoot)``;
 * ``trip_value``: with an entry ``e`` below fair and takers who pay ``h`` above fair, the
   expected result is ``e + h * P(exit reached)``. The exit order adds the second edge. It
   does not hedge the wait, and a wider threshold only lowers the chance of collecting it;
@@ -39,9 +40,17 @@ reads every print of each sampled market, keyless GETs only):
    price beyond N, plus everything that trades through its price) and ``through`` (last
    in an endless queue: only trades through its price fill it). Contracts ahead that are
    cancelled get no credit. One hypothetical order at a time: exits do not compete.
-3. ``depth`` reads the public order book of the open market of each series a few times, to
+3. ``crossings`` looks at the first print that reaches each exit price: how often it had
+   already moved beyond the price, and by how much. A resting exit sells at its own price
+   what the market was by then paying more for, so the overshoot is what the order gives
+   away, and it is the jump size the no-edge completion rate has to be corrected for.
+4. ``depth`` reads the public order book of the open market of each series a few times, to
    say how many contracts a new order at the best price would stand behind; ``report``
    summarises the saved books by price band.
+
+Open contracts are valued at the last print. ``--marks sides`` values them at the midpoint
+of the last print in which takers bought and the last in which they sold, as a check on
+how much of a result is the half spread between the two.
 
 None of this says what a new, small maker would earn. The entries are fills that went to
 whoever was first in each queue, and the fill rules bound the exit only.
@@ -77,6 +86,7 @@ PRICE_UNITS = 10_000        # prices are published to four decimals of a dollar
 SIZE_UNITS = 100            # sizes are published to two decimals of a contract
 WINDOW = 900                # seconds between the clock times these markets close at
 THROUGH, TOUCH, HOLD = "through", "touch", "hold"     # exit fill rules, and no exit at all
+MARK_LAST, MARK_SIDES = "last", "sides"     # open contracts valued at the last print, or between the last buy and sale
 BOUGHT, SOLD = "bought", "sold"
 MIDDLE, TAIL = "middle", "tail"             # entry between 10 and 90 cents (one-cent grid), or outside
 EARLY, LATE, LAST = "over_300", "60_to_300", "under_60"     # seconds left when the entry filled
@@ -119,20 +129,25 @@ def smallest_threshold(buy: float, rate: float, tick: float = 0.01, keep: float 
     return None
 
 
-def no_edge_completion(entry: float, threshold: float, bought: bool = True) -> float:
+def no_edge_completion(entry: float, threshold: float, bought: bool = True, overshoot: float = 0.0) -> float:
     """Chance that a fairly priced contract reaches the exit before it settles.
 
-    A fair price is a martingale that ends at 0 or 1. Starting at ``entry`` it reaches
-    ``entry + threshold`` with probability ``entry / (entry + threshold)``, and after a
-    sale it falls to ``entry - threshold`` with ``(1 - entry) / (1 - entry + threshold)``.
-    A trip that completes this often and settles the rest has an expected result of zero,
-    so a high completion rate is not evidence of an edge by itself.
+    A fair price is a martingale that ends at 0 or 1. Stopped when it first reaches the
+    exit, it is worth what it was at the start, so from ``entry`` it reaches
+    ``entry + threshold`` with probability ``entry / (entry + threshold + overshoot)``,
+    where ``overshoot`` is how far beyond the exit it stands on average when it gets
+    there: nothing for a price that moves continuously. After a sale the price has to
+    fall, and ``entry`` is replaced by ``1 - entry``.
+
+    Without an overshoot this is also the break-even rate of any rule that earns the
+    threshold on completed trips and lets the rest settle, so a high completion rate is
+    not evidence of an edge by itself.
     """
-    _require(isfinite(entry) and 0 < entry < 1 and isfinite(threshold) and threshold > 0,
-             "entry must lie inside (0, 1) and the threshold must be positive")
+    _require(isfinite(entry) and 0 < entry < 1 and isfinite(threshold) and threshold > 0 and isfinite(overshoot) and overshoot >= 0,
+             "entry must lie inside (0, 1), the threshold must be positive and the overshoot not negative")
     room = entry if bought else 1 - entry
     _require(room + threshold < 1 - 1e-12, "the exit price must stay inside (0, 1)")
-    return room / (room + threshold)
+    return room / (room + threshold + overshoot)
 
 
 def trip_value(fair: float, entry_edge: float, exit_edge: float, threshold: float) -> tuple[float, float]:
@@ -321,7 +336,7 @@ def queue_rule(ahead: float) -> str:
 
 
 def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], lot: float = 100.0, delay: float = 0.25,
-           horizons: Sequence[float] = HORIZONS, queues: Sequence[float] = ()) -> dict[tuple, list[float]]:
+           horizons: Sequence[float] = HORIZONS, queues: Sequence[float] = (), marks: str = MARK_LAST) -> dict[tuple, list[float]]:
     """Every maker fill as an entry, valued with no exit and with a resting exit at each threshold.
 
     An entry is ``min(print size, lot)`` contracts at the print's price. After a maker buy
@@ -339,7 +354,10 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
     earned the threshold, the rest are marked at the last print up to then, or at
     settlement once the market has closed. The last value is at settlement. Rule ``hold``
     (threshold None) is the entry with no exit. Entries whose exit would lie outside (0, 1)
-    are left out for that threshold.
+    are left out for that threshold. With ``marks`` set to ``sides`` an open contract is
+    marked halfway between the last print in which takers bought and the last in which
+    they sold, once both have been seen: the last print alone sits on one side of the
+    spread, and a contract whose exit just filled was last traded on the exit's side.
 
     Returns sums per ``(threshold, rule, maker side, band, seconds-left bucket)``:
     ``[entries, contracts, contracts a no-edge price would have completed, then filled
@@ -348,30 +366,28 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
     the exit is compared with: an exit that filled only when a fair price reached it would
     leave the value unchanged on average.
     """
-    _require(len(thresholds) > 0 and all(isfinite(t) and t > 0 for t in thresholds), "thresholds must be positive")
-    _require(isfinite(lot) and lot > 0 and isfinite(delay) and delay >= 0 and all(isfinite(h) and h > 0 for h in horizons)
-             and all(isfinite(q) and q > 0 for q in queues), "lot, horizons and queues must be positive and the delay not negative")
-    steps = [_units(threshold, PRICE_UNITS, "threshold") for threshold in thresholds]
-    cap, settle = _units(lot, SIZE_UNITS, "lot"), _units(window.settlement, PRICE_UNITS, "settlement")
+    steps, cap, settle, times, prices, sizes = _entries(tape, window, thresholds, lot, delay)
+    _require(all(isfinite(h) and h > 0 for h in horizons) and all(isfinite(q) and q > 0 for q in queues) and len(set(queues)) == len(queues),
+             "horizons and queues must be positive, and no queue may be named twice")
+    _require(marks in (MARK_LAST, MARK_SIDES), "open contracts are marked at the last print or between the two sides")
     rules = [(THROUGH, None)] + [(queue_rule(ahead), _units(ahead, SIZE_UNITS, "queue")) for ahead in sorted(queues, reverse=True)] + [(TOUCH, 0)]
-    times = [item.seconds for item in tape]
-    prices = [_units(item.price, PRICE_UNITS, "price") for item in tape]
-    sizes = [_units(item.contracts, SIZE_UNITS, "size") for item in tape]
     levels = sorted(set(prices))
     ranks = [bisect_left(levels, price) for price in prices]
     exits = [[(price + step if not item.yes else price - step) for step in steps] for item, price in zip(tape, prices)]
     spans = [[(bisect_left(levels, level), bisect_right(levels, level)) for level in row] for row in exits]
 
-    def traded_until(offset: float) -> tuple[list[list[tuple[int, int]]], list[int]]:
-        """Per entry: contracts traded (through, at) each exit price, and the last print, up to ``offset`` seconds after it."""
+    def traded_until(offset: float) -> tuple[list[list[tuple[int, int]]], list[float]]:
+        """Per entry: contracts traded (through, at) each exit price, and the mark, up to ``offset`` seconds after it."""
         lifted, hit = _Levels(len(levels)), _Levels(len(levels))    # takers bought YES / takers sold YES, by price level
-        rows, last, added = [], [], 0
+        rows, mark, added = [], [], 0
+        sides: list[int | None] = [None, None]                      # price of the last print in which takers sold / bought YES
         for index, item in enumerate(tape):
             limit = times[index] + offset
             while added < len(tape) and times[added] <= limit:
                 (lifted if tape[added].yes else hit).add(ranks[added], sizes[added])
+                sides[tape[added].yes] = prices[added]
                 added += 1
-            last.append(added - 1)
+            mark.append(prices[added - 1] if marks == MARK_LAST or None in sides else (sides[0] + sides[1]) / 2)
             row = []
             for below, upto in spans[index]:
                 if not item.yes:        # maker bought: the resting sale fills when takers buy at or above the exit
@@ -381,7 +397,7 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
                     under = hit.first(below)
                     row.append((under, hit.first(upto) - under))
             rows.append(row)
-        return rows, last
+        return rows, mark
 
     placed, _ = traded_until(delay)
     later = [traded_until(delay + horizon) for horizon in horizons] + [traded_until(float("inf"))]
@@ -392,12 +408,10 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
         price, size = prices[index], min(sizes[index], cap)
         bought = not item.yes
         side, sign = (BOUGHT, 1) if bought else (SOLD, -1)
-        left = window.close - item.seconds
-        bucket = EARLY if left > 300 else LATE if left > 60 else LAST
-        band = MIDDLE if PRICE_UNITS // 10 <= price <= 9 * PRICE_UNITS // 10 else TAIL
+        band, bucket = _group(price, window.close - item.seconds)
         # What an open contract is worth at each valuation time, per contract and relative to the entry.
-        open_value = [sign * ((settle if times[index] + delay + horizon >= window.close else prices[last[index]]) - price)
-                      for horizon, (_, last) in zip(horizons, later)] + [sign * (settle - price)]
+        open_value = [sign * ((settle if times[index] + delay + horizon >= window.close else mark[index]) - price)
+                      for horizon, (_, mark) in zip(horizons, later)] + [sign * (settle - price)]
         cell = cells[(None, HOLD, side, band, bucket)]
         cell[0] += 1
         cell[1] += size / SIZE_UNITS
@@ -423,6 +437,87 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
     return dict(cells)
 
 
+def crossings(tape: Sequence[Print], window: Window, thresholds: Sequence[float], lot: float = 100.0,
+              delay: float = 0.25) -> dict[tuple, list[float]]:
+    """How each exit price was first reached: at the price, or by a print that was already beyond it.
+
+    For every entry of ``replay`` and each threshold, the first print after the exit starts
+    resting that would fill it at the front of its queue: takers buying at or above a
+    resting sale, or selling at or below a resting buy. A resting exit sells at its own
+    price whatever that print paid, so the distance between the two (the overshoot) is
+    given away, and a market that reaches exits in jumps reaches them less often than
+    ``room / (room + threshold)`` even when its prices are fair (``no_edge_completion``).
+
+    Returns sums per ``(threshold, maker side, band, seconds-left bucket, entry price)``:
+    ``[entries, contracts, contracts whose exit price was reached before the close, those
+    whose first such print was beyond the exit price, the overshoot of that print in
+    dollars, and the result in dollars when every reached contract is sold at the exit
+    price and when it is sold at that print's own price]``. The two results let the
+    contracts that were never reached settle and ignore how many contracts the print
+    traded, so they bound an exit from above.
+    """
+    steps, cap, settle, times, prices, sizes = _entries(tape, window, thresholds, lot, delay)
+    starts = [bisect_right(times, moment + delay) for moment in times]      # the first print each exit can fill against
+    cells: dict[tuple, list[float]] = defaultdict(lambda: [0.0] * 7)
+    scale = SIZE_UNITS * PRICE_UNITS
+    for bought in (True, False):
+        side, sign = (BOUGHT, 1) if bought else (SOLD, -1)
+        # Walking back from the end, keep a print only while no earlier print by the same kind of taker went at
+        # least as far. The kept prints then go further the later they are, and the first one that reaches a level
+        # is found by bisection. ``reach`` holds minus how far each went, in rising order.
+        reach, where, added = [], [], len(tape)
+        for index in range(len(tape) - 1, -1, -1):
+            while added > starts[index]:
+                added -= 1
+                if tape[added].yes == bought:           # a resting sale meets takers who buy
+                    while reach and reach[-1] >= -sign * prices[added]:
+                        reach.pop()
+                        where.pop()
+                    reach.append(-sign * prices[added])
+                    where.append(added)
+            if tape[index].yes == bought:               # this print is a maker fill of the other direction
+                continue
+            price, size = prices[index], min(sizes[index], cap)
+            band, bucket = _group(price, window.close - times[index])
+            for threshold, step in zip(thresholds, steps):
+                level = price + sign * step
+                if not 0 < level < PRICE_UNITS:
+                    continue
+                cell = cells[(threshold, side, band, bucket, price / PRICE_UNITS)]
+                cell[0] += 1
+                cell[1] += size / SIZE_UNITS
+                reached = bisect_right(reach, -sign * level)        # kept prints at or beyond the exit price
+                if reached:
+                    over = sign * (prices[where[reached - 1]] - level)
+                    cell[2] += size / SIZE_UNITS
+                    cell[3] += size / SIZE_UNITS * (over > 0)
+                    cell[4] += size * over / scale
+                    cell[5] += size * step / scale
+                    cell[6] += size * (step + over) / scale
+                else:
+                    cell[5] += size * sign * (settle - price) / scale
+                    cell[6] += size * sign * (settle - price) / scale
+    return dict(cells)
+
+
+def _entries(tape: Sequence[Print], window: Window, thresholds: Sequence[float], lot: float, delay: float) -> tuple:
+    """Checked inputs of a replay in published units: thresholds, lot, settlement, and the tape's times, prices and sizes."""
+    _require(len(thresholds) > 0 and all(isfinite(t) and t > 0 for t in thresholds) and len(set(thresholds)) == len(thresholds),
+             "thresholds must be positive, and none may be named twice")
+    _require(isfinite(lot) and lot > 0 and isfinite(delay) and delay >= 0, "the lot must be positive and the delay not negative")
+    times = [item.seconds for item in tape]
+    _require(all(earlier <= later for earlier, later in zip(times, times[1:])), "the tape must be in time order")
+    return ([_units(threshold, PRICE_UNITS, "threshold") for threshold in thresholds], _units(lot, SIZE_UNITS, "lot"),
+            _units(window.settlement, PRICE_UNITS, "settlement"), times,
+            [_units(item.price, PRICE_UNITS, "price") for item in tape], [_units(item.contracts, SIZE_UNITS, "size") for item in tape])
+
+
+def _group(price: int, left: float) -> tuple[str, str]:
+    """Price band and seconds-left bucket of an entry at ``price`` (in price units) with ``left`` seconds to the close."""
+    return (MIDDLE if PRICE_UNITS // 10 <= price <= 9 * PRICE_UNITS // 10 else TAIL,
+            EARLY if left > 300 else LATE if left > 60 else LAST)
+
+
 class _Levels:
     """Running contract totals by price level (a Fenwick tree)."""
 
@@ -446,8 +541,9 @@ class _Levels:
 
 
 def report(directory: Path, thresholds: Sequence[float] = (0.01, 0.02, 0.05), lot: float = 100.0, delay: float = 0.25,
-           queues: Sequence[float] = QUEUES, resamples: int = 1000, seed: int = 0, series: Sequence[str] = ()) -> dict:
-    """Both measurements over every saved market (of ``series`` when given), with intervals that resample clock windows.
+           queues: Sequence[float] = QUEUES, resamples: int = 1000, seed: int = 0, series: Sequence[str] = (),
+           marks: str = MARK_LAST) -> dict:
+    """The tape measurements over every saved market (of ``series`` when given), with intervals that resample clock windows.
 
     Markets that close at the same time move together, so the unit of the 95% percentile
     intervals is the clock window, and groups with fewer than ``LEAST_WINDOWS`` get none.
@@ -464,6 +560,8 @@ def report(directory: Path, thresholds: Sequence[float] = (0.01, 0.02, 0.05), lo
     missing = sorted(set(windows) - set(by_market))
     accounts: dict[str, dict[float, list[float]]] = defaultdict(lambda: defaultdict(lambda: [0.0] * 8))
     trips: dict[tuple, dict[float, list[float]]] = defaultdict(dict)
+    firsts: dict[tuple, dict[float, list[float]]] = defaultdict(dict)
+    rooms: dict[tuple, dict[float, float]] = defaultdict(lambda: defaultdict(float))    # contracts by distance to the far end
     prints = 0
     for ticker, tape in sorted(by_market.items()):
         window = windows[ticker]
@@ -473,10 +571,16 @@ def report(directory: Path, thresholds: Sequence[float] = (0.01, 0.02, 0.05), lo
                account["paired_within"]["1s"], account["paired_within"]["10s"], account["paired_within"]["60s"])
         for name in ("all", window.series):
             _add(accounts[name][window.close], row)
-        for (threshold, rule, side, band, bucket), cell in replay(tape, window, thresholds, lot=lot, delay=delay, queues=queues).items():
-            for group in ((band, "all", "both", "all"), (band, bucket, "both", "all"), (band, "all", side, "all"),
-                          (band, "all", "both", window.series)):
+        groups = lambda side, band, bucket: ((band, "all", "both", "all"), (band, bucket, "both", "all"),  # noqa: E731
+                                             (band, "all", side, "all"), (band, "all", "both", window.series))
+        cells = replay(tape, window, thresholds, lot=lot, delay=delay, queues=queues, marks=marks)
+        for (threshold, rule, side, band, bucket), cell in cells.items():
+            for group in groups(side, band, bucket):
                 _add(trips[(threshold, rule, *group)].setdefault(window.close, [0.0] * len(cell)), cell)
+        for (threshold, side, band, bucket, price), cell in crossings(tape, window, thresholds, lot=lot, delay=delay).items():
+            for group in groups(side, band, bucket):
+                _add(firsts[(threshold, *group)].setdefault(window.close, [0.0] * len(cell)), cell)
+                rooms[(threshold, *group)][price if side == BOUGHT else round(1 - price, 4)] += cell[1]
     depth = directory / "depth.csv"
     books = depth_summary([row for row in read_depth(depth) if not series or row[2] in series]) if depth.exists() else None
     sampler = _Resampler(resamples, seed)
@@ -502,11 +606,32 @@ def report(directory: Path, thresholds: Sequence[float] = (0.01, 0.02, 0.05), lo
     return {
         "markets": len(by_market), "markets_without_prints": missing, "clock_windows": len({windows[t].close for t in by_market}),
         "series": sorted({window.series for window in windows.values()}),
-        "prints": prints, "lot": lot, "delay_seconds": delay, "queues": sorted(queues), "resamples": resamples,
+        "prints": prints, "lot": lot, "delay_seconds": delay, "queues": sorted(queues), "resamples": resamples, "marks": marks,
         "maker_account": {name: _account_summary(cells, sampler) for name, cells in sorted(accounts.items())},
         "entry_markout": rows[HOLD],
         "threshold_exits": rows["exit"],
+        "exit_first_reached": [_crossing_summary(key, firsts[key], rooms[key], sampler) for key in sorted(firsts)],
         "order_books": books,
+    }
+
+
+def _crossing_summary(key: tuple, cells: dict[float, list[float]], rooms: dict[float, float], sampler: "_Resampler") -> dict:
+    threshold, band, left, maker, series = key
+    per_window = [cells[close] for close in sorted(cells)]
+    entries, contracts, reached, beyond, overshoot = (fsum(values[index] for values in per_window) for index in range(5))
+    mean = overshoot / reached if reached else 0.0          # dollars beyond the exit price, per reached contract
+    return {
+        "threshold": threshold, "band": band, "seconds_left": left, "maker": maker, "series": series, "clock_windows": len(per_window),
+        "entries": int(entries), "contracts": contracts,
+        "reached_share": reached / contracts,
+        "first_print_beyond_share_of_reached": beyond / reached if reached else None,
+        "overshoot_cents": {"per_reached_contract": 100 * mean if reached else None, "when_beyond": 100 * overshoot / beyond if beyond else None},
+        # What a fair price reaches: moving continuously, and with jumps of the measured mean size.
+        "no_edge_reached_share": {"continuous": fsum(size * room / (room + threshold) for room, size in rooms.items()) / contracts,
+                                  "with_overshoot": fsum(size * room / (room + threshold + mean) for room, size in rooms.items()) / contracts},
+        "sold_at_exit_price_cents_per_contract": sampler.interval(per_window, 5, 1),
+        "sold_at_first_print_cents_per_contract": sampler.interval(per_window, 6, 1),
+        "given_away_cents_per_contract": sampler.interval(per_window, 6, 1, less=5),
     }
 
 
@@ -580,7 +705,12 @@ def _rows(path: Path, required: tuple[str, ...]) -> Iterable[dict]:
 # ---------------------------------------------------------------- public tapes
 
 def event_ticker(series: str, close: float) -> str:
-    """Kalshi's event ticker for the 15-minute market of ``series`` that closes at ``close``."""
+    """Kalshi's event ticker for the 15-minute market of ``series`` that closes at ``close``.
+
+    The ticker carries Eastern local time, so the hour that is repeated when daylight time
+    ends gives two closes the same ticker. ``fetch_tapes`` saves a market only when it
+    closed at the time asked for and records the other close as skipped.
+    """
     local = datetime.fromtimestamp(close, _EASTERN)
     return f"{series}-{local:%y}{_MONTHS[local.month - 1]}{local:%d%H%M}"
 
@@ -598,14 +728,19 @@ def choose_windows(now: float, counts: dict[str, int], days: int = 7, seed: int 
 
 def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, seed: int = 0, now: float | None = None,
                 max_pages: int = 400, progress=None) -> dict:
-    """Save every print of each chosen market, and only markets whose tape was read to its end."""
+    """Save every print of each chosen market, and only markets whose tape was read to its end.
+
+    A market with a print that ``report`` could not read is skipped as a whole. The files
+    are written under temporary names and take their place once every market has been
+    tried, so a run that is interrupted leaves an earlier download as it was.
+    """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     now = int(time.time()) if now is None else int(now)
     chosen = choose_windows(now, counts, days=days, seed=seed)
     skipped, requests, rows_written = [], 0, 0
-    with open(directory / "trades.csv", "w", newline="", encoding="utf-8") as trades_file, \
-            open(directory / "windows.csv", "w", newline="", encoding="utf-8") as windows_file:
+    parts = [directory / f"{name}.part" for name in ("trades.csv", "windows.csv")]
+    with open(parts[0], "w", newline="", encoding="utf-8") as trades_file, open(parts[1], "w", newline="", encoding="utf-8") as windows_file:
         trades, listing = csv.writer(trades_file), csv.writer(windows_file)
         trades.writerow(_TRADE_FIELDS)
         listing.writerow(_WINDOW_FIELDS)
@@ -633,16 +768,14 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                         for trade in page:
                             if trade["trade_id"] not in seen:
                                 seen.add(trade["trade_id"])
-                                rows.append((close, trade["created_time"], trade["ticker"],
-                                             trade.get("taker_outcome_side") or trade.get("taker_side"),
-                                             trade["count_fp"], trade["yes_price_dollars"], trade["trade_id"]))
+                                rows.append(_saved_print(close, ticker, trade))
                         cursor = payload.get("cursor")
                         if not cursor or not page:
                             break
                         if pages >= max_pages:
                             raise FlowError("tape longer than max_pages")
                 except (FlowError, KeyError, TypeError, AttributeError, ValueError) as exc:
-                    skipped.append({"event": event, "reason": f"failed: {type(exc).__name__}"})
+                    skipped.append({"event": event, "reason": _reason(exc)})
                     continue
                 trades.writerows(reversed(rows))        # the venue lists newest first; save oldest first
                 listing.writerow((ticker, series, close, market.get("open_time", ""), market["close_time"], market.get("result", ""), value,
@@ -652,10 +785,27 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                 rows_written += len(rows)
                 if progress:
                     progress(f"{ticker}: {len(rows)} prints in {pages} pages")
+    for part in parts:
+        part.replace(part.with_suffix(""))
     meta = {"fetched_at": now, "days": days, "seed": seed, "plan": counts, "requests": requests, "prints": rows_written,
             "markets_saved": sum(len(closes) for closes in chosen.values()) - len(skipped), "skipped": skipped}
     (directory / "fetch_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return meta
+
+
+def _saved_print(close: int, ticker: str, trade: dict) -> tuple:
+    """One row of ``trades.csv`` from a print as the venue lists it; refuses what ``read_prints`` would refuse later."""
+    side = trade.get("taker_outcome_side") or trade.get("taker_side")
+    contracts, price = float(trade["count_fp"]), float(trade["yes_price_dollars"])
+    datetime.fromisoformat(trade["created_time"].replace("Z", "+00:00"))
+    _require(side in ("yes", "no") and isfinite(contracts) and contracts > 0 and 0 <= price <= 1 and trade["ticker"] == ticker,
+             "a print lacks a usable taker side, size, price or ticker")
+    return (close, trade["created_time"], ticker, side, trade["count_fp"], trade["yes_price_dollars"], trade["trade_id"])
+
+
+def _reason(exc: Exception) -> str:
+    """Why a market or a book was given up: our own message, or only the kind of error when the text may come from the venue."""
+    return str(exc) if isinstance(exc, (FlowError, TripError)) else f"failed: {type(exc).__name__}"
 
 
 def book_top(book: dict) -> dict | None:
@@ -707,7 +857,7 @@ def sample_depth(reader, directory: Path, series: Sequence[str], samples: int = 
                     ticker, close = current[name]
                     top = book_top(reader.get(f"/markets/{ticker}/orderbook")["orderbook_fp"])
                 except (FlowError, TripError, KeyError, TypeError, AttributeError, ValueError) as exc:
-                    failures.append({"series": name, "reason": f"failed: {type(exc).__name__}"})
+                    failures.append({"series": name, "reason": _reason(exc)})
                     continue
                 if top is None:
                     failures.append({"series": name, "reason": "one side of the book is empty"})
@@ -786,6 +936,8 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--resamples", type=int, default=1000)
     show.add_argument("--series", type=lambda text: tuple(part for part in text.split(",") if part), default=(),
                       help="only these series, for example KXETH15M,KXSOL15M")
+    show.add_argument("--marks", choices=(MARK_LAST, MARK_SIDES), default=MARK_LAST,
+                      help="value open contracts at the last print, or halfway between the last taker buy and the last taker sale")
     depth = commands.add_parser("depth", help="sample the order book of each series' open market (keyless GETs)")
     depth.add_argument("directory", type=Path)
     depth.add_argument("--series", type=lambda text: tuple(part for part in text.split(",") if part), required=True)
@@ -804,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
                                       progress=lambda line: print(line, file=sys.stderr, flush=True)), indent=1))
     else:
         print(json.dumps(report(args.directory, thresholds=args.thresholds, lot=args.lot, delay=args.delay, queues=args.queues,
-                                resamples=args.resamples, series=args.series), indent=1))
+                                resamples=args.resamples, series=args.series, marks=args.marks), indent=1))
     return 0
 
 
