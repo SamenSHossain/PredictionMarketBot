@@ -291,3 +291,6 @@ Current code slices and suggested commit messages:
 - Study records: `Document LB Trading study and study boundary`
 - Round-trip study: `Add round-trip exit study with tape replay`
 - Round-trip records: `Document micro round trips and study decision`
+- Reader retries: `Retry dropped connections in the public reader`
+- Exit crossings: `Measure how round-trip exits are first reached`
+- Review records: `Record jump and marking checks in the round-trip note`

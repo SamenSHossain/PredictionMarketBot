@@ -165,3 +165,22 @@ inventory limit. These use the simulated fill history, not actual account exposu
 Prints from inside the previous book HTTP read are excluded with `response_overlap`:
 the quote/cancel state for that earlier instant cannot be reconstructed from a later
 decision. Such exclusions count as data-quality limitations, not evidence of no risk.
+
+## A fixed exit per fill (studied, not adopted)
+
+A variant of market making that was described to us rests an exit for every fill a
+set threshold away: buy at b and at once rest a sale at b + θ, or the mirror image.
+In this maker the opposite quote already is the exit, and its price follows the
+reference and the inventory skew, not the entry price. Tying the exit to the entry
+was measured on public tapes in `studies/lbtrading/round_trips.py` and is not
+implemented here (ADR-034). On 48 settled 15-minute crypto markets a fixed exit one,
+two or five cents from every maker fill between 10¢ and 90¢ lost money under each
+queue assumption, and for 41% of the contracts whose one-cent exit was reached the
+market had already traded beyond it. Those were other traders' fills replayed with a
+blind rule, so they say nothing about this maker's own quotes.
+
+If a threshold enters this maker it would be an optional floor on risk-reducing
+quotes, the opposite of `inventory_edge_relief`: the relief accepts a worse exit to
+shorten the time at risk, a floor waits for a better one. It needs its own decision
+entry and a recorded-book comparison under both queue models first. See section 6 of
+the [2026-12-10 research note](research-2026-12-10.md).

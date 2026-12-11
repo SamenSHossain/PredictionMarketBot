@@ -430,12 +430,14 @@ rest a sell limit a set threshold away, and the mirror image) is studied in
 `studies/lbtrading/round_trips.py` and is not added to the maker. The study holds the
 fee and completion arithmetic, `exit_order` (the threshold as a floor under the
 fair-value quote, released once fair value has moved a set distance against the
-entry), and a replay of complete public tapes under explicit queue assumptions for the
-exit: first in the queue, a stated number of contracts ahead with no credit for
-cancellations, and last in the queue. On 48 settled Ether and Solana 15-minute
-markets a fixed exit one, two or five cents from every maker fill lost money under
-each assumption, so the package's maker keeps quoting around its reference price with
-inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit
+entry), a replay of complete public tapes under explicit queue assumptions for the
+exit (first in the queue, a stated number of contracts ahead with no credit for
+cancellations, and last in the queue), and a measurement of how far past each exit
+price the market first traded. On 48 settled Ether and Solana 15-minute markets a
+fixed exit one, two or five cents from every maker fill between 10¢ and 90¢ lost
+money under each assumption; outside that band a one-cent exit could not be told
+from zero. The package's maker therefore keeps quoting around its reference price
+with inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit
 rule. Add an exit floor to the maker only together with a recorded-book experiment
 that runs it through `backtest-maker` and its queue models (ADR-019, ADR-023). Study
 files stay under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of
