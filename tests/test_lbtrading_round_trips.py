@@ -18,9 +18,9 @@ from taker_flow import FlowError, Print, read_prints  # noqa: E402
 import round_trips  # noqa: E402
 from round_trips import (  # noqa: E402
     BOUGHT, EARLY, HOLD, LAST, LATE, LEAST_WINDOWS, MARK_SIDES, MIDDLE, SOLD, TAIL, THROUGH, TOUCH, TripError, Window, book_top,
-    break_even_completion, choose_windows, crossings, depth_summary, event_ticker, exit_order, fetch_tapes, main, maker_account,
-    maker_fee, no_edge_completion, pair_net, queue_rule, read_depth, read_windows, replay, report, required_completion, sample_depth,
-    smallest_threshold, tapes, terms, trip_value,
+    break_even_completion, choose_windows, crossings, depth_summary, event_ticker, exit_order, fetch_tapes, list_settled, listed_windows,
+    main, maker_account, maker_fee, no_edge_completion, pair_net, queue_rule, read_depth, read_windows, replay, report, required_completion,
+    sample_depth, smallest_threshold, tapes, terms, trip_value,
 )
 
 # Columns of a replay cell: entries, contracts, no-edge contracts, then (filled, result) at 1 s, 5 s, 30 s and the
@@ -902,6 +902,23 @@ class FakeReader:
         return {"trades": pages[index], "cursor": str(index + 1) if index + 1 < len(pages) else ""}
 
 
+class ListingReader(FakeReader):
+    """FakeReader that also lists a series' settled markets in pages, as the venue does with a cursor."""
+
+    def __init__(self, listings, pages, broken=(), refused=()):
+        super().__init__({}, pages, broken)
+        self.listings, self.refused = listings, set(refused)
+
+    def get(self, path, params=None):
+        if path == "/markets" and "series_ticker" in (params or {}):
+            self.calls.append((path, dict(params)))
+            if params["series_ticker"] in self.refused:
+                raise FlowError("request kept failing")
+            listed, index = self.listings[params["series_ticker"]], int(params.get("cursor") or 0)
+            return {"markets": listed[index], "cursor": str(index + 1) if index + 1 < len(listed) else ""}
+        return super().get(path, params)
+
+
 MISSING = object()         # a field the venue left out
 
 
@@ -934,6 +951,67 @@ class FetchTests(TestCase):
         for bad in ({"A": 193}, {"A": 0}, {}):
             with self.assertRaises(TripError):
                 choose_windows(self.NOW, bad, days=2)
+
+    def test_listed_windows_take_the_first_listed_windows_of_the_same_draw(self):
+        everywhere = choose_windows(self.NOW, {"A": 192}, days=2, seed=4)["A"]
+        self.assertEqual(listed_windows(self.NOW, {"A": 5, "B": 2}, {"A": everywhere, "B": set(everywhere)}, days=2, seed=4),
+                         choose_windows(self.NOW, {"A": 5, "B": 2}, days=2, seed=4))
+        last = (self.NOW - 3600) // 900 * 900
+        order = list(range(last - 2 * 86400 + 900, last + 1, 900))
+        random.Random(4).shuffle(order)                     # the draw of choose_windows, by hand
+        some = set(order[::3])                              # listed in a third of the windows
+        chosen = listed_windows(self.NOW, {"A": 5, "B": 5, "C": 2, "D": 80}, {"A": everywhere, "B": some, "C": some, "D": {}.fromkeys(some).keys()},
+                                days=2, seed=4)
+        self.assertEqual(chosen["B"], sorted([close for close in order if close in some][:5]))
+        self.assertTrue(set(chosen["C"]) <= set(chosen["B"]))          # listed alike, fewer windows: a subset
+        self.assertEqual((chosen["D"], len(some)), (sorted(some), 64))  # fewer listed than asked for: all of them
+        self.assertEqual(listed_windows(self.NOW, {"E": 3}, {}, days=2, seed=4), {"E": []})
+        for bad in ({"A": 193}, {"A": 0}, {}):
+            with self.assertRaises(TripError):
+                listed_windows(self.NOW, bad, {"A": everywhere}, days=2)
+
+    def test_listed_fetch_lists_each_series_once_and_draws_only_listed_windows(self):
+        last = (self.NOW - 3600) // 900 * 900
+        first = last - 86400 + 900
+        stamp = lambda close: datetime.fromtimestamp(close, timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
+        closes = [first + 900 * step for step in (0, 10, 20, 40, 41, 95)]
+        market = lambda close, **changes: {"ticker": f"{event_ticker('KXAAA15M', close)}-00", "close_time": stamp(close),  # noqa: E731
+                                           "open_time": "o", "result": "yes", "settlement_value_dollars": "1.0000", **changes}
+        good = [market(closes[0]), market(closes[1]), market(closes[5])]
+        twice = [market(closes[2]), market(closes[2], ticker="other")]
+        unsettled, torn = market(closes[3], settlement_value_dollars=None), market(closes[4])
+        left_out = [market(closes[0], close_time="garbage"), market(closes[0], close_time=stamp(closes[0] + 60)),
+                    market(first - 900), market(last + 900), market(closes[1], close_time=stamp(closes[1]).removesuffix("Z")),
+                    {"ticker": "no close time"}, market(closes[1], close_time=None), market(closes[1], close_time=stamp(closes[1]).replace("Z", ".5Z"))]
+        listings = {"KXAAA15M": [[good[0], *twice, left_out[0], unsettled, left_out[1]], [good[1], torn, *left_out[2:], good[2]]],
+                    "KXBBB15M": [[]]}
+        pages = {item["ticker"]: [[trade(item["ticker"], "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", item["ticker"])]] for item in good}
+        pages[torn["ticker"]] = [[trade(torn["ticker"], "2026-12-10T10:00:03Z", "yes", "2.00", "0.5100", "t")], []]
+        reader = ListingReader(listings, pages, broken={(torn["ticker"], 1)}, refused={"KXCCC15M"})
+        with tempfile.TemporaryDirectory() as folder:
+            meta = fetch_tapes(reader, Path(folder), {"KXAAA15M": 20, "KXBBB15M": 5, "KXCCC15M": 5}, days=1, seed=1, now=self.NOW, listed=True)
+            saved = read_windows(Path(folder) / "windows.csv")
+            measured = report(Path(folder), resamples=0)
+        self.assertEqual(sorted(saved), sorted(item["ticker"] for item in good))
+        self.assertEqual(sorted(window.close for window in saved.values()), [closes[0], closes[1], closes[5]])
+        self.assertEqual({item["event"]: item["reason"] for item in meta["skipped"]},
+                         {event_ticker("KXAAA15M", closes[2]): "more than one market", event_ticker("KXAAA15M", closes[3]): "not settled",
+                          event_ticker("KXAAA15M", closes[4]): "request kept failing", "KXCCC15M": "listing failed: request kept failing"})
+        self.assertEqual(meta["listed"], {"KXAAA15M": {"markets": 7, "left_out": 8}, "KXBBB15M": {"markets": 0, "left_out": 0},
+                                          "KXCCC15M": {"markets": 0, "left_out": 0}})
+        self.assertEqual((meta["markets_saved"], meta["prints"], meta["requests"], measured["markets"]), (3, 3, 4 + 5, 3))
+        listing = [params for path, params in reader.calls if path == "/markets"]
+        self.assertEqual(listing[:2], [{"series_ticker": "KXAAA15M", "status": "settled", "min_close_ts": first, "max_close_ts": last,
+                                        "limit": 1000, "cursor": cursor} for cursor in (None, "1")])
+        self.assertEqual([params["series_ticker"] for params in listing], ["KXAAA15M", "KXAAA15M", "KXBBB15M", "KXCCC15M"])
+        # The same answers read one page at a time: the listing alone.
+        markets, used, dropped = list_settled(ListingReader(listings, {}), "KXAAA15M", first, last)
+        self.assertEqual((sorted(markets), [len(markets[close]) for close in sorted(markets)], used, dropped), (closes, [1, 1, 2, 1, 1, 1], 2, 8))
+        # A page without markets ends the listing even when a cursor comes with it.
+        self.assertEqual(list_settled(ListingReader({"KXDDD15M": [[], [good[0]]]}, {}), "KXDDD15M", first, last), ({}, 1, 0))
+        # Nothing listed is an error that leaves the folder as it was.
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(TripError, r"no market could be saved \(0 skipped\)"):
+            fetch_tapes(ListingReader({"KXBBB15M": [[]]}, {}), Path(folder), {"KXBBB15M": 5}, days=1, seed=1, now=self.NOW, listed=True)
 
     def test_fetch_saves_only_complete_settled_tapes_oldest_first(self):
         closes = choose_windows(self.NOW, {"KXAAA15M": 7}, days=1, seed=1)["KXAAA15M"]
@@ -1231,16 +1309,17 @@ class CommandTests(TestCase):
         with mock.patch.object(round_trips, "PublicReader") as reader, \
                 mock.patch.object(round_trips, "fetch_tapes", return_value={"markets_saved": 3, "skipped": [{"event": "E"}]}) as fetch, \
                 mock.patch.object(round_trips, "sample_depth", return_value={"books_read": 4}) as depth:
-            code, printed = self.run_main(["fetch", "folder", "--plan", "KXAAA15M=2,KXBBB15M=1", "--days", "3", "--seed", "9"])
+            code, printed = self.run_main(["fetch", "folder", "--plan", "KXAAA15M=2,KXBBB15M=1", "--days", "3", "--seed", "9", "--listed"])
             self.assertEqual((code, printed), (0, {"markets_saved": 3, "skipped": 1}))
             self.assertEqual(fetch.call_args.args[1:], (Path("folder"), {"KXAAA15M": 2, "KXBBB15M": 1}))
-            self.assertEqual({name: fetch.call_args.kwargs[name] for name in ("days", "seed")}, {"days": 3, "seed": 9})
+            self.assertEqual({name: fetch.call_args.kwargs[name] for name in ("days", "seed", "listed")}, {"days": 3, "seed": 9, "listed": True})
             code, printed = self.run_main(["depth", "folder", "--series", "KXAAA15M,KXBBB15M", "--samples", "7", "--pause", "1.5"])
             self.assertEqual((code, printed), (0, {"books_read": 4}))
             self.assertEqual(depth.call_args.args[1:], (Path("folder"), ("KXAAA15M", "KXBBB15M")))
             self.assertEqual({name: depth.call_args.kwargs[name] for name in ("samples", "pause")}, {"samples": 7, "pause": 1.5})
             # Both wait out the venue's stated rate-limit reset many times before giving a request up.
             self.assertEqual([call.kwargs for call in reader.call_args_list], [{"tries": 60}, {"tries": 60}])
+            self.assertEqual(inspect.signature(fetch_tapes).parameters["listed"].default, False)
 
     def test_commands_default_to_the_settings_the_note_reports(self):
         self.assertEqual((round_trips.QUEUES, round_trips.HORIZONS, LEAST_WINDOWS), ((10.0, 100.0, 1000.0), (1.0, 5.0, 30.0), 10))
@@ -1251,7 +1330,7 @@ class CommandTests(TestCase):
             self.run_main(["fetch", "folder", "--plan", "KXAAA15M=2"])
             self.run_main(["depth", "folder", "--series", "KXAAA15M"])
             self.run_main(["report", "folder"])
-        self.assertEqual({name: fetch.call_args.kwargs[name] for name in ("days", "seed")}, {"days": 7, "seed": 0})
+        self.assertEqual({name: fetch.call_args.kwargs[name] for name in ("days", "seed", "listed")}, {"days": 7, "seed": 0, "listed": False})
         self.assertEqual({name: depth.call_args.kwargs[name] for name in ("samples", "pause")}, {"samples": 12, "pause": 20.0})
         self.assertEqual((show.call_args.args, show.call_args.kwargs),
                          ((Path("folder"),), {"thresholds": (0.01, 0.02, 0.05), "lot": 100.0, "delay": 0.25, "queues": (10.0, 100.0, 1000.0),

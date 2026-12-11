@@ -456,11 +456,15 @@ or below 10¢: a rare loss that ten windows did not contain, and so no evidence 
 edge. The package's maker therefore keeps quoting around its reference price with
 inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit rule.
 Add an exit floor to the maker only together with a recorded-book experiment that runs
-it through `backtest-maker` and its queue models (ADR-019, ADR-023). Study files stay
-under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of each sampled
-market, oldest first, `slot_ts` holding the market's close), `windows.csv` (one row per
-market with its result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs
-and limits: a tape has prints only, with no books and no cancellations; replayed entries
-are fills that went to other traders; the sample is one week; and the description of the
-mechanism has no published source. See section 6 of
+it through `backtest-maker` and its queue models (ADR-019, ADR-023). For the series
+that trade on weekdays, `fetch --listed` (added the same day) lists each series' settled
+markets of the period once and draws, in the same seeded order, only windows in which the
+series had a market; a series listed in every window gets the windows the plain draw
+gives it, and `fetch_meta.json` also records how many markets each series listed. Study
+files stay under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of
+each sampled market, oldest first, `slot_ts` holding the market's close), `windows.csv`
+(one row per market with its result), `fetch_meta.json` and `depth.csv` (top-of-book
+samples). Costs and limits: a tape has prints only, with no books and no cancellations;
+replayed entries are fills that went to other traders; the sample is one week; and the
+description of the mechanism has no published source. See section 6 of
 [the research note](research-2026-12-10.md).

@@ -253,6 +253,7 @@ python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py report data/lbtrading/tape --resamples 2000
 python3 studies/lbtrading/round_trips.py terms
 python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC15M=10,KXETH15M=24,KXSOL15M=24
+python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips_other --plan KXGOLD15M=12,KXEURUSD15M=20 --listed
 python3 studies/lbtrading/round_trips.py report data/lbtrading/trips
 python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
 ```
@@ -262,7 +263,10 @@ The four scripts use keyless GETs only and write under the Git-ignored `data/` f
 `round_trips.py fetch` saves every print of each sampled settled market
 (`trades.csv`, `windows.csv`, `fetch_meta.json`). It skips a market whose answers
 `report` could not read, and replaces an earlier download only once the run is
-complete and has saved at least one market. `depth` adds `depth.csv`, which `report`
+complete and has saved at least one market. With `--listed` it lists each series'
+settled markets of the period once and draws only windows in which the series had a
+market, for the series that trade on weekdays; `fetch_meta.json` then also records
+how many markets each series listed. `depth` adds `depth.csv`, which `report`
 summarises by price band. `report --marks sides` values open contracts between the
 last taker buy and the last taker sale instead of at the last print. The exit rule in
 that file is a study function and is not wired into the maker.

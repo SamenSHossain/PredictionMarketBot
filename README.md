@@ -301,3 +301,4 @@ Current code slices and suggested commit messages:
 - Bitcoin review: `Correct the Bitcoin reading in the round-trip note`
 - Queue place: `Report the Bitcoin replay by queue place, entry size and delay`
 - Gain scope: `Qualify where the Bitcoin replay shows a gain`
+- Listed draw: `Draw only listed windows in the round-trip fetch`

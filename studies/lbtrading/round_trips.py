@@ -24,7 +24,8 @@ The arithmetic answers what the threshold has to clear:
   and the floor is given up once fair value has moved far enough against the position.
 
 The measurements run on complete public tapes of settled 15-minute markets (``fetch``
-reads every print of each sampled market, keyless GETs only):
+reads every print of each sampled market, keyless GETs only; with ``--listed`` it draws
+only windows in which the series had a market, for series that trade on weekdays):
 
 1. ``maker_account`` treats all maker fills of a market as one account and offsets each
    fill against the most recent open contracts of the other direction, the way a round-trip
@@ -57,6 +58,7 @@ whoever was first in each queue, and the fill rules bound the exit only.
 
     python studies/lbtrading/round_trips.py terms
     python studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC15M=2,KXETH15M=24,KXSOL15M=24
+    python studies/lbtrading/round_trips.py fetch data/lbtrading/trips_other --plan KXGOLD15M=12,KXEURUSD15M=20 --listed
     python studies/lbtrading/round_trips.py report data/lbtrading/trips
     python studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
 """
@@ -714,21 +716,79 @@ def event_ticker(series: str, close: float) -> str:
     return f"{series}-{local:%y}{_MONTHS[local.month - 1]}{local:%d%H%M}"
 
 
-def choose_windows(now: float, counts: dict[str, int], days: int = 7, seed: int = 0, settle_margin: int = 3600) -> dict[str, list[int]]:
-    """Clock windows per series, drawn once so that a series with fewer windows uses a subset of the others'."""
+def _period(now: float, counts: dict[str, int], days: int, settle_margin: int) -> list[int]:
+    """Every clock-window close of the ``days`` before ``now``, ending ``settle_margin`` seconds back."""
     _require(days >= 1 and bool(counts) and all(isinstance(count, int) and count >= 1 for count in counts.values()),
              "days and every count must be positive")
     last = (int(now) - settle_margin) // WINDOW * WINDOW
     closes = list(range(last - days * 86400 + WINDOW, last + 1, WINDOW))
     _require(max(counts.values()) <= len(closes), "more windows asked for than the period holds")
+    return closes
+
+
+def choose_windows(now: float, counts: dict[str, int], days: int = 7, seed: int = 0, settle_margin: int = 3600) -> dict[str, list[int]]:
+    """Clock windows per series, drawn once so that a series with fewer windows uses a subset of the others'."""
+    closes = _period(now, counts, days, settle_margin)
     random.Random(seed).shuffle(closes)
     return {series: sorted(closes[:count]) for series, count in counts.items()}
 
 
+def listed_windows(now: float, counts: dict[str, int], listed: dict[str, Iterable[int]], days: int = 7, seed: int = 0,
+                   settle_margin: int = 3600) -> dict[str, list[int]]:
+    """Like ``choose_windows``, but each series takes the first windows of the same draw in which it had a market.
+
+    For series that are not listed around the clock (metals, energy, currencies, yields
+    and the S&P 500 trade on weekdays): a series listed in every window gets the windows
+    ``choose_windows`` gives it, and series listed in the same windows share theirs. A
+    series listed in fewer windows than asked for gets all of them.
+    """
+    closes = _period(now, counts, days, settle_margin)
+    random.Random(seed).shuffle(closes)
+    chosen = {}
+    for series, count in counts.items():
+        mine = set(listed.get(series, ()))
+        chosen[series] = sorted([close for close in closes if close in mine][:count])
+    return chosen
+
+
+def list_settled(reader, series: str, first: int, last: int) -> tuple[dict[int, list[dict]], int, int]:
+    """Settled markets of ``series`` by the clock window they closed in, read with as few listing GETs as possible.
+
+    Returns the markets per close time, the number of requests, and how many listed markets
+    were left out because their close time names no zone, cannot be read or is not one of
+    the clock windows from ``first`` to ``last``.
+    """
+    markets: dict[int, list[dict]] = defaultdict(list)
+    cursor, requests, left_out = None, 0, 0
+    while True:
+        requests += 1
+        page = reader.get("/markets", {"series_ticker": series, "status": "settled", "min_close_ts": first, "max_close_ts": last,
+                                       "limit": 1000, "cursor": cursor})
+        listed = page.get("markets", [])
+        for market in listed:
+            try:
+                closing = datetime.fromisoformat(market["close_time"].replace("Z", "+00:00"))
+                close = closing.timestamp()
+                placed = closing.tzinfo is not None and close == int(close) and first <= close <= last and int(close) % WINDOW == 0
+            except (KeyError, TypeError, AttributeError, ValueError):
+                placed = False
+            if placed:
+                markets[int(close)].append(market)
+            else:
+                left_out += 1
+        cursor = page.get("cursor")
+        if not cursor or not listed:
+            break
+    return dict(markets), requests, left_out
+
+
 def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, seed: int = 0, now: float | None = None,
-                max_pages: int = 400, progress=None) -> dict:
+                max_pages: int = 400, progress=None, listed: bool = False) -> dict:
     """Save every print of each chosen market, and only markets whose tape was read to its end.
 
+    With ``listed`` each series' settled markets of the period are listed once and the
+    windows are drawn among those that had a market (``listed_windows``); otherwise every
+    clock window can be drawn and each costs one listing GET, also when it had no market.
     A market with a print or a settlement that ``report`` could not read is skipped as a
     whole. The files are written under temporary names and renamed once every market has
     been tried, so a run that is interrupted before that leaves an earlier download as it
@@ -738,8 +798,22 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     now = int(time.time()) if now is None else int(now)
-    chosen = choose_windows(now, counts, days=days, seed=seed)
-    skipped, requests, rows_written = [], 0, 0
+    skipped, requests, rows_written, saved = [], 0, 0, 0
+    listings: dict[str, dict[int, list[dict]]] = {}
+    found: dict[str, dict[str, int]] = {}
+    if listed:
+        period = _period(now, counts, days, 3600)
+        for series in counts:
+            try:
+                listings[series], used, left_out = list_settled(reader, series, period[0], period[-1])
+            except FlowError as exc:
+                listings[series], used, left_out = {}, 1, 0
+                skipped.append({"event": series, "reason": f"listing failed: {_reason(exc)}"})
+            requests += used
+            found[series] = {"markets": sum(len(markets) for markets in listings[series].values()), "left_out": left_out}
+        chosen = listed_windows(now, counts, {series: markets.keys() for series, markets in listings.items()}, days=days, seed=seed)
+    else:
+        chosen = choose_windows(now, counts, days=days, seed=seed)
     parts = [directory / f"{name}.part" for name in ("trades.csv", "windows.csv")]
     with open(parts[0], "w", newline="", encoding="utf-8") as trades_file, open(parts[1], "w", newline="", encoding="utf-8") as windows_file:
         trades, listing = csv.writer(trades_file), csv.writer(windows_file)
@@ -749,8 +823,11 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
             for close in closes:
                 event = event_ticker(series, close)
                 try:
-                    requests += 1
-                    markets = reader.get("/markets", {"event_ticker": event, "limit": 100}).get("markets", [])
+                    if listed:
+                        markets = listings[series].get(close, [])
+                    else:
+                        requests += 1
+                        markets = reader.get("/markets", {"event_ticker": event, "limit": 100}).get("markets", [])
                     if len(markets) != 1:
                         skipped.append({"event": event, "reason": "not listed" if not markets else "more than one market"})
                         continue
@@ -779,28 +856,30 @@ def fetch_tapes(reader, directory: Path, counts: dict[str, int], days: int = 7, 
                             break
                         if pages >= max_pages:
                             raise FlowError("tape longer than max_pages")
-                    listed = _writable((ticker, series, close, market.get("open_time", ""), market["close_time"], market.get("result", ""),
-                                        value, len(rows), pages))
+                    entry = _writable((ticker, series, close, market.get("open_time", ""), market["close_time"], market.get("result", ""),
+                                       value, len(rows), pages))
                 except (FlowError, KeyError, TypeError, AttributeError, ValueError) as exc:
                     skipped.append({"event": event, "reason": _reason(exc)})
                     continue
                 trades.writerows(reversed(rows))        # the venue lists newest first; save oldest first
-                listing.writerow(listed)
+                listing.writerow(entry)
                 trades_file.flush()
                 windows_file.flush()
                 rows_written += len(rows)
+                saved += 1
                 if progress:
                     progress(f"{ticker}: {len(rows)} prints in {pages} pages")
-    saved = sum(len(closes) for closes in chosen.values()) - len(skipped)
     if not saved:
         for part in parts:
             part.unlink()
-        raise TripError(f"no market could be saved ({len(skipped)} skipped, the first because: {skipped[0]['reason']}); "
-                        "the files in the folder were left as they were")
+        first = f", the first because: {skipped[0]['reason']}" if skipped else ""
+        raise TripError(f"no market could be saved ({len(skipped)} skipped{first}); the files in the folder were left as they were")
     for part in parts:
         part.replace(part.with_suffix(""))
     meta = {"fetched_at": now, "days": days, "seed": seed, "plan": counts, "requests": requests, "prints": rows_written,
             "markets_saved": saved, "skipped": skipped}
+    if listed:
+        meta["listed"] = found          # per series: settled markets placed on a window of the period, and those left out
     (directory / "fetch_meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     return meta
 
@@ -956,6 +1035,8 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("--plan", type=_plan, required=True, help="windows per series, for example KXBTC15M=8,KXETH15M=48")
     fetch.add_argument("--days", type=int, default=7)
     fetch.add_argument("--seed", type=int, default=0)
+    fetch.add_argument("--listed", action="store_true",
+                       help="list each series' settled markets once and draw only windows that had one (series that trade on weekdays)")
     show = commands.add_parser("report", help="measure saved tapes")
     show.add_argument("directory", type=Path)
     show.add_argument("--thresholds", type=lambda text: tuple(float(part) for part in text.split(",")), default=(0.01, 0.02, 0.05))
@@ -978,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(terms(), indent=1))
     elif args.command == "fetch":
         # The venue's rate budget is often spent between requests; wait out its stated reset many times before giving a market up.
-        meta = fetch_tapes(PublicReader(tries=60), args.directory, args.plan, days=args.days, seed=args.seed,
+        meta = fetch_tapes(PublicReader(tries=60), args.directory, args.plan, days=args.days, seed=args.seed, listed=args.listed,
                            progress=lambda line: print(line, file=sys.stderr, flush=True))
         print(json.dumps({**meta, "skipped": len(meta["skipped"])}, indent=1))
     elif args.command == "depth":
