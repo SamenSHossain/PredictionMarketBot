@@ -440,25 +440,27 @@ zero. On ten Bitcoin markets, which traded far more contracts, the result of the
 one-cent exit turned on its place in the queue. First in its queue, each trip alone, it
 could not be told from zero at the default settings (-0.09¢, -0.44 to +0.23) and lost
 with entries of up to 1,000 contracts or a one-second delay. With entries of up to 10
-contracts and the exit resting within a tenth of a second of the fill it made +0.32¢ to
-+0.48¢ (+0.48¢ with no delay, +0.33 to +0.60): the replay's most generous case, an order
-already first in its queue when the entry fills, picked after the single settings had
-been seen. With 100 contracts ahead no setting showed a gain that could be told from
-zero, and from 1,000 contracts back the exit lost under every setting (-0.66¢ to
--2.11¢). Books read after the sampled windows held a median of 6,300 contracts at the
-best Bitcoin price, behind which the replay gives -1.38¢ (-2.20 to -0.62). So the replay
-showed a gain only from a place at the front of the queue, which the rule does not
-provide. Outside 10¢ to 90¢ the Bitcoin rows were positive (+0.2¢ for a one-cent exit,
-+0.7¢ for five cents) in a sample where no market turned after trading beyond 90¢ or
-below 10¢: a rare loss that ten windows did not contain, and so no evidence of an edge.
-The package's maker therefore keeps quoting around its reference price with inventory
-skew ([market-making.md](market-making.md)) and gains no per-fill exit rule. Add an exit
-floor to the maker only together with a recorded-book experiment that runs it through
-`backtest-maker` and its queue models (ADR-019, ADR-023). Study files stay under the
-git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of each sampled market,
-oldest first, `slot_ts` holding the market's close), `windows.csv` (one row per market
-with its result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and
-limits: a tape has prints only, with no books and no cancellations; replayed entries are
-fills that went to other traders; the sample is one week; and the description of the
+contracts and the exit already first in its queue when the entry filled it made +0.48¢
+(+0.33 to +0.60), and still +0.38¢ and +0.32¢ when that order was credited only with
+prints from 0.05 or 0.1 seconds after the fill: the replay's most generous case, picked
+after the single settings had been seen. For all entries together, with 100 contracts
+ahead no setting showed a gain that could be told from zero, and from 1,000 contracts
+back the exit lost under every setting (-0.66¢ to -2.11¢). Books read after the sampled
+windows held a median of 6,300 contracts at the best Bitcoin price, behind which the
+replay gives -1.38¢ (-2.20 to -0.62). So for all entries the replay showed a gain only
+from a place at the front of the queue, which the rule does not provide; maker buys
+alone, in a sample where six of ten markets resolved YES, also showed one with up to 100
+contracts ahead. Outside 10¢ to 90¢ the Bitcoin rows were positive (+0.2¢ for a one-cent
+exit, +0.7¢ for five cents) in a sample where no market turned after trading beyond 90¢
+or below 10¢: a rare loss that ten windows did not contain, and so no evidence of an
+edge. The package's maker therefore keeps quoting around its reference price with
+inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit rule.
+Add an exit floor to the maker only together with a recorded-book experiment that runs
+it through `backtest-maker` and its queue models (ADR-019, ADR-023). Study files stay
+under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of each sampled
+market, oldest first, `slot_ts` holding the market's close), `windows.csv` (one row per
+market with its result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs
+and limits: a tape has prints only, with no books and no cancellations; replayed entries
+are fills that went to other traders; the sample is one week; and the description of the
 mechanism has no published source. See section 6 of
 [the research note](research-2026-12-10.md).

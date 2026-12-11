@@ -177,14 +177,15 @@ implemented here (ADR-034). On 48 settled Ether and Solana 15-minute markets a f
 exit one, two or five cents from every maker fill between 10¢ and 90¢ lost money under
 each queue assumption, and for 41% of the contracts whose one-cent exit was reached
 the market had already traded beyond it. On ten Bitcoin markets, which traded far more
-contracts, the result turned on the exit's place in its queue: trips of up to 10
-contracts whose exit was already first in its queue within a tenth of a second of the
-fill made +0.3¢ to +0.5¢ per contract, with 100 contracts ahead no setting showed a
-gain that could be told from zero, and from 1,000 contracts back the exit lost 0.7¢ to
-2.1¢ under every setting. The books read afterwards held a median of 6,300 contracts
-at the best Bitcoin price, which would put a new order near the back. Those were other
-traders' fills replayed with a blind rule, so they say nothing about this maker's own
-quotes.
+contracts, the result turned on the exit's place in its queue. In the replay's most
+generous case, picked after the single settings had been seen, trips of up to 10
+contracts whose exit was already resting first in its queue when the entry filled made
++0.48¢ per contract (+0.33 to +0.60). For all entries together, with 100 contracts
+ahead no setting showed a gain that could be told from zero, and from 1,000 contracts
+back the exit lost 0.7¢ to 2.1¢ under every setting. The books read afterwards held a
+median of 6,300 contracts at the best Bitcoin price, which would put a new order near
+the back. Those were other traders' fills replayed with a blind rule, so they say
+nothing about this maker's own quotes.
 
 If a threshold enters this maker it would be an optional floor on risk-reducing
 quotes, the opposite of `inventory_edge_relief`: the relief accepts a worse exit to
