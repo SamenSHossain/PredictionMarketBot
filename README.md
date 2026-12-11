@@ -247,6 +247,7 @@ studies/lbtrading/      # external strategy study; not imported by the package
   complement_quotes.py  # event-level YES offers under YES-biased taker flow
   taker_flow.py         # public-tape sample of taker direction
   window_tape.py        # late-window prices of averaged and point-fixed contracts
+  round_trips.py        # resting exits a set distance from maker fills: arithmetic and tape replay
   stats_gauge.py        # recompute LB Trading's published metrics
 ```
 
@@ -288,3 +289,5 @@ Current code slices and suggested commit messages:
 - Fixing check: `Add tape check of averaged and point-fixed window contracts`
 - Stats gauge: `Add LB Trading stats gauge`
 - Study records: `Document LB Trading study and study boundary`
+- Round-trip study: `Add round-trip exit study with tape replay`
+- Round-trip records: `Document micro round trips and study decision`

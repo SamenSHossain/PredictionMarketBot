@@ -422,3 +422,26 @@ duplicated, the pinned team and rule-text reference must be re-audited whenever 
 venue rewords its rules, and study results are not covered by experiment archives.
 Move a model into the package only together with an experiment that uses it through
 the existing forecast or quote interfaces. See [the research note](research-2026-12-10.md).
+
+## ADR-034 — Measure reported round-trip exits before adopting them
+
+Accepted 2026-12-11. A mechanism reported to us second-hand (buy a small lot, at once
+rest a sell limit a set threshold away, and the mirror image) is studied in
+`studies/lbtrading/round_trips.py` and is not added to the maker. The study holds the
+fee and completion arithmetic, `exit_order` (the threshold as a floor under the
+fair-value quote, released once fair value has moved a set distance against the
+entry), and a replay of complete public tapes under explicit queue assumptions for the
+exit: first in the queue, a stated number of contracts ahead with no credit for
+cancellations, and last in the queue. On 48 settled Ether and Solana 15-minute
+markets a fixed exit one, two or five cents from every maker fill lost money under
+each assumption, so the package's maker keeps quoting around its reference price with
+inventory skew ([market-making.md](market-making.md)) and gains no per-fill exit
+rule. Add an exit floor to the maker only together with a recorded-book experiment
+that runs it through `backtest-maker` and its queue models (ADR-019, ADR-023). Study
+files stay under the git-ignored `data/lbtrading/trips/`: `trades.csv` (every print of
+each sampled market, oldest first, `slot_ts` holding the market's close),
+`windows.csv` (one row per market with its result), `fetch_meta.json` and `depth.csv`
+(top-of-book samples). Costs and limits: a tape has prints only, with no books and no
+cancellations; replayed entries are fills that went to other traders; the sample is
+one week; and the description of the mechanism has no published source. See section 6
+of [the research note](research-2026-12-10.md).

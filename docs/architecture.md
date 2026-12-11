@@ -242,6 +242,7 @@ cannot place orders. Each file runs on the standard library alone.
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
+| `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions, and a sample of resting size at the best prices |
 | `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
 
 ```bash
@@ -250,10 +251,18 @@ python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
 python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py report data/lbtrading/tape --resamples 2000
+python3 studies/lbtrading/round_trips.py terms
+python3 studies/lbtrading/round_trips.py fetch data/lbtrading/trips --plan KXBTC15M=2,KXETH15M=24,KXSOL15M=24
+python3 studies/lbtrading/round_trips.py report data/lbtrading/trips
+python3 studies/lbtrading/round_trips.py depth data/lbtrading/trips --series KXBTC15M,KXETH15M,KXSOL15M
 ```
 
-The three scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+The four scripts use keyless GETs only and write under the Git-ignored `data/` folder.
 `window_tape.py` reads the `trades.csv` that `taker_flow.py fetch` wrote.
+`round_trips.py fetch` saves every print of each sampled settled market
+(`trades.csv`, `windows.csv`, `fetch_meta.json`); `depth` adds `depth.csv`, which
+`report` summarises by price band. The exit rule in that file is a study function and
+is not wired into the maker.
 Results, verification status and limits are in
 [the 2026-12-10 research note](research-2026-12-10.md).
 
