@@ -761,19 +761,26 @@ See section 8 of [the research note](research-2026-12-10.md).
 Recorded before any tape was replayed and before `places.json` was frozen. Nothing of the
 replay had been seen, only the fetch's progress and book session 1.
 
-**Null check.** First run 20:38 UTC; rerun 21:26 UTC with the added fields, the first run's
-fields identical. 200 runs of each shape, 4,000 draws, on the drawn strata, hours and
-weights (sample `382301f9…`):
+**Null check.** First run 20:38 UTC; reruns at 21:26 and 21:52 UTC with added fields, the
+earlier fields identical each time. 200 runs of each shape, 4,000 draws, on the drawn
+strata, hours and weights (sample `382301f9…`):
 
 | No-edge shape | Runs with a lead | Mean leads | Strata read | Read strata with lower quantile above zero | Runs whose count beats the null's 95th |
 |---|---|---|---|---|---|
 | Normal shocks | 21.5% | 0.255 | 42.1 | 2.1% | 7.0% |
 | Rare loss: +0.5 cents 95% of the time, −9.5 cents otherwise | 58.0% | 0.97 | 42.2 | 5.7% | 56.0% |
 
+| No-edge shape | Runs with a clear loss | Mean clear losses | Read strata with upper quantile below zero | Runs whose count's null share is at most 5% | Null 95th percentile, by run |
+|---|---|---|---|---|---|
+| Normal shocks | 55.5% | 0.91 | 2.2% | 7.0% | 2 in 148 runs, 3 in 52 |
+| Rare loss | 28.0% | 0.35 | 0.8% | 56.0% | 1 in 85 runs, 2 in 115 |
+
 The reading is anti-conservative.
 - With no edge, a run shows a lead 21.5% to 58% of the time, against the 10% that
   Benjamini-Hochberg aims at.
 - Under rare losses, the count is no evidence.
+- A clear loss is no evidence on its own either: the rule puts no multiplicity control on
+  clear losses, and with no edge a run shows one 28% to 55.5% of the time.
 - The smallest p-value the draws allow (1/4,001) is reached in 13 of 200 normal runs and
   41 of 200 rare-loss runs, so no threshold on these draws is calibrated.
 
@@ -806,8 +813,11 @@ mechanics and tests. Each correction changes only what it says.
   - Empty event values are absent; an event naming only one of type and multiplier refuses
     its market.
 - Fetch.
-  - A market that failed in two runs is left, whatever the failure; the rule named only a
-    volume mismatch.
+  - A market whose failure would repeat (a volume mismatch, a print that cannot be read or
+    a refused request) is left after failing in two runs; the rule named only a volume
+    mismatch. A market whose requests kept failing after the retries is tried again in
+    every run, so it is never left that way; while any remains, its stratum is incomplete
+    and `fetch_meta.json` counts it.
   - A complete tape that ends exactly at the page cap is saved.
   - A line cut off by a stopped run is skipped, and the next run starts on a new line
     (fetch log, fee history and depth file).
@@ -820,11 +830,15 @@ mechanics and tests. Each correction changes only what it says.
     two runs, or a refused fee.
   - Frozen places must be among the replayed queues, and a fee history must have been
     saved. The report records whether it ran at the frozen settings.
-  - Context strata get point values only, as the rule says. An interval for which no draw
+  - Context strata, unread strata and the category and fee rows get point values only,
+    marked not readable, as the rule's claims clause says. An interval for which no draw
     holds entries is empty.
   - The sensitivities are labelled exploratory ("would pass lead tests"). The 6-hour and
     UTC-day block sensitivities re-read only the primary read set, without the gate, which
-    no UTC day could pass.
+    no UTC day could pass. Each records its number of clusters and is description only
+    with fewer than the gate's 20: the period's markets fall in 8 UTC days (description
+    only) and 29 six-hour blocks. ADR-036's statistics review found that ten unequal
+    clusters give a 95% interval wholly above zero in 7% to 74% of runs with no edge.
   - A relative universe path not found from the working directory is read under the
     repository root.
 - Places, decided before `places.json` is frozen.
@@ -841,6 +855,36 @@ mechanics and tests. Each correction changes only what it says.
   - A lead is confirmed when it is drawn there as the same kind of stratum and read with
     its lower quantile above zero, and Holm over all of the period's leads rejects at
     0.025. A lead not read enters Holm with p = 1.
+  - `confirm` refuses a confirmation week that does not end the second before the period
+    starts or is not as long as the period.
+
+**The rule's changes clause.** None of these corrections changes the rule's text. Each makes
+the code do what the rule says, or settles a point the rule leaves open, and each was made
+before anything was replayed. Where one could move a figure:
+- Fees: on the saved history, every drawn market gets the same maker rate from the
+  corrected code as from the code first committed (9124e17): 1,619 have no maker fee and
+  143 a maker rate of 0.0175, and none is refused. No reading moves.
+- Fetch: under the rule, a market whose tape could not be saved is lost. The corrected
+  code leaves its stratum incomplete while its requests keep failing. If any is still
+  failing when fetching stops, this entry will list it, and the report will be read both
+  ways.
+- Places: with the two planned sessions both finished, the places are the same however
+  the sessions are counted.
+- Report: point values without intervals, the labels on the sensitivities and the
+  confirmation step move no reading.
+
+**Tests.** The tests now pin:
+- the rule file's SHA-256, and the constants and command defaults against it;
+- the gate at each boundary;
+- the read path through `report` against direct replays, with one worker and with two;
+- the draw's sequence over ten seeds;
+- the null check's arguments and counts;
+- the confirmation week.
+
+All 67 mutants of the code run in the last batches were caught. One mutant from an
+earlier batch still survives: it reads a lead at a lower quantile of zero or above
+instead of above zero. It differs only when that quantile is exactly zero, which no test
+builds.
 
 **Left as it is.** The exit is charged as one fill per valuation time, not one per print. In
 the reviewer's example (100 contracts filled at 0.51 by ten prints), at $0.0001 the

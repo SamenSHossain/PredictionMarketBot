@@ -471,8 +471,13 @@ class ReplayTests(TestCase):
             with self.subTest(whole=whole):
                 self.assertAlmostEqual(charged_fee(whole, 0.0001), whole)
         self.assertAlmostEqual(charged_fee(100 * 0.004375, 0.01), 0.44)
+        # Computed fees land a hair above a whole number of quanta; the tolerance keeps them there.
+        for raw, whole in ((1 * 0.0175 * 0.2 * 0.8, 0.0028), (100 * 0.0175 * 0.2 * 0.8, 0.28), (1 * 0.0175 * 0.4 * 0.6, 0.0042)):
+            with self.subTest(raw=raw):
+                self.assertAlmostEqual(charged_fee(raw, 0.0001), whole, places=12)
 
     def test_replay_rounds_each_fill_fee_up_and_a_zero_quantum_changes_nothing(self):
+        # An exit that several prints fill by one valuation time is billed as one fill there (ADR-036 amendment).
         rng = random.Random(23)
         level, tape = 5000, []
         for seconds in sorted(rng.randrange(0, 7200) / 8 for _ in range(250)):

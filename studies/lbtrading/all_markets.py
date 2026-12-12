@@ -104,6 +104,7 @@ LOT, DELAY = 100.0, 0.25                          # contracts an entry takes at 
 AUDIT_EVENTS = 60                                 # drawn events read for fee overrides
 CONFIRM_ALPHA = 0.025                             # Holm's level over the leads in the confirmation week
 NULL_RUNS = 200                                   # synthetic runs of each shape in the null check
+RETRYABLE = "request kept failing"                # the reader's reason when the venue gave no answer: asking again may work
 FEE_QUANTUM, STRESS_QUANTUM = 0.0001, 0.01        # dollars a fill's maker fee is rounded up to; the cent is a stress
 READ_DRAWS = 4_000                                # joint draws of anchored hours
 LOW_Q, HIGH_Q = 0.0125, 0.9875                    # quantiles of the drawn ratios
@@ -483,18 +484,20 @@ def tape_path(directory: Path, ticker: str) -> Path:
 
 
 def _settled_failures(directory: Path, max_pages: int) -> dict[str, str]:
-    """Drawn markets not to read again, and why: a tape over a page cap of at least ``max_pages``, or one that failed in two runs.
+    """Drawn markets not to read again, and why: a tape over a page cap of at least ``max_pages``, or one that failed for a fixed reason in two runs.
 
-    A run tries a market at most once, so two failed lines are two runs: a tape whose prints did not add
-    up to the listed volume, one with a print ``report`` could not read, or one whose requests kept
-    failing is tried twice, then left. A line cut off by a stopped run is skipped.
+    A run tries a market at most once, so two failed lines are two runs. A tape whose prints did not
+    add up to the listed volume, one with a print ``report`` could not read, or one the venue refused
+    (a status below 500 other than 429) is tried twice, then left. Requests that kept failing (no answer
+    after the reader's tries) are retried in every run, as the rule asks. A line cut off by a stopped
+    run is skipped.
     """
     over, failures, mismatches = {}, Counter(), Counter()
     for entry in _log_entries(directory):
         ticker = entry.get("ticker")
         if entry.get("status") == "over the page cap" and entry.get("max_pages", 0) >= max_pages:
             over[ticker] = "over the page cap"
-        elif entry.get("status") == "failed":
+        elif entry.get("status") == "failed" and entry.get("reason") != RETRYABLE:
             failures[ticker] += 1
             mismatches[ticker] += str(entry.get("reason", "")).startswith("the prints add up to")
     return over | {ticker: "volume did not match twice" if mismatches[ticker] == count else "failed twice"
@@ -511,9 +514,9 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
     fill them: they are left out of the tape and counted. A tape longer than ``max_pages``
     pages of 1,000 prints (unless its prints already add up to the listed volume) is recorded
     as over the cap and not read again unless ``max_pages`` grows. A market that fails in a
-    run (prints short of or beyond the listed volume, a print ``report`` could not read,
-    requests that kept failing) is not saved; the next run tries it once more, and a market
-    that failed in two runs is left (``_settled_failures``).
+    run (prints short of or beyond the listed volume, a print ``report`` could not read, a
+    request the venue refused, requests that kept failing) is not saved; the next run tries it
+    again, and one that failed for a fixed reason in two runs is left (``_settled_failures``).
     The venue's history of series fee changes is appended to ``fee_changes.jsonl`` when a run
     starts and when it ends. Until ``audit_events`` events have been read, each new drawn
     event is read once, to record whether it names a fee override (``events.json``). Every
@@ -602,12 +605,16 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
         requests += _save_fee_history(reader, directory, note)
     have = sum(tape_path(directory, market["ticker"]).exists() for market in sample["markets"])
     left = _settled_failures(directory, max_pages)
+    last_failure = {entry["ticker"]: entry.get("reason") for entry in _log_entries(directory) if entry.get("status") == "failed" and "ticker" in entry}
     meta = {"started": round(started), "finished": round(time.time()), "requests": requests, "saved_this_run": saved,
             "failed_this_run": failed, "markets": len(sample["markets"]), "tapes_saved": have,
             "markets_left": len([market for market in sample["markets"] if market["ticker"] in left
                                  and not tape_path(directory, market["ticker"]).exists()]),
             "markets_still_to_try": len([market for market in sample["markets"] if market["ticker"] not in left
                                          and not tape_path(directory, market["ticker"]).exists()]),
+            "markets_whose_requests_kept_failing": len([market for market in sample["markets"] if market["ticker"] not in left
+                                                        and not tape_path(directory, market["ticker"]).exists()
+                                                        and last_failure.get(market["ticker"]) == RETRYABLE]),
             "events_read": sum("error" not in value for value in events.values()),
             "event_errors": sum("error" in value for value in events.values())}
     _write(directory / "fetch_meta.json", json.dumps(meta, indent=1))
@@ -1085,8 +1092,10 @@ def read_strata(sums: dict[str, dict[int, tuple[float, float]]], kinds: dict[str
                 joint: _Joint) -> dict:
     """The frozen reading of every stratum's confirmatory sums ({stratum: {anchored hour: (weighted result, weighted contracts)}}).
 
-    Gives each stratum its interval and gate, the robustness bounds and Benjamini-Hochberg
-    over the read strata, the leads and clear losses, and the count of gains against its null.
+    Gives each stratum its gate and point value, and each read stratum its interval (an unread
+    one, context included, gets its point value only), the robustness bounds and
+    Benjamini-Hochberg over the read strata, the leads and clear losses, and the count of gains
+    against its null.
     """
     readings, read = {}, {}
     for name in sorted(sums):
@@ -1094,7 +1103,7 @@ def read_strata(sums: dict[str, dict[int, tuple[float, float]]], kinds: dict[str
         passed, checks = _gate(sums[name], lost.get(name, 0.0), complete.get(name, False))
         passed = passed and kinds[name] != "context" and interval["low"] is not None
         line = {"kind": kinds[name], "read": passed, "gate": checks, **interval}
-        if kinds[name] == "context":                # point values only, no interval (the rule)
+        if not passed:                              # context and unread strata: point values only, not readable (the rule)
             line.update(low=None, high=None, p=None, draws_without_entries=None)
         if passed:
             line.update(_robust(sums[name], joint))
@@ -1195,8 +1204,10 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
     rounded up to $0.0001 a fill; ``read_strata`` reads the strata on joint draws of anchored
     hours. Sensitivities (exploratory): the place one step back, fees rounded to the cent,
-    and clusters of 6 hours and of UTC days. Pooled rows add every stratum (context too)
-    and are calibrated to volume; category and fee rows are description only.
+    and clusters of 6 hours and of UTC days (description only when there are fewer clusters
+    than the gate's 20 hours). Pooled rows add every stratum (context too)
+    and are calibrated to volume; category and fee rows are description only. Unread strata
+    and categories get point values marked not readable.
     """
     directory = Path(directory)
     _require(workers >= 1, "workers must be positive")
@@ -1308,7 +1319,10 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
             for hour, (top, bottom) in table.items():
                 blocked[name][hour // size][0] += top
                 blocked[name][hour // size][1] += bottom
-        sensitivities[label] = _reblocked(primary, as_sums(blocked), _Joint({hour // size for hour in hours}, resamples, f"{seed}:{label}"))
+        clusters = {hour // size for hour in hours}
+        sensitivities[label] = _reblocked(primary, as_sums(blocked), _Joint(clusters, resamples, f"{seed}:{label}"))
+        # Fewer clusters than the gate's least hours are too few for a percentile bootstrap: description only.
+        sensitivities[label].update(clusters=len(clusters), descriptive_only=len(clusters) < LEAST_READ_HOURS)
     all_sums: dict[int, list[float]] = defaultdict(lambda: [0.0, 0.0])
     for table in confirm.values():
         for hour, (top, bottom) in table.items():
@@ -1341,8 +1355,9 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
             line["result_at_settlement"] = _interval({hour: (row[RESULT_CLOSE], row[CONTRACTS]) for hour, row in per_hour.items()}, joint)[0]
             if group[0] in ("category", "fee"):
                 line["description_only"] = True
-            if group[0] == "stratum" and strata[group[1]]["kind"] == "context":        # point values only
+            if group[0] != "all" and not (group[0] == "stratum" and primary["strata"][group[1]]["read"]):
                 line["result_at_settlement"].update(low=None, high=None, p=None, draws_without_entries=None)
+                line["not_readable"] = True                 # unread strata and categories: point values only (the claims)
         if rule != HOLD:
             line["completed_share_at_settlement"] = fsum(row[FILLED_CLOSE] for row in per_hour.values()) / weighted
             line["no_edge_completed_share"] = fsum(row[NO_EDGE] for row in per_hour.values()) / weighted
@@ -1399,9 +1414,10 @@ def null_check(directory: Path, runs: int = NULL_RUNS, resamples: int = READ_DRA
     so each stratum's true result is zero. Two shapes: normal shocks, and shocks that gain
     half a cent 95% of the time and lose 9.5 cents otherwise. Writes ``null_check.json``
     with the share of runs that showed a lead, the mean number of leads, the share of read
-    strata whose lower quantile was above zero, how often the count of such strata exceeded
-    its null's 95th percentile, and each run's number of leads and smallest p-value among
-    the read strata.
+    strata whose lower quantile was above zero and of those whose upper quantile was below
+    zero (clear losses), how often the count of gains exceeded its null's 95th percentile and
+    how often its null share was at most 5%, and each run's number of leads, null 95th
+    percentile and smallest p-value among the read strata.
     """
     directory = Path(directory)
     sample = json.loads((directory / "sample.json").read_text(encoding="utf-8"))
@@ -1413,6 +1429,7 @@ def null_check(directory: Path, runs: int = NULL_RUNS, resamples: int = READ_DRA
     summary = {}
     for shape, shock in shapes.items():
         with_lead, leads, read, gains, per_run, smallest, above, reached, nineties = 0, 0, 0, 0, [], [], 0, 0, []
+        with_loss, losses, small_share, null_by_run = 0, 0, 0, []
         for run in range(runs):
             rng = random.Random(f"{seed}:null:{shape}:{run}")
             hour_shock = {hour: shock(rng) for hour in sorted(hours)}
@@ -1430,11 +1447,15 @@ def null_check(directory: Path, runs: int = NULL_RUNS, resamples: int = READ_DRA
             read += reading["read"]
             gains += count["observed"]
             per_run.append(len(reading["leads"]))
+            with_loss += bool(reading["clear_losses"])
+            losses += len(reading["clear_losses"])
             read_p = [line["p"] for line in reading["strata"].values() if line["read"]]
             smallest.append(min(read_p) if read_p else None)
+            null_by_run.append(count.get("null_95th"))
             if count["strata"]:
                 above += count["observed"] > count["null_95th"]
                 reached += count["observed"] >= count["null_95th"] and count["observed"] > 0
+                small_share += count["share_of_null_at_or_above_observed"] <= 0.05
                 nineties.append(count["null_95th"])
             if progress and (run + 1) % 20 == 0:
                 progress(f"{shape}: {run + 1} runs")
@@ -1444,7 +1465,10 @@ def null_check(directory: Path, runs: int = NULL_RUNS, resamples: int = READ_DRA
                           "share_of_runs_with_count_above_null_95th": above / runs,
                           "share_of_runs_with_count_at_or_above_null_95th_and_above_zero": reached / runs,
                           "mean_null_95th": fsum(nineties) / len(nineties) if nineties else None,
-                          "leads_by_run": per_run, "smallest_read_p_by_run": smallest}
+                          "share_of_runs_with_null_share_at_or_below_5_percent": small_share / runs,
+                          "share_of_runs_with_a_clear_loss": with_loss / runs, "mean_clear_losses": losses / runs,
+                          "share_of_read_strata_with_upper_quantile_below_zero": losses / read if read else None,
+                          "leads_by_run": per_run, "null_95th_by_run": null_by_run, "smallest_read_p_by_run": smallest}
     result = {"sample_sha256": _digest([directory / "sample.json"]), "resamples": resamples, "shapes": summary}
     _write(directory / "null_check.json", json.dumps(result, indent=1))
     return result
@@ -1457,11 +1481,15 @@ def confirm(period_report: Path, confirmation_report: Path, alpha: float = CONFI
     gate there, its lower quantile there is above zero, and Holm's step-down at ``alpha`` over
     the p-values there of all the period's leads rejects it. A lead not drawn there as its own
     stratum, or not read there, stays in Holm's family with p = 1 and is unconfirmed. Both
-    weeks must have been replayed at the same frozen places.
+    weeks must have been replayed at the same frozen places, and the confirmation week must
+    end just before the period starts and be as long.
     """
     period = json.loads(Path(period_report).read_text(encoding="utf-8"))
     there = json.loads(Path(confirmation_report).read_text(encoding="utf-8"))
     _require(there["places_sha256"] == period["places_sha256"], "the confirmation week was not replayed at the period's frozen places")
+    first, last, before_first, before_last = (period["sample"]["first_ts"], period["sample"]["last_ts"], there["sample"]["first_ts"],
+                                              there["sample"]["last_ts"])
+    _require(before_last + 1 == first and before_last - before_first == last - first, "the confirmation week is not the one before the period")
     leads = period["reading"]["leads"]
     lines = {}
     for name in leads:

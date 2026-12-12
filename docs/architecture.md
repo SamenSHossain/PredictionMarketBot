@@ -344,9 +344,11 @@ market in fetch order with its anchored hour, hits and weight. `fetch` adds
 end of each run), `events.json` (each audited event's fee override, or why it could not
 be read), `fetch_log.jsonl` (one line per attempt: saved, failed with its reason, or
 over the page cap with the listed volume) and `fetch_meta.json` (the run's counts, with
-the markets left and those still to try). It skips what is saved or settled (a tape over
-the page cap, or a market that failed in two runs), so a run that stops can be started
-again; a line cut off by a stopped run is skipped and the next run starts on a new line.
+the markets left, those still to try and those whose requests kept failing). It skips
+what is saved or settled (a tape over the page cap, or a market whose failure would
+repeat, after two runs), so a run that stops can be started again; a market whose
+requests kept failing is tried again in every run, and a line cut off by a stopped run is
+skipped and the next run starts on a new line.
 `books` appends one session's rows to `depth.csv` (the columns of `round_trips.py depth`
 and the session's start) and the session's choices, counts (with each chosen market's
 status) and failures to `books_meta.json`. `places` writes `places.json`: each series'
@@ -355,18 +357,21 @@ that `books_meta.json` records as finished, with the sessions that count decidin
 whether a series has books from two of them; it also records the sample's SHA-256, the
 sessions read, finished and counted, and the rows that could not be read. Its SHA-256 is
 committed before `report` runs. `null-check` writes `null_check.json`: for each shape,
-how often the reading finds a lead or a count above its null, and the leads and smallest
-p-value of each run. `report` needs `places.json` and a saved fee history. It replays
-every tape on disk, counts a market lost when its tape is over the cap, it failed in two
-runs or its fee is refused, and not finished while `fetch` would still try it, and
+how often the reading finds a lead, a clear loss or a count above its null, and each
+run's leads, null 95th percentile and smallest p-value. `report` needs `places.json` and a saved fee history. It replays
+every tape on disk, counts a market lost when its tape is over the cap, a failure that
+would repeat came in two runs or its fee is refused, and not finished while `fetch` would
+still try it, and
 refuses frozen places it did not replay. With another sample's `places.json` (the
 confirmation week) a series that file does not place is placed last and counted. It
 prints the reading, the pooled row, the exploratory sensitivities (the block ones re-read
-only the primary read set), the exploratory rows, the maker account, and whether it ran
-at the frozen settings. `confirm` reads the period's leads in the confirmation week's
-report: drawn as the same kind of stratum, read with a lower quantile above zero, at the
-same `places.json`, and Holm over all of the period's leads at 0.025, a lead not read
-there entering with p = 1.
+only the primary read set, and are description only with fewer clusters than the gate's
+20 hours), the exploratory rows (unread strata and categories with point values only,
+marked not readable), the maker account, and whether it ran at the frozen settings.
+`confirm` reads the period's leads in the confirmation week's report: drawn as the same
+kind of stratum, read with a lower quantile above zero, at the same `places.json`, and
+Holm over all of the period's leads at 0.025, a lead not read there entering with p = 1;
+it refuses a confirmation week that is not the one just before the period, as long as it.
 Results, verification status and limits are in
 [the 2026-12-10 research note](research-2026-12-10.md).
 

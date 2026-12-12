@@ -1,6 +1,7 @@
 """Offline checks of experiment 6's all-markets study (synthetic listings, tapes and books, and a fake reader)."""
 
 import contextlib
+import inspect
 from collections import Counter, defaultdict
 import csv
 from datetime import datetime, timezone
@@ -70,7 +71,7 @@ def listing_handler(markets, page=2, fail=()):
     def handler(path, params):
         if path == "/series":
             return {"series": SERIES}
-        assert path == "/markets" and params["status"] == "settled" and params["mve_filter"] == "exclude", (path, params)
+        assert path == "/markets" and params["status"] == "settled" and params["mve_filter"] == "exclude" and params["limit"] == 1000, (path, params)
         if params["min_close_ts"] in fail:
             return FlowError("request kept failing")
         inside = [item for item in markets if params["min_close_ts"] <= datetime.fromisoformat(
@@ -79,6 +80,84 @@ def listing_handler(markets, page=2, fail=()):
         chunk = inside[start:start + page]
         return {"markets": chunk, "cursor": str(start + page) if start + page < len(inside) else ""}
     return handler
+
+
+class FrozenRuleTests(TestCase):
+    """The module's constants, its functions' keyword defaults and the command line's defaults are the frozen rule's (ADR-036)."""
+    RULE = Path(all_markets.__file__).with_name(all_markets.RULE_FILE)
+
+    def test_the_rule_file_is_the_one_adr_036_froze(self):
+        self.assertEqual(all_markets._digest([self.RULE]), "92ed5dcd6e96742a41f84b3deeeef578c80b9594f01b54f3c83c19555a6c81da")
+
+    def test_the_constants_follow_the_rule(self):
+        rule = json.loads(self.RULE.read_text())
+        replayed, cell, reading, booked = rule["replay"], rule["confirmatory_cell"], rule["reading"], rule["places"]
+        self.assertEqual((list(all_markets.THRESHOLDS), all_markets.LOT, all_markets.DELAY, list(round_trips.HORIZONS), list(all_markets.QUEUES),
+                          round_trips.MARK_LAST),
+                         (replayed["thresholds"], replayed["lot"], replayed["delay_seconds"], replayed["horizons_seconds"], replayed["queues"],
+                          replayed["marks"]))
+        self.assertEqual((all_markets.CONFIRM_THRESHOLD, all_markets.LOT, all_markets.FEE_QUANTUM), (cell["threshold"], cell["lot"], cell["fee_rounding"]))
+        self.assertEqual(all_markets.READ_DRAWS, reading["draws"])
+        phrases = [(reading["interval"], "1.25% and 98.75% quantiles"), (reading["lead"], "q = 0.10"), (rule["confirmation"]["rule"], "at 0.025"),
+                   (rule["fees"]["evidence"], "the first 60 drawn events"), (rule["fees"]["rounding"], "$0.0001"), (rule["fees"]["rounding"], "a cent per fill"),
+                   (rule["universe"]["listing"], "limit=1000"), (rule["universe"]["listing"], "chunks of 10,800 seconds"),
+                   (rule["universe"]["kept"], "linear_cent or tapered_deci_cent"), (rule["fetch"]["trades"], "limit 1000")]
+        phrases += [(reading["gate"], phrase) for phrase in ("at least 20 anchored hours", "is at least 10", "at most 25%", "at least 3 hours",
+                                                             "at most 10% of its hits")]
+        phrases += [(booked["books"], phrase) for phrase in ("at least 2 sessions", "at least 3 hours apart", "up to 5 open markets", "then 10 reads",
+                                                             "batches of up to 100", "at least 60 seconds apart", "now + 7 days")]
+        phrases += [(booked["too_few"], phrase) for phrase in ("fewer than 10 rows", "fewer than 3 distinct markets", "fewer than 2 sessions")]
+        for text, phrase in phrases:
+            self.assertIn(phrase, text)
+        self.assertEqual((all_markets.LOW_Q, all_markets.HIGH_Q, all_markets.BH_Q, all_markets.CONFIRM_ALPHA), (0.0125, 0.9875, 0.10, 0.025))
+        self.assertEqual((all_markets.LEAST_READ_HOURS, all_markets.LEAST_KISH, all_markets.MOST_HOUR_SHARE, all_markets.LEAST_LOSING_HOURS,
+                          all_markets.MOST_LOST), (20, 10.0, 0.25, 3, 0.10))
+        self.assertEqual((all_markets.LEAST_SESSIONS, all_markets.SESSION_GAP, all_markets.BOOK_MARKETS, all_markets.BOOK_READS, all_markets.BOOK_GAP,
+                          all_markets.BOOK_WINDOW, all_markets.LEAST_BOOK_ROWS, all_markets.LEAST_BOOK_MARKETS), (2, 3 * 3600, 5, 10, 60.0, 7 * 24 * 3600, 10, 3))
+        self.assertLessEqual(all_markets.BOOK_BATCH, 100)
+        self.assertEqual((all_markets.AUDIT_EVENTS, all_markets.CHUNK, all_markets.GRIDS, all_markets.FEE_QUANTUM, all_markets.STRESS_QUANTUM),
+                         (60, 10_800, ("linear_cent", "tapered_deci_cent"), 0.0001, 0.01))
+
+    def test_the_periods_are_the_rule_weeks_and_the_commands_name_them(self):
+        rule = json.loads(self.RULE.read_text())
+        period, before = rule["period"], rule["confirmation_period"]
+        self.assertEqual((before["last_ts"] + 1, period["last_ts"] - period["first_ts"], before["last_ts"] - before["first_ts"]),
+                         (period["first_ts"], 7 * 24 * 3600 - 1, 7 * 24 * 3600 - 1))
+        for week in (period, before):
+            self.assertIn(f"--first {week['first_ts']} --last {week['last_ts']}", all_markets.__doc__)
+
+    def test_keyword_and_command_line_defaults_are_the_constants(self):
+        def defaults(function):
+            return {name: value.default for name, value in inspect.signature(function).parameters.items() if value.default is not inspect.Parameter.empty}
+        frozen = {"report": {"thresholds": all_markets.THRESHOLDS, "lot": all_markets.LOT, "delay": all_markets.DELAY, "queues": all_markets.QUEUES,
+                             "resamples": all_markets.READ_DRAWS, "marks": round_trips.MARK_LAST, "seed": all_markets.SEED},
+                  "fetch": {"max_pages": all_markets.MAX_PAGES, "audit_events": all_markets.AUDIT_EVENTS},
+                  "books": {"reads": all_markets.BOOK_READS, "gap": all_markets.BOOK_GAP, "per_series": all_markets.BOOK_MARKETS},
+                  "null_check": {"runs": all_markets.NULL_RUNS, "resamples": all_markets.READ_DRAWS, "seed": all_markets.SEED},
+                  "confirm": {"alpha": all_markets.CONFIRM_ALPHA},
+                  "draw": {"min_hours": all_markets.MIN_HOURS, "hits": all_markets.HITS, "context_hits": all_markets.CONTEXT_HITS, "seed": all_markets.SEED,
+                           "skip_frequencies": all_markets.SKIP_FREQUENCIES}}
+        for name, want in frozen.items():
+            got = defaults(getattr(all_markets, name))
+            self.assertEqual({key: got[key] for key in want}, want, name)
+        seen, kept = {}, {}
+        commands = {"report": ["report", "x"], "fetch": ["fetch", "x"], "books": ["books", "x"], "null_check": ["null-check", "x"],
+                    "confirm": ["confirm", "a", "b"], "draw": ["draw", "u", "x"]}
+        for name in commands:
+            kept[name] = getattr(all_markets, name)
+            setattr(all_markets, name, lambda *args, _name=name, **kwargs: seen.setdefault(_name, kwargs) and {})
+        try:
+            for argv in commands.values():
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(argv), 0)
+        finally:
+            for name, function in kept.items():
+                setattr(all_markets, name, function)
+        for name, want in frozen.items():
+            self.assertEqual({key: seen[name][key] for key in want if key in seen[name]},
+                             {key: value for key, value in want.items() if key in seen[name]}, name)
+        self.assertEqual((seen["report"]["workers"], seen["draw"]["only"]), (1, ()))
+        self.assertEqual(set(seen["report"]) - {"progress", "workers"}, {"thresholds", "lot", "delay", "queues", "resamples", "marks"})
 
 
 class ScanTests(TestCase):
@@ -231,6 +310,49 @@ class DrawTests(TestCase):
         with self.assertRaises(TripError):
             draw(self.universe, out, hits=0)
 
+    def test_the_draw_follows_the_rules_sequence(self):
+        markets, series, _ = read_universe(self.universe)
+        anchors = all_markets.anchor_hours(markets, series)
+        by_hour = defaultdict(list)
+        for item in sorted((item for item in markets if item["ticker"].startswith("AAA-E")), key=lambda item: item["ticker"]):
+            by_hour[anchors[item["ticker"]]].append(item)
+        hours = sorted(by_hour)
+        sizes = [fsum(float(item["volume_fp"]) for item in by_hour[hour]) for hour in hours]
+        for seed in range(10):                    # hours of two or three markets of unequal volume: the pick within an hour is weighted
+            out = Path(self.folder.name) / f"sample-{seed}"
+            draw(self.universe, out, min_hours=3, hits=6, context_hits=4, seed=seed)
+            rng = random.Random(f"{seed}:AAA")                             # start, systematic points, then one market per hit by volume
+            step = fsum(sizes) / 6
+            point, running, hits = rng.random() * step, 0.0, []
+            for hour, size in zip(hours, sizes):
+                running += size
+                while len(hits) < 6 and point < running:
+                    hits.append(hour)
+                    point += step
+            chosen = [rng.choices(by_hour[hour], weights=[float(item["volume_fp"]) for item in by_hour[hour]])[0]["ticker"] for hour in hits]
+            self.assertEqual(self.read(out)["strata"]["AAA"]["hit_tickers"], chosen, msg=seed)
+
+    def test_a_series_that_reaches_exactly_the_least_hours_is_its_own_stratum(self):
+        markets = [market(f"CCC-E{hour}-1", f"CCC-E{hour}", FIRST + hour * 3600 + 60, volume="5.00") for hour in range(3)]
+        universe, out = Path(self.folder.name) / "edge", Path(self.folder.name) / "edge-sample"
+        scan(FakeReader(listing_handler(markets, page=50)), universe, FIRST, LAST)
+        draw(universe, out, min_hours=3, hits=6, context_hits=4, seed=0)      # each of 3 equal hours is drawn for sure: 3.0 hours
+        self.assertEqual(all_markets.expected_hours([5.0, 5.0, 5.0], 6), 3.0)
+        self.assertEqual({name: info["kind"] for name, info in self.read(out)["strata"].items()}, {"CCC": "series"})
+
+    def test_bigger_series_are_fetched_first_and_a_left_out_market_still_anchors_its_event(self):
+        markets = [market(f"CCC-E{hour}-1", f"CCC-E{hour}", FIRST + hour * 3600 + 60, volume="5.00") for hour in range(8)]
+        markets += [market(f"DDD-E{hour}-1", f"DDD-E{hour}", FIRST + hour * 3600 + 60, volume="50.00") for hour in range(8)]
+        markets += [market("CCC-E0-Z", "CCC-E0", FIRST + 2 * 3600 + 60, volume="0.00")]        # no volume: left out, yet its close counts
+        universe, out = Path(self.folder.name) / "small", Path(self.folder.name) / "small-sample"
+        scan(FakeReader(listing_handler(markets, page=50)), universe, FIRST, LAST)
+        draw(universe, out, min_hours=3, hits=6, context_hits=4, seed=0)
+        sample = self.read(out)
+        self.assertEqual({name: info["kind"] for name, info in sample["strata"].items()}, {"CCC": "series", "DDD": "series"})
+        self.assertEqual((sample["strata"]["CCC"]["anchored_hours"], sample["strata"]["DDD"]["anchored_hours"]), (7, 8))   # CCC-E0 ends in hour 2
+        ranks = {name: [item["fetch_rank"] for item in sample["markets"] if item["stratum"] == name] for name in ("CCC", "DDD")}
+        self.assertLess(max(ranks["DDD"]), min(ranks["CCC"]))                # the larger series stratum first
+
     def test_the_frozen_defaults_and_the_rule_file_agree(self):
         rule = json.loads(Path(all_markets.__file__).with_name(all_markets.RULE_FILE).read_text())
         self.assertEqual(rule["strata"]["hits"], {"series": all_markets.HITS, "pooled": all_markets.HITS, "context": all_markets.CONTEXT_HITS})
@@ -301,7 +423,7 @@ class FetchTests(TestCase):
                     failures[name] -= 1
                     return FlowError("request kept failing")
                 return {"event": events[name], "markets": []}
-            assert path == "/markets/trades" and "is_block_trade" not in params, (path, params)
+            assert path == "/markets/trades" and "is_block_trade" not in params and params["limit"] == 1000, (path, params)
             tape = tapes[params["ticker"]]
             start = int(params.get("cursor") or 0)
             return {"trades": tape[start:start + 2], "cursor": str(start + 2) if start + 2 < len(tape) else ""}
@@ -391,29 +513,31 @@ class FetchTests(TestCase):
             self.assertEqual([path for path, params in reader.calls if path.startswith("/events/")], ["/events/AAA-E"])
             self.assertEqual((meta["events_read"], meta["tapes_saved"]), (1, 2))
 
-    def test_a_market_that_failed_in_two_runs_is_left_and_a_cut_line_is_mended(self):
-        tapes = {"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")], "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}
+    def test_a_fixed_failure_in_two_runs_is_left_requests_that_kept_failing_are_retried_and_a_cut_line_is_mended(self):
+        tapes = {ticker: [trade(ticker, FIRST, True, 1, 0.5, f"{ticker}-0")] for ticker in ("AAA-1", "AAA-2", "AAA-3")}
         events = {"AAA-E": {"event_ticker": "AAA-E"}}
         answer = self.handler(tapes, events)
+        refusals = {"AAA-2": FlowError(all_markets.RETRYABLE), "AAA-3": FlowError("request refused with status 404")}
 
         def flaky(path, params):
-            return FlowError("request kept failing") if params.get("ticker") == "AAA-2" else answer(path, params)
+            return refusals.get(params.get("ticker")) or answer(path, params)
 
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            self.sample(folder, [self.drawn("AAA-1", "1.00"), self.drawn("AAA-2", "1.00")])
+            self.sample(folder, [self.drawn(ticker, "1.00") for ticker in ("AAA-1", "AAA-2", "AAA-3")])
             meta = fetch(FakeReader(flaky), folder)
-            self.assertEqual((meta["tapes_saved"], meta["markets_left"], meta["markets_still_to_try"]), (1, 0, 1))
+            self.assertEqual((meta["tapes_saved"], meta["markets_left"], meta["markets_still_to_try"]), (1, 0, 2))
+            self.assertEqual(meta["markets_whose_requests_kept_failing"], 1)
             with open(folder / "fetch_log.jsonl", "a") as handle:
-                handle.write('{"ticker": "AAA-2", "stat')                   # a run stopped while writing a line
+                handle.write('{"ticker": "AAA-3", "stat')                   # a run stopped while writing a line
             meta = fetch(FakeReader(flaky), folder)
-            self.assertEqual((meta["failed_this_run"], meta["markets_left"], meta["markets_still_to_try"]), (1, 1, 0))
-            self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-2": "failed twice"})
+            self.assertEqual((meta["failed_this_run"], meta["markets_left"], meta["markets_still_to_try"]), (2, 1, 1))
+            self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-3": "failed twice"})
             reader = FakeReader(flaky)
-            fetch(reader, folder)
-            self.assertFalse([path for path, params in reader.calls if path == "/markets/trades"])
+            fetch(reader, folder)                                           # the refused market is left; the other is asked again
+            self.assertEqual([params["ticker"] for path, params in reader.calls if path == "/markets/trades"], ["AAA-2"])
             lines = (folder / "fetch_log.jsonl").read_text().splitlines()
-            self.assertEqual(sum(line.startswith('{"ticker": "AAA-2", "stat') and not line.endswith("}") for line in lines), 1)
+            self.assertEqual(sum(line.startswith('{"ticker": "AAA-3", "stat') and not line.endswith("}") for line in lines), 1)
             self.assertEqual(len(all_markets._log_entries(folder)), len(lines) - 1)
 
     def test_a_complete_tape_that_ends_at_the_page_cap_is_saved(self):
@@ -541,15 +665,39 @@ class PlaceTests(TestCase):
         self.assertEqual(place_in_queue([depth_row("S", 0.40, 5, 0.41, 7)])[0], TOUCH)        # fewer than 10 at the best price
         self.assertEqual(place_in_queue([depth_row("S", 0.40, 5000, 0.41, 7000)])[0], queue_rule(1000))
         self.assertEqual(place_in_queue([depth_row("S", 0.40, 50, 0.41, 50)], queues=(10.0, 100.0))[0], queue_rule(10))
+        half = [depth_row("S", 0.40, 500, 0.42, 500)] * 2 + [depth_row("S", 0.40, 120, 0.41, 400)] * 2     # exactly half wide: not mostly
+        self.assertEqual(place_in_queue(half)[0], queue_rule(100))
+
+    def test_the_confirmatory_column_is_the_result_at_settlement(self):
+        # A taker sale fills a maker buy of 10 at 50 cents; nothing fills its exit; the market settles yes: 50 cents a contract.
+        cells = replay([Print(0, float(FIRST), "T", False, 10.0, 0.50)], Window("S", FIRST + 60.0, 1.0), (0.01,), lot=100.0, delay=0.25,
+                       queues=all_markets.QUEUES)
+        filled = [cell for (step, rule, _side, band, _left), cell in cells.items() if (step, rule, band) == (0.01, TOUCH, MIDDLE) and cell[1]]
+        self.assertEqual(len(filled), 1)
+        self.assertEqual(len(filled[0]), 15)
+        self.assertEqual((filled[0][all_markets.CONTRACTS], filled[0][all_markets.RESULT_CLOSE], filled[0][all_markets.HELD_CLOSE]), (10.0, 5.0, 5.0))
+        self.assertEqual((all_markets.POINTS["close"], all_markets.FILLED_CLOSE), (all_markets.RESULT_CLOSE, all_markets.RESULT_CLOSE - 1))
 
 
 class BookTests(TestCase):
     """One session: a listing per drawn series chooses its two-sided middle books, then timed batch reads of them."""
 
-    def listed(self, ticker, bid, bid_size, ask, ask_size, day_volume="0", close=None):
+    def listed(self, ticker, bid, bid_size, ask, ask_size, day_volume="0", close=None, volume="5.00"):
         return {"ticker": ticker, "close_time": iso(close if close is not None else FIRST + 7200), "yes_bid_dollars": bid,
                 "yes_bid_size_fp": bid_size, "yes_ask_dollars": ask, "yes_ask_size_fp": ask_size, "volume_24h_fp": day_volume,
-                "volume_fp": "5.00", "status": "initialized" if ticker == "AAA-5" else "active"}
+                "volume_fp": volume, "status": "initialized" if ticker == "AAA-5" else "active"}
+
+    def test_markets_of_equal_day_volume_are_chosen_by_volume_then_ticker(self):
+        listing = [self.listed("AAA-1", "0.4000", "5.00", "0.4100", "5.00", "10", volume="5.00"),
+                   self.listed("AAA-2", "0.4000", "5.00", "0.4100", "5.00", "10", volume="9.00"),
+                   self.listed("AAA-3", "0.4000", "5.00", "0.4100", "5.00", "10", volume="5.00"),
+                   self.listed("AAA-4", "0.4000", "5.00", "0.4100", "5.00", "11", volume="1.00")]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "sample.json").write_text(json.dumps({"markets": [{"series": "AAA"}]}))
+            books(FakeReader(lambda path, params: {"markets": listing}), folder, reads=1, gap=60.0, per_series=3, sleep=lambda seconds: None,
+                  clock=lambda: float(FIRST))
+            self.assertEqual(json.loads((folder / "books_meta.json").read_text())["sessions"][0]["chosen"], {"AAA": ["AAA-4", "AAA-2", "AAA-1"]})
 
     def test_a_session_chooses_middle_books_and_reads_them_in_timed_batches(self):
         listings = {
@@ -686,6 +834,19 @@ class PlacesTests(TestCase):
             self.assertEqual(placed["rows_unreadable"], 1)
             self.assertEqual((placed["series"]["AAA"]["middle_rows"], placed["series"]["AAA"]["sessions"]), (12, 2))
 
+    def test_a_series_with_exactly_ten_middle_rows_from_three_markets_and_two_sessions_has_enough_books(self):
+        day = 1797033600
+        first, second = day + 20 * 3600, day + 25 * 3600
+        row = lambda session, ticker: (session + 5, ticker, "FFF", 900, 0.40, 150, 0.41, 160, "nan", "nan", session)  # noqa: E731
+        for count, enough in ((10, True), (9, False)):
+            with self.subTest(rows=count), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                rows = [row(first if index < 5 else second, f"FFF-{index % 3}") for index in range(count)]
+                self.write(folder, rows, series=("FFF",), finished=(first, second))
+                all_markets.places(folder)
+                placed = json.loads((folder / "places.json").read_text())["series"]["FFF"]
+                self.assertEqual((placed["enough_books"], placed["place"]), (enough, queue_rule(100) if enough else THROUGH))
+
     def test_one_step_back(self):
         self.assertEqual([all_markets.one_step_back(rule) for rule in (TOUCH, queue_rule(10), queue_rule(300), queue_rule(1000), THROUGH)],
                          [queue_rule(10), queue_rule(30), queue_rule(1000), THROUGH, THROUGH])
@@ -768,8 +929,9 @@ class ReportTests(TestCase):
                                  "fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": "1"}}
         (sample / "events.json").write_text(json.dumps(cls.events))
         log = [{"ticker": item["ticker"], "status": "saved"} for item in drawn if item["ticker"] not in cls.UNSAVED + ("AAA-1",)]
-        log.insert(3, {"ticker": "AAA-LOST", "status": "failed", "reason": "request kept failing"})
+        log.insert(3, {"ticker": "AAA-LOST", "status": "failed", "reason": "trade row has an invalid side, size, price or ticker"})
         log.insert(5, {"ticker": "BBB-RETRY", "status": "failed", "reason": "request kept failing"})
+        log.insert(7, {"ticker": "BBB-RETRY", "status": "failed", "reason": "request kept failing"})
         log.insert(9, {"ticker": "AAA-LOST", "status": "failed", "reason": "the prints add up to 3 contracts and the listing to 4"})
         (sample / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in log) + '{"ticker": "cut off')
         (sample / "fee_changes.jsonl").write_text(json.dumps({"at": 1.0, "changes": []}) + "\n" + '{"at": 2.0, "chan')
@@ -806,23 +968,14 @@ class ReportTests(TestCase):
                     total[1] += weight * cell[1]
         return hours
 
-    def joint(self):
-        return all_markets._Joint({item["anchor_hour"] for item in self.replayed()}, 300, "0:joint")
-
     def test_each_stratum_equals_direct_replays_at_its_places_with_fees_and_recomputed_weights(self):
-        joint = self.joint()
         for name in ("AAA", "pool:Sports", "pool:Economics"):
             per_hour = self.direct([item for item in self.replayed() if item["stratum"] == name])
             line = self.result["reading"]["strata"][name]
             self.assertAlmostEqual(line["value"], 100 * sum(top for top, _ in per_hour.values()) / sum(bottom for _, bottom in per_hour.values()),
                                    places=9)
-            if name == "pool:Economics":                       # context: point values only
-                self.assertEqual((line["low"], line["high"], line["p"], line["read"]), (None, None, None, False))
-                continue
-            ratios = sorted(value for value in joint.ratios(sums_of(per_hour)) if value is not None)
-            self.assertAlmostEqual(line["low"], ratios[round(0.0125 * (len(ratios) - 1))], places=9)
-            self.assertAlmostEqual(line["high"], ratios[round(0.9875 * (len(ratios) - 1))], places=9)
-            self.assertAlmostEqual(line["p"], (1 + sum(value <= 0 for value in ratios)) / (len(ratios) + 1))
+            # Nine hours at most: no stratum is read, so each gets its point value only (context or not).
+            self.assertEqual((line["low"], line["high"], line["p"], line["read"]), (None, None, None, False))
         # One step back and fees rounded to the cent are the same reading of other cells.
         for label, which, quantum in (("one_step_back", "back", 0.0001), ("cent_fees", "place", 0.01)):
             per_hour = self.direct([item for item in self.replayed() if item["stratum"] == "pool:Sports"], which=which, quantum=quantum)
@@ -864,7 +1017,10 @@ class ReportTests(TestCase):
         rows = [row for row in self.result["rows"] if row["group"] == "category" and row["name"] == "Sports" and row["threshold"] == 0.02
                 and row["rule"] == TOUCH and row["band"] == MIDDLE]
         self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0]["description_only"])
+        self.assertTrue(rows[0]["description_only"] and rows[0]["not_readable"])
+        self.assertEqual((rows[0]["result_at_settlement"]["low"], rows[0]["result_at_settlement"]["p"]), (None, None))
+        pooled = [row for row in self.result["rows"] if row["group"] == "all" and row["band"] == MIDDLE]
+        self.assertTrue(pooled and all(row["result_at_settlement"]["low"] is not None and "not_readable" not in row for row in pooled))
         sports = self.direct([item for item in self.replayed() if item["category"] == "Sports"], threshold=0.02, rule=TOUCH)
         self.assertAlmostEqual(rows[0]["result_at_settlement"]["value"],
                                100 * sum(top for top, _ in sports.values()) / sum(bottom for _, bottom in sports.values()), places=9)
@@ -887,6 +1043,23 @@ class ReportTests(TestCase):
             (copy / "fee_changes.jsonl").unlink()
             with self.assertRaisesRegex(TripError, "fee history was never saved"):
                 report(copy, resamples=10)
+
+    def test_the_maker_account_rows_recount_with_fees(self):
+        replayed_hits = Counter()
+        for item in self.replayed():
+            replayed_hits[item["stratum"]] += item["hits"]
+        volumes = {"AAA": 1000.0, "pool:Sports": 5000.0, "pool:Economics": 300.0}
+        totals = defaultdict(lambda: [0.0] * len(all_markets.ACCOUNT))
+        for item in self.replayed():
+            rate = 0.0175 if item["series"] == "BBB" or item["event"] == "AAA-E0" else 0.0
+            made = round_trips.maker_account(self.tapes[item["ticker"]], item["settlement"], fee_rate=rate, fee_quantum=0.0001)
+            weight = item["hits"] * volumes[item["stratum"]] / (replayed_hits[item["stratum"]] * item["volume"])
+            totals[item["stratum"]] = [total + weight * made[key] for total, key in zip(totals[item["stratum"]], all_markets.ACCOUNT)]
+        rows = {row["stratum"]: row for row in self.result["maker_account"]}
+        for name, total in totals.items():
+            self.assertAlmostEqual(rows[name]["total_cents_per_contract"], 100 * (total[2] + total[4] - total[5]) / total[0], places=9)
+            self.assertAlmostEqual(rows[name]["fees_cents_per_contract"], 100 * total[5] / total[0], places=9)
+        self.assertGreater(rows["pool:Sports"]["fees_cents_per_contract"], 0.0)
 
     def test_the_settings_the_report_ran_with_are_recorded(self):
         settings = self.result["settings"]
@@ -928,6 +1101,206 @@ class ReportTests(TestCase):
         for label in ("6-hour blocks", "UTC days"):
             line = self.result["sensitivities"][label]
             self.assertEqual((line["strata_read_in_the_primary_reading"], line["strata"], line["low_above_zero_and_bh_rejected"]), (0, {}, []))
+
+
+class ReadPathTests(TestCase):
+    """Strata that pass the gate, read through ``report`` (the frozen read path), against ``read_strata`` on direct replays.
+
+    GAIN (a series stratum) and pool:Mix gain at the touch in 21 of 24 anchored hours and lose in 3. Three of pool:Mix's 30
+    hits are markets of a series whose fee type has no known maker rate (lost, 10%: still read), four of pool:Over's are
+    (13%: not read). pool:Ctx is context: never read. Six markets of each stratum are drawn twice. Volumes differ, so that
+    two workers replay the markets in another order than one does.
+    """
+    SERIES = [{"ticker": name, "category": category, "frequency": "daily", "fee_type": kind, "fee_multiplier": 1}
+              for name, category, kind in (("GAIN", "Sports", "quadratic"), ("MIX", "Mix", "quadratic"), ("BAD", "Mix", "made_up_type"),
+                                           ("OVR", "Over", "quadratic"), ("OBAD", "Over", "made_up_type"), ("CTX", "Ctx", "quadratic"))]
+    PLAN = {"GAIN": ("series", ["GAIN"], "GAIN", None, 0), "pool:Mix": ("pooled", ["BAD", "MIX"], "MIX", "BAD", 3),
+            "pool:Over": ("pooled", ["OBAD", "OVR"], "OVR", "OBAD", 4), "pool:Ctx": ("context", ["CTX"], "CTX", None, 0)}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        root = Path(cls.folder.name)
+        universe, sample = root / "universe", root / "sample"
+        universe.mkdir()
+        (universe / "series.json").write_text(json.dumps({"series": cls.SERIES}))
+        cls.tapes, drawn, volume = {}, [], 2400.0
+        for stratum, (kind, members, good, bad, refused) in cls.PLAN.items():
+            for hour in range(24):
+                name = bad if hour >= 24 - refused else good
+                ticker, close = f"{name}-{stratum.replace(':', '')}-{hour}", FIRST + hour * HOUR + 1800
+                # Taker sales at 50 and buys at 51 fill makers at the touch; 21 prints end on a maker buy that settles yes (a gain),
+                # 20 on a maker sale (a loss).
+                tape = [Print(0, close - 1500 + 30 * number, ticker, number % 2 == 1, 10.0, 0.51 if number % 2 else 0.50)
+                        for number in range(21 if hour >= 3 else 20)]
+                cls.tapes[ticker] = tape
+                write_tape(sample, ticker, tape, close)
+                drawn.append({"ticker": ticker, "event": f"{name}-E{hour}", "series": name, "category": None, "stratum": stratum, "kind": kind,
+                              "anchor_hour": FIRST // HOUR + hour, "hits": 1, "stratum_hits": 30, "stratum_volume": volume, "volume": 100.0 + hour,
+                              "volume_fp": f"{100.0 + hour:.2f}", "open_time": iso(close - 3000), "close_ts": float(close), "close_time": iso(close),
+                              "result": "yes", "settlement": 1.0, "price_level_structure": "linear_cent"})
+            twice = [item for item in drawn if item["stratum"] == stratum and item["series"] == good][:6]
+            for item in twice:
+                item["hits"] = 2
+            for item in drawn:
+                if item["stratum"] == stratum:
+                    item["weight"] = item["hits"] * volume / (30 * item["volume"])
+        for number, item in enumerate(drawn):
+            item["fetch_rank"] = number
+        strata = {name: {"kind": kind, "category": None, "series": members, "markets": 24, "volume": volume, "anchored_hours": 24,
+                         "expected_hours": 24.0, "hits": 30} for name, (kind, members, _, _, _) in cls.PLAN.items()}
+        (sample / "sample.json").write_text(json.dumps({
+            "universe": str(universe), "first_ts": FIRST, "last_ts": LAST, "draw": {}, "listed": 1, "kept": 1, "left_out": {},
+            "rule": {"file": "x", "sha256": None}, "listing_sha256": "y", "strata": strata, "series": {}, "markets": drawn}))
+        (sample / "fetch_log.jsonl").write_text("".join(json.dumps({"ticker": item["ticker"], "status": "saved"}) + "\n" for item in drawn))
+        (sample / "fee_changes.jsonl").write_text(json.dumps({"at": 1.0, "changes": []}) + "\n")
+        (sample / "places.json").write_text(json.dumps({"series": {item["ticker"]: {"place": TOUCH, "back": queue_rule(10)} for item in cls.SERIES}}))
+        cls.drawn, cls.strata = drawn, strata
+        cls.one = report(sample, resamples=400, workers=1)
+        cls.two = report(sample, resamples=400, workers=2)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def direct_sums(self):
+        used = [item for item in self.drawn if item["series"] not in ("BAD", "OBAD")]
+        replayed_hits = Counter()
+        for item in used:
+            replayed_hits[item["stratum"]] += item["hits"]
+        sums = defaultdict(dict)
+        for item in used:
+            cells = replay(self.tapes[item["ticker"]], Window(item["series"], item["close_ts"], item["settlement"]), (0.01, 0.02, 0.05),
+                           lot=100.0, delay=0.25, queues=all_markets.QUEUES, fee_rate=0.0, fee_quantum=0.0001)
+            weight = item["hits"] * 2400.0 / (replayed_hits[item["stratum"]] * item["volume"])
+            total = sums[item["stratum"]].setdefault(item["anchor_hour"], [0.0, 0.0])
+            for (step, rule, _side, band, _left), cell in cells.items():         # both maker sides, every time left
+                if (step, rule, band) == (0.01, TOUCH, MIDDLE):
+                    total[0] += weight * cell[all_markets.RESULT_CLOSE]
+                    total[1] += weight * cell[all_markets.CONTRACTS]
+        return {name: {hour: tuple(value) for hour, value in table.items()} for name, table in sums.items()}, used
+
+    def test_one_worker_and_two_give_the_same_report(self):
+        self.assertEqual(json.dumps(self.one, sort_keys=True), json.dumps(self.two, sort_keys=True))
+
+    def test_the_reading_equals_read_strata_on_direct_replays(self):
+        sums, used = self.direct_sums()
+        joint = all_markets._Joint({item["anchor_hour"] for item in used}, 400, "0:joint")
+        kinds = {name: info["kind"] for name, info in self.strata.items()}
+        want = all_markets.read_strata(sums, kinds, {"GAIN": 0.0, "pool:Mix": 3 / 30, "pool:Over": 4 / 30, "pool:Ctx": 0.0},
+                                       dict.fromkeys(kinds, True), joint)
+        got = self.one["reading"]
+        self.assertEqual({name: line["read"] for name, line in got["strata"].items()},
+                         {"GAIN": True, "pool:Mix": True, "pool:Over": False, "pool:Ctx": False})
+        self.assertEqual((got["leads"], want["leads"], got["read"]), (["GAIN", "pool:Mix"], ["GAIN", "pool:Mix"], 2))
+        self.assertEqual(got["count"], want["count"])
+        self.assertEqual(got["count"]["observed"], 2)
+        for name in ("GAIN", "pool:Mix"):
+            for key in ("value", "low", "high", "p", "low_without_best", "low_with_worst_twice"):
+                self.assertAlmostEqual(got["strata"][name][key], want["strata"][name][key], places=9, msg=(name, key))
+            self.assertEqual((got["strata"][name]["bh_rejected"], got["strata"][name]["clear_loss"]), (True, False))
+            self.assertEqual(got["strata"][name]["gate"]["losing_hours"], 3)
+        self.assertEqual(got["strata"]["pool:Mix"]["gate"]["lost_share"], 0.1)
+        self.assertEqual((got["strata"]["pool:Ctx"]["kind"], got["strata"]["pool:Ctx"]["low"]), ("context", None))
+        ratios = sorted(value for value in joint.ratios(sums["GAIN"]) if value is not None)       # the interval, recomputed
+        self.assertAlmostEqual(got["strata"]["GAIN"]["low"], ratios[round(0.0125 * (len(ratios) - 1))], places=9)
+        self.assertAlmostEqual(got["strata"]["GAIN"]["high"], ratios[round(0.9875 * (len(ratios) - 1))], places=9)
+        self.assertAlmostEqual(got["strata"]["GAIN"]["p"], (1 + sum(value <= 0 for value in ratios)) / (len(ratios) + 1))
+        self.assertEqual((got["strata"]["pool:Over"]["low"], got["strata"]["pool:Over"]["p"]), (None, None))     # unread: point value only
+        self.assertIsNotNone(got["strata"]["pool:Over"]["value"])
+        rows = {row["name"]: row for row in self.one["rows"] if row["group"] == "stratum" and (row["threshold"], row["rule"], row["band"]) == (0.01, TOUCH, MIDDLE)}
+        self.assertEqual((rows["GAIN"]["result_at_settlement"]["low"], "not_readable" in rows["GAIN"]), (got["strata"]["GAIN"]["low"], False))
+        self.assertTrue(rows["pool:Over"]["not_readable"] and rows["pool:Over"]["result_at_settlement"]["low"] is None)
+        values = [got["strata"][name]["value"] for name in ("GAIN", "pool:Mix")]
+        self.assertAlmostEqual(self.one["pooled"]["equal_weight_over_read_strata"]["value"], fsum(values) / 2, places=12)
+        self.assertEqual(self.one["pooled"]["equal_weight_over_read_strata"]["strata"], 2)
+
+    def test_block_sensitivities_pooled_figures_rows_and_accounts_recount(self):
+        sums, used = self.direct_sums()
+        hours = {item["anchor_hour"] for item in used}
+        for label, size in all_markets.BLOCKS.items():
+            joint = all_markets._Joint({hour // size for hour in hours}, 400, f"0:{label}")
+            for name in ("GAIN", "pool:Mix"):
+                blocked = defaultdict(lambda: [0.0, 0.0])
+                for hour, (top, bottom) in sums[name].items():
+                    blocked[hour // size][0] += top
+                    blocked[hour // size][1] += bottom
+                want = all_markets._interval({key: tuple(value) for key, value in blocked.items()}, joint)[0]
+                got = self.one["sensitivities"][label]["strata"][name]
+                for key in ("value", "low", "high", "p", "draws_without_entries"):
+                    self.assertAlmostEqual(got[key], want[key], places=9, msg=(label, name, key))
+        bottoms = {name: fsum(bottom for _, bottom in table.values()) for name, table in sums.items()}
+        by_hour = defaultdict(float)
+        for table in sums.values():
+            for hour, (_, bottom) in table.items():
+                by_hour[hour] += bottom
+        pooled = self.one["pooled"]
+        self.assertEqual(pooled["largest_stratum"], max(bottoms, key=bottoms.get))
+        self.assertAlmostEqual(pooled["largest_stratum_share"], max(bottoms.values()) / fsum(bottoms.values()), places=12)
+        self.assertAlmostEqual(pooled["kish_hours"], fsum(by_hour.values()) ** 2 / fsum(value * value for value in by_hour.values()), places=9)
+        replayed_hits = Counter()
+        for item in used:
+            replayed_hits[item["stratum"]] += item["hits"]
+        totals, account = [0.0] * 15, [0.0] * len(all_markets.ACCOUNT)
+        for item in (item for item in used if item["stratum"] == "GAIN"):
+            weight = item["hits"] * 2400.0 / (replayed_hits["GAIN"] * item["volume"])
+            cells = replay(self.tapes[item["ticker"]], Window(item["series"], item["close_ts"], 1.0), (0.01, 0.02, 0.05), lot=100.0, delay=0.25,
+                           queues=all_markets.QUEUES, fee_quantum=0.0001)
+            for (step, rule, _side, band, _left), cell in cells.items():
+                if (step, rule, band) == (0.01, TOUCH, MIDDLE):
+                    totals = [total + weight * value for total, value in zip(totals, cell)]
+            made = round_trips.maker_account(self.tapes[item["ticker"]], 1.0, fee_rate=0.0, fee_quantum=0.0001)
+            account = [total + weight * made[key] for total, key in zip(account, all_markets.ACCOUNT)]
+        row = next(row for row in self.one["rows"] if (row["group"], row["name"], row["threshold"], row["rule"], row["band"]) == ("stratum", "GAIN", 0.01, TOUCH, MIDDLE))
+        self.assertAlmostEqual(row["completed_share_at_settlement"], totals[all_markets.FILLED_CLOSE] / totals[all_markets.CONTRACTS], places=12)
+        self.assertAlmostEqual(row["change_from_hold_at_settlement_cents"],
+                               100 * (totals[all_markets.RESULT_CLOSE] - totals[all_markets.HELD_CLOSE]) / totals[all_markets.CONTRACTS], places=9)
+        made = next(line for line in self.one["maker_account"] if line["stratum"] == "GAIN")
+        self.assertAlmostEqual(made["total_cents_per_contract"], 100 * (account[2] + account[4] - account[5]) / account[0], places=9)
+        self.assertAlmostEqual(made["paired_share_of_contracts"], 2 * account[1] / account[0], places=12)
+
+    def test_fee_rows_say_whether_markets_pay_a_maker_fee(self):
+        names = {row["name"] for row in self.one["rows"] if row["group"] == "fee"}
+        self.assertEqual(names, {"no maker fee"})                                  # quadratic series pay no maker fee
+        fee = next(row for row in self.one["rows"] if (row["group"], row["threshold"], row["rule"], row["band"]) == ("fee", 0.01, TOUCH, MIDDLE))
+        every = next(row for row in self.one["rows"] if (row["group"], row["threshold"], row["rule"], row["band"]) == ("all", 0.01, TOUCH, MIDDLE))
+        self.assertAlmostEqual(fee["weighted_contracts"], every["weighted_contracts"], places=9)
+
+    def test_prints_after_the_close_are_counted(self):
+        close = FIRST + 1800
+        tape = [Print(0, close - 60, "AAA-1", True, 10.0, 0.51), Print(0, close, "AAA-1", False, 10.0, 0.50),
+                Print(0, close + 5, "AAA-1", False, 10.0, 0.50), Print(0, close + 9, "AAA-1", True, 10.0, 0.51)]
+        with tempfile.TemporaryDirectory() as name:
+            write_tape(Path(name), "AAA-1", tape, close)
+            result = all_markets._market_sums((tape_path(Path(name), "AAA-1"), "AAA", float(close), 1.0, 0.0, (0.0001,), (0.01,), 100.0, 0.25,
+                                               all_markets.QUEUES, round_trips.MARK_LAST))
+        self.assertEqual((result["prints"], result["after_close"]), (4, 2))         # a print at the close is not after it
+
+    def test_blocks_with_fewer_clusters_than_the_gates_hours_are_description_only(self):
+        hours = {item["anchor_hour"] for item in self.drawn}                  # 24 anchored hours, all replayed
+        for label, size in all_markets.BLOCKS.items():
+            line = self.one["sensitivities"][label]
+            self.assertEqual((line["clusters"], line["descriptive_only"]), (len({hour // size for hour in hours}), True))
+        original = all_markets.BLOCKS
+        all_markets.BLOCKS = {"hours": 1, "hour pairs": 2}
+        try:
+            result = report(Path(self.folder.name) / "sample", resamples=60, workers=1)
+        finally:
+            all_markets.BLOCKS = original
+        hourly, pairs = result["sensitivities"]["hours"], result["sensitivities"]["hour pairs"]
+        self.assertEqual((hourly["clusters"], hourly["descriptive_only"]), (24, False))          # 24 >= the gate's 20 hours
+        self.assertEqual((pairs["clusters"], pairs["descriptive_only"]), (len({hour // 2 for hour in hours}), True))
+        self.assertEqual(sorted(hourly["strata"]), ["GAIN", "pool:Mix"])
+
+    def test_refused_fees_are_lost_and_the_sensitivities_keep_the_primary_read_set(self):
+        markets = self.one["markets"]
+        self.assertEqual((markets["replayed"], markets["lost"]), (89, 7))
+        self.assertEqual(markets["lost_by_reason"], {"fee type 'made_up_type' has no known maker rate": 7})
+        for label in all_markets.BLOCKS:
+            line = self.one["sensitivities"][label]
+            self.assertEqual((line["strata_read_in_the_primary_reading"], sorted(line["strata"])), (2, ["GAIN", "pool:Mix"]))
+        self.assertEqual(self.one["sensitivities"]["one_step_back"]["would_pass_lead_tests"],
+                         sorted(name for name, line in self.one["sensitivities"]["one_step_back"]["strata"].items() if line["would_lead"]))
 
 
 class ReadingTests(TestCase):
@@ -1044,6 +1417,59 @@ class ReadingTests(TestCase):
         self.assertEqual((renamed["would_pass_lead_tests"], renamed["exploratory"]), (primary.get("leads", ["GOOD"]), True))
         self.assertNotIn("leads", renamed)
 
+    def test_the_gate_at_its_boundaries(self):
+        def table(weights, losing=3):
+            return {hour: ((-1.0 if hour < losing else 1.0) * weight, weight) for hour, weight in enumerate(weights)}
+
+        def read(sums, lost=0.0, complete=True):
+            return all_markets._gate(sums, lost, complete)[0]
+        self.assertTrue(read(table([1.0] * 20)))
+        self.assertFalse(read(table([1.0] * 19)))                          # 19 hours with entries
+        self.assertTrue(read(table([1.0] * 20), lost=3 / 30))              # 3 of 30 hits lost: 10%
+        self.assertFalse(read(table([1.0] * 20), lost=4 / 30))
+        self.assertTrue(read(table([6.0, 6.0] + [1.0] * 18)))              # Kish exactly 30 ** 2 / 90 = 10
+        self.assertFalse(read(table([7.0, 7.0] + [1.0] * 18)))             # Kish 32 ** 2 / 116, below 10
+        self.assertTrue(read(table([10.0] + [1.0] * 30)))                  # the largest hour exactly a quarter
+        self.assertFalse(read(table([10.5] + [1.0] * 30)))
+        self.assertFalse(read(table([1.0] * 20, losing=2)))                # two losing hours
+        self.assertFalse(read(table([1.0] * 20), complete=False))         # a stratum the fetch has not finished
+        self.assertEqual(all_markets._gate(table([6.0, 6.0] + [1.0] * 18), 0.0, True)[1]["kish_hours"], 10.0)
+
+    def test_the_robustness_bounds_drop_the_best_hour_and_double_the_worst(self):
+        sums = {hour: (float(hour - 3), 1.0 + hour % 2) for hour in range(24)}
+        sums[30] = (23.0, 2.0)                                             # the best hour, a tie for the largest result with hour 31
+        sums[31] = (23.0, 1.0)
+        joint = all_markets._Joint(sums, 200, "robust")
+        got = all_markets._robust(sums, joint)
+        self.assertEqual((got["best_hour"], got["worst_hour"]), (30, 0))
+        without = {hour: value for hour, value in sums.items() if hour != 30}
+        twice = {hour: ((2 * value[0], 2 * value[1]) if hour == 0 else value) for hour, value in sums.items()}
+        self.assertEqual(got["low_without_best"], all_markets._interval(without, joint)[0]["low"])
+        self.assertEqual(got["low_with_worst_twice"], all_markets._interval(twice, joint)[0]["low"])
+
+    def test_the_best_hour_is_the_largest_weighted_result_not_the_largest_ratio(self):
+        sums = {hour: (1.0, 100.0) for hour in range(20)}
+        sums[50] = (50.0, 1000.0)                                          # the largest result, on a thin margin
+        sums[51] = (20.0, 10.0)                                            # the largest ratio
+        got = all_markets._robust(sums, all_markets._Joint(sums, 50, "ratio"))
+        self.assertEqual((got["best_hour"], got["worst_hour"]), (50, 0))
+
+    def test_the_count_null_by_brute_force(self):
+        joint = all_markets._Joint(range(30), 300, "count")
+        rng = random.Random(9)
+        read = {}
+        for name in ("A", "B", "C"):
+            sums = {hour: (rng.gauss(0.3, 1.0), 1.0 + rng.random()) for hour in range(30)}
+            interval, draws = all_markets._interval(sums, joint)
+            read[name] = (interval["value"], draws, interval["low"])
+        got = all_markets._count_null(read)
+        edges = {name: -sorted(draw - value for draw in draws)[round(0.0125 * 299)] for name, (value, draws, _) in read.items()}
+        null = sorted(sum(read[name][1][index] - read[name][0] > edges[name] for name in read) for index in range(300))
+        self.assertEqual(got["observed"], sum(low > 0 for _, _, low in read.values()))
+        self.assertEqual(got["null_95th"], null[round(0.95 * 299)])
+        self.assertAlmostEqual(got["null_mean"], fsum(null) / 300)
+        self.assertEqual(got["share_of_null_at_or_above_observed"], sum(value >= got["observed"] for value in null) / 300)
+
     def test_counted_sessions_are_on_later_utc_days_and_three_hours_apart(self):
         day = 20 * 86_400
         sessions = [day + 3_600, day + 5 * 3_600, day + 86_400 + 1_800, day + 86_400 + 2 * 3_600, day + 3 * 86_400 - 1_800,
@@ -1104,10 +1530,11 @@ class NullCheckTests(TestCase):
         (folder / "sample.json").write_text(json.dumps({"strata": self.STRATA, "markets": self.MARKETS}))
 
     def test_each_run_lays_weighted_results_of_mean_zero_on_the_sample(self):
-        seen, original = [], all_markets.read_strata
+        seen, calls, original = [], [], all_markets.read_strata
 
         def spy(sums, *rest):
             seen.append(sums)
+            calls.append(rest)
             return original(sums, *rest)
 
         with tempfile.TemporaryDirectory() as name:
@@ -1127,6 +1554,52 @@ class NullCheckTests(TestCase):
             want[item["stratum"]][item["anchor_hour"]][1] += item["weight"] * contracts
         self.assertEqual(len(seen), 2)                                       # one run of each shape
         self.assertEqual(seen[0], {name: {hour: tuple(value) for hour, value in table.items()} for name, table in want.items()})
+        for kinds, lost, complete, joint in calls:                          # the sample's strata, none lost, all complete
+            self.assertEqual(kinds, {"S1": "series", "S2": "series", "C": "context"})
+            self.assertEqual((lost, complete), ({}, {"S1": True, "S2": True, "C": True}))
+            self.assertEqual(joint.order, sorted({item["anchor_hour"] for item in self.MARKETS}))
+        rng = random.Random("0:null:rare loss:0")                          # the rare-loss shape: +0.5 cents 95% of the time, -9.5 otherwise
+        shock = {hour: 0.005 if rng.random() < 0.95 else -0.095 for hour in sorted({item["anchor_hour"] for item in self.MARKETS})}
+        rare = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+        for item in self.MARKETS:
+            contracts = item["volume"] * rng.lognormvariate(0.0, 1.0) * 0.3
+            result = contracts * (shock[item["anchor_hour"]] + rng.gauss(0.0, 0.02))
+            rare[item["stratum"]][item["anchor_hour"]][0] += item["weight"] * result
+            rare[item["stratum"]][item["anchor_hour"]][1] += item["weight"] * contracts
+        self.assertEqual(seen[1], {name: {hour: tuple(value) for hour, value in table.items()} for name, table in rare.items()})
+        self.assertAlmostEqual(0.95 * 0.005 + 0.05 * -0.095, 0.0, places=15)
+
+    def test_clear_losses_null_shares_and_null_95ths_are_counted_per_run(self):
+        def reading(read, observed, null_95th, share, losses):
+            lines = {name: {"read": name in read, "p": 0.3 if name in read else None} for name in ("S1", "S2", "C")}
+            count = {"observed": observed, "strata": len(read)}
+            if read:
+                count.update(null_mean=0.1, null_95th=null_95th, share_of_null_at_or_above_observed=share)
+            return {"strata": lines, "count": count, "read": len(read), "leads": [], "clear_losses": losses}
+
+        readings = iter([reading(["S1", "S2"], 1, 1.0, 0.05, ["S1", "S2"]), reading([], 0, None, None, []),         # normal, runs 0 and 1
+                         reading(["S1", "S2", "C"], 2, 1.0, 0.06, ["S1"]), reading(["S2"], 0, 0.0, 1.0, [])])         # rare loss
+        original = all_markets.read_strata
+        all_markets.read_strata = lambda *arguments: next(readings)
+        try:
+            with tempfile.TemporaryDirectory() as name:
+                self.write(Path(name))
+                shapes = all_markets.null_check(Path(name), runs=2, resamples=10)["shapes"]
+        finally:
+            all_markets.read_strata = original
+        normal, rare = shapes["normal"], shapes["rare loss"]
+        self.assertEqual((normal["share_of_runs_with_a_clear_loss"], normal["mean_clear_losses"]), (0.5, 1.0))
+        self.assertEqual(normal["share_of_read_strata_with_upper_quantile_below_zero"], 1.0)        # 2 of the 2 strata read
+        self.assertEqual(normal["share_of_runs_with_null_share_at_or_below_5_percent"], 0.5)         # exactly 0.05 counts
+        self.assertEqual((normal["null_95th_by_run"], normal["mean_null_95th"]), ([1.0, None], 1.0))
+        self.assertEqual((normal["share_of_runs_with_count_above_null_95th"],
+                          normal["share_of_runs_with_count_at_or_above_null_95th_and_above_zero"]), (0.0, 0.5))
+        self.assertEqual((rare["share_of_runs_with_a_clear_loss"], rare["mean_clear_losses"]), (0.5, 0.5))
+        self.assertEqual(rare["share_of_read_strata_with_upper_quantile_below_zero"], 0.25)          # 1 of the 4 strata read
+        self.assertEqual(rare["share_of_runs_with_null_share_at_or_below_5_percent"], 0.0)
+        self.assertEqual((rare["null_95th_by_run"], rare["mean_null_95th"]), ([1.0, 0.0], 0.5))
+        self.assertEqual((rare["share_of_runs_with_count_above_null_95th"],
+                          rare["share_of_runs_with_count_at_or_above_null_95th_and_above_zero"]), (0.5, 0.5))
 
     def test_the_reading_runs_on_synthetic_results_with_no_edge(self):
         with tempfile.TemporaryDirectory() as name:
@@ -1146,13 +1619,30 @@ class NullCheckTests(TestCase):
             self.assertEqual(shape["runs"], 4)
             self.assertTrue(0.0 <= shape["share_of_runs_with_a_lead"] <= 1.0)
             self.assertLessEqual(shape["mean_strata_read"], 2.0)
+        # The fixture's runs read strata (a null check that read none would show no lead by construction).
+        self.assertEqual((result["shapes"]["normal"]["mean_strata_read"], result["shapes"]["rare loss"]["mean_strata_read"]), (1.0, 0.5))
+
+
+class ConfirmWeekTests(TestCase):
+    def test_the_confirmation_week_must_be_the_one_before_the_period(self):
+        base = {"sample_sha256": "a", "places_sha256": "p", "reading": {"leads": [], "strata": {}}}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for label, before in (("gap", (0, 8)), ("short", (1, 9)), ("after", (20, 29))):
+                with self.subTest(label=label):
+                    (folder / "p.json").write_text(json.dumps({**base, "sample": {"first_ts": 10, "last_ts": 19}}))
+                    (folder / "c.json").write_text(json.dumps({**base, "sample": {"first_ts": before[0], "last_ts": before[1]}}))
+                    with self.assertRaisesRegex(TripError, "not the one before the period"):
+                        all_markets.confirm(folder / "p.json", folder / "c.json")
+            (folder / "c.json").write_text(json.dumps({**base, "sample": {"first_ts": 0, "last_ts": 9}}))
+            self.assertEqual(all_markets.confirm(folder / "p.json", folder / "c.json")["confirmed"], [])
 
 
 class ConfirmTests(TestCase):
     """The confirmation reads the period's leads in the preceding week with Holm at 0.025 (the frozen rule)."""
 
     def reports(self, folder, there):
-        period = {"sample": {"first_ts": 10, "last_ts": 20}, "sample_sha256": "a", "places_sha256": "p",
+        period = {"sample": {"first_ts": 10, "last_ts": 19}, "sample_sha256": "a", "places_sha256": "p",
                   "reading": {"leads": ["S1", "S2", "POOL"], "strata": {"S1": {"kind": "series"}, "S2": {"kind": "series"},
                                                                        "POOL": {"kind": "pooled"}}}}
         confirmation = {"sample": {"first_ts": 0, "last_ts": 9}, "sample_sha256": "b", "places_sha256": "p", "reading": {"strata": there}}
@@ -1170,7 +1660,7 @@ class ConfirmTests(TestCase):
         self.assertEqual((lines["POOL"]["drawn_there_as_its_own_stratum"], lines["POOL"]["p_there"]), (False, 1.0))
         self.assertEqual(result["confirmed"], ["S1"])               # 0.004 <= 0.025 / 3; then 0.013 > 0.025 / 2 stops the steps
         self.assertFalse(lines["S2"]["holm_rejected"])
-        self.assertEqual(result["period"], [10, 20])
+        self.assertEqual(result["period"], [10, 19])
 
     def test_a_lead_needs_a_lower_quantile_above_zero_there_and_the_same_places(self):
         there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": -0.1, "p": 0.001},
