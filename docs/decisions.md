@@ -992,3 +992,70 @@ An ambiguous numeric alias alone leaves distinct canonical conditions usable.
 Impossible calendar dates in audited slots reject that market locally.
 Synthetic tests cover both directions and reversed input order. Live game
 coverage has not been remeasured after these changes.
+
+## ADR-046 — Replay complementary game books at shared decision times
+
+Accepted 2026-12-12 before paired collection. Among the audited NBA, NHL and NFL
+families on one public page of 1,000 prints, select KXNHLGAME-26DEC12PITTB
+(59 PIT and 53 TB prints). Its public rules and two-market structure were
+checked before this plan. Record 90 rounds two seconds apart with public fee
+metadata. Freeze two-second orders at the later recorded frame time. Rebuild
+queues each round, use no prints past the next common cutoff and skip gaps.
+Use one-contract bids with $100, a gross cap of 80 contracts and at most four
+contracts of net event exposure, including all simultaneous same-direction fills.
+
+Compare best-price joining, separate book inventory, shared inventory on both
+routes, shared offers only, and the shorter queue at the best shared quote
+per economic outcome. Use the mean of the complementary midpoints, 0.5-cent
+half spread, 0.25-cent skew per unit, minimum 0.25-cent edge after estimated
+maker fee, whole cents and no crossing. Compare strict queues with 250 ms
+latency, price-level queues, one-second latency with double queue, and a fee
+stress adding 0.0175 to the effective maker rate. Report exposure, fees, fills
+and both ordinary winner payouts. No assumptions about cancellation settlement.
+This is one activity-selected pilot, with no automatic parameter changes.
+
+Amendment before running any simulated fills. The first collection reached 84
+successful rounds on both books, then three public read failures on each.
+The strict reader refused the incomplete collection. Preserve it and permit
+an explicitly requested diagnostic replay on the common recorded rounds,
+including errors and reporting missing rounds. No mark is carried through a
+missing final book. Attempt a separate 90-round collection under the same
+settings. Keep the two reports separate. Add a 10–15 second after-fee midpoint
+markout diagnostic to inspect movement after fills.
+
+## ADR-047 — Test a pause on additional event exposure
+
+Accepted 2026-12-12 after the first partial replay, while recording the repeat
+and before inspecting its books or replaying it. Independent and shared skew
+each filled 54 contracts and finished four contracts net short Pittsburgh
+in the base case. First comparison only. Test two exploratory controls at
+two contracts of event exposure, half the existing cap. At a decision with
+absolute exposure at or above two, stop new risk until flat. Share a single
+reducing quantity across both books. Keep normal shared quotes in one version,
+join the best passive price when reducing in the other. Both resume the original
+shared policy when flat. Reserve and charge fees as before. A burst can reach
+the original four-contract cap before the next decision. Compare absolute
+exposure integrated over time, peak and final risk, fills and both ordinary
+settlement values under every stress. Lower activity alone is no evidence
+of an edge. No demo change.
+
+Result on 2026-12-12. The pause reduced absolute contract-seconds in all
+eight comparisons against shared skew, but the base reduction fell from
+about 65% in the partial recording to 5% in the complete one. Joining
+throughout did better per contract on the repeat. Keep both controls
+exploratory. Revisit with independent games and explicit late-game coverage.
+
+## ADR-048 — Score finalized games separately from quote replay
+
+Accepted 2026-12-12 after examining both replays and retrieving the public
+Pittsburgh result. Keep the finalized event outside every quote decision.
+A separate offline scorer requires a matching audited game, one final winner
+and the corresponding $1 and $0 payouts. Reject fills at or after the
+earlier close and reconcile cash, fees, exposure and both payouts from
+the ledger. Retain the collection quality flags. Report the hypothetical
+uniform credit per filled contract needed to cover any loss. Attribute
+no incentive income. Exceptional settlements require their own payout model.
+
+All 56 cases lost after fees on this one game. Both base recordings showed
+losses before fees in every mode. No strategy promotion. See the
+[paired study](event-replay.md) for timing discrepancies and results.

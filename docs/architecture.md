@@ -250,7 +250,8 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
 cannot place orders. Each file runs on the standard library alone. The capture and
 comparison scripts of experiment 5 (ADR-035), the reference-forecast bridge,
-evaluator and volatility study also import the local package for research formats.
+evaluator, volatility study and paired game scripts also import the local package
+for research formats.
 
 | File | Purpose |
 | --- | --- |
@@ -260,6 +261,9 @@ evaluator and volatility study also import the local package for research format
 | `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
 | `window_evaluate.py` | Scores one forecast per labelled market at a fixed horizon, compares paired makers with matching lifetimes, retains failed windows, and archives study/package source |
 | `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that rejects ambiguous aliases, repeated market IDs, shared outcome tokens and failed structural or rule checks |
+| `event_capture.py` | Validates one game against the matcher reference and records public event metadata, fee records and both books in one round-robin collection |
+| `event_replay.py` | Replays the common time intervals with separate queues and joint funding and exposure limits. Saves seven policies under four stresses with source, orders, fills, markouts and both winner scenarios |
+| `event_score.py` | Reconciles frozen ledgers against a separate finalized event response and calculates net return and break-even credit per filled contract |
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
 | `quote_routes.py` | Synthetic comparison of shared inventory, keeping bids and taker rerouting with a common edge floor and flat cost stresses (ADR-044) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
@@ -269,6 +273,13 @@ evaluator and volatility study also import the local package for research format
 | `stats_gauge.py` | Recomputes daily metrics and separates lifetime rebates, bonuses and incentives per reported contract. Repeat `--venue` to select venues (ADR-040) |
 | `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
 | `exit_compare.py` | Runs `backtest_maker` on those captures with and without the exit floor under both queue models, sets the results against settlement, and saves the same markets' complete tapes for `round_trips.py report` (ADR-035) |
+
+The [paired game workflow](event-replay.md) uses the existing capture schema.
+Its study-specific JSON files are local to a recording or replay directory.
+Each book keeps its own trade window. Both must be usable to quote. An
+incomplete collection requires explicit diagnostic mode and retains a failing
+exit status through scoring. The outcome file is read only after simulation
+by a separate command. See ADR-046 through ADR-048.
 
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly

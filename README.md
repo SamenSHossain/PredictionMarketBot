@@ -35,6 +35,11 @@ depth-limited exit values. Runs save their source code and settings for replay.
 The extended public-data test recorded 1,200 observations and 5,602 trades; results
 remain mixed after estimated exits. See the [research findings](docs/research-2026-12-09.md#extended-simulator-and-algorithm-tests).
 
+The [paired game study](docs/event-replay.md) tests seven ways to quote
+complementary outcomes with a shared exposure limit. On two recordings of
+one NHL game, every simulated policy lost money after fees at settlement.
+One recording stopped early. The demo maker is unchanged.
+
 ```bash
 make research CONFIG=experiments/recorded-fees.json SAMPLES=120 MARKETS=2
 .venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl \
@@ -247,6 +252,7 @@ docs/
   demo-execution.md
   market-making.md
   maker-research.md
+  event-replay.md
 tests/
   test_config.py
 studies/lbtrading/      # external strategy study; not imported by the package
@@ -258,6 +264,9 @@ studies/lbtrading/      # external strategy study; not imported by the package
   window_forecasts.py   # timestamped reference inputs to offline forecast files
   window_evaluate.py    # paired calibration and maker comparisons
   market_match.py       # exact Kalshi/Polymarket games, rejects ambiguous IDs and tokens
+  event_capture.py      # record both public Kalshi books and event fees
+  event_replay.py       # compare paired quotes with joint exposure limits
+  event_score.py        # reconcile simulated fills against a finalized event
   complement_quotes.py  # event-level YES offers under YES-biased taker flow
   quote_routes.py       # separate shared inventory, taker rerouting and assumed costs
   taker_flow.py         # public-tape sample of taker direction
