@@ -209,6 +209,16 @@ reuse that fingerprint. See [forecast formats](research-workflow.md). Timestamp
 checks cannot verify whether a supplied forecast was honestly created before an
 outcome; original provider evidence and separate unseen periods are still needed.
 
+## Compare quote references
+
+The [quote-reference comparison](research-2026-12-12.md) tests whether using the
+midpoint instead of the size-weighted microprice improves the current maker.
+Use `--config experiments/quote-reference.json` with `research-compare` and saved
+captures. The configuration pairs otherwise identical policies, includes a cash
+control, and evaluates queue, latency and fee sensitivities over three later windows.
+Its first retrospective run produced mixed results and retained the microprice
+default. The note records the exact data, outcomes and remaining evidence gaps.
+
 ## Reproduce the saved implementation
 
 New online runs and offline comparison folders contain `source/kalshiquant/*.py`
