@@ -547,6 +547,33 @@ class RecordTest(TestCase):
         self.assertLess(clock(), closes[2] + timedelta(minutes=1))
         self.assertEqual(venue.paths.count("/markets/KXBTC15M-1300"), 0)
 
+    def test_windows_that_go_by_stop_being_journaled_once_the_count_is_reached(self):
+        boundary = T0 + timedelta(minutes=15)
+        clock = Clock()
+        stalled = []
+
+        def hook(kind, query):
+            # The first lookup after the 12:15 close hangs until 13:10, past two more closes.
+            if kind == "listing" and clock() > boundary and not stalled:
+                stalled.append(clock())
+                clock.now = boundary + timedelta(minutes=55)
+            return None
+
+        venue = Venue(clock, step=0.1, listing=every_boundary, hook=hook)
+        client, _ = client_for(venue, clock)
+        with tempfile.TemporaryDirectory() as directory:
+            result = record(Path(directory), series=("KXBTC15M",), windows=3, period=10, client=client, now=clock,
+                            sleep=clock.sleep)
+            journal = journal_of(directory)
+        # 12:30 is skipped, its lookups having run past the close, and 12:45, which went by during them,
+        # fills the count: 13:00 went by too but gets no line.
+        closes = [boundary + timedelta(minutes=15 * k) for k in range(3)]
+        self.assertEqual([(window["close_time"], window["skipped"]) for window in journal],
+                         [(closes[0].isoformat(), False), (closes[1].isoformat(), True), (closes[2].isoformat(), True)])
+        self.assertEqual(journal[2]["series_missing"], [{"series": "KXBTC15M", "reason": window_capture.PASSED}])
+        self.assertEqual((result["recorded"], result["skipped"]), (1, 2))
+        self.assertEqual(venue.paths.count("/markets/KXBTC15M-1315"), 0)
+
     def test_eight_windows_without_a_market_end_the_run_even_when_lookups_hang(self):
         clock = Clock()
 

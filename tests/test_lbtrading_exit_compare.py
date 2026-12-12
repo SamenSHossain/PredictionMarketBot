@@ -328,7 +328,8 @@ class CompareTest(TestCase):
                 self.assertEqual(main(["compare", str(late), str(self.root / "out"), "--workers", str(workers)]), 2)
             self.assertRegex(error.getvalue(), r"^error: KXBTC15M-W1 \(capture-KXBTC15M-W1\.jsonl\), \w+ under \w+: .*outside")
             self.assertFalse((self.root / "out").exists())
-        # A close time that names no zone stops the maker with a ModelError, which the command reports.
+        # A close time that names no zone stops the maker with a ModelError, which the command reports with
+        # the run that failed.
         naive = write_recording(self.root / "naive", [(900, {"KXBTC15M-W1": LONG}, {})], {"KXBTC15M-W1": "yes"})
         rewrite(naive / "production" / "capture-KXBTC15M-W1.jsonl",
                 lambda events: [event["snapshot"]["market"].update(close_time="2026-12-11T12:15:00")
@@ -336,7 +337,7 @@ class CompareTest(TestCase):
         error = io.StringIO()
         with contextlib.redirect_stderr(error):
             self.assertEqual(main(["compare", str(naive), str(self.root / "out"), "--workers", "1", "--resamples", "0"]), 2)
-        self.assertIn("timezone", error.getvalue())
+        self.assertRegex(error.getvalue(), r"^error: KXBTC15M-W1 \(capture-KXBTC15M-W1\.jsonl\), \w+ under \w+: .*timezone")
         self.assertFalse((self.root / "out").exists())
 
     def test_ten_clock_windows_give_intervals_and_workers_give_the_same_result(self):

@@ -556,15 +556,25 @@ counts and refused quotes with the cap and without it, and the cash the join cas
 left with the cap lifted, which is why the bankroll was raised as well; and the profit
 of each trip of a three-contract join run on Ether closing 22:30. From the same
 recordings it reported queue medians at fill, exit rounds by basis, planned stops, and
-how often the floor priced or released an exit. Before that, a check run at 22:24 UTC
-on the three markets closing 22:15, under the old limits and before any had settled,
-had printed fill counts and exit rounds by basis for every case and, for two cases,
-contract counts, open entries and trips by basis, from which their completion follows;
-its profit fields read zero or n/a. Its saved rows also hold each run's midpoint mark
-and trip total in dollars, and the first two rows were read at 00:30 UTC: under the
-one-second queues the skew case had closed three trips in the Bitcoin market closing
-22:15 for 5 cents in all, as in the comparison. The first wording of this entry, "but no
-profit figure", missed that read. The cases, queue conditions and pairs are unchanged. The
+how often the floor priced or released an exit; for the nine markets under the strict
+queue, how many fills of the skew, floor, release and join cases lay outside 10 to 90
+cents, how many quotes the cap refused, and when the join case last filled in Ether
+closing 22:15 and Solana closing 22:30; that on the recordings the two release cases
+filled exactly as the skew case; the median depth at the best prices in each series;
+and that none of the 362 trips of the `floor`, `join_floor` and `floor_release_5c`
+cases under three of the queue conditions, in the 18 captures finished by then, closed
+a buy inside its floor. Before that, a check run at 22:24 UTC on the three markets
+closing 22:15, under the old limits and before any had settled, printed fill counts
+and exit rounds by basis for every case, and at 22:25 a report of its summary printed,
+for two cases, contract counts, open entries and trips by basis, from which their
+completion follows; its profit fields read zero or n/a. The check run's saved rows
+also hold, for each market, case and condition, the midpoint mark and the trip total
+in dollars, and the first two rows were read at 00:30 UTC: under the one-second queues
+the skew case had closed three trips in the Bitcoin market closing 22:15 for 5 cents in
+all, with no contract left open, so the 5 cents was already its settlement result
+there whichever way the market settled (the midpoint mark read the same), as in the
+comparison. The first wording of this entry, "but no profit figure", missed that
+read. The cases, queue conditions and pairs are unchanged. The
 300-second span screen was likewise added after a first run on the three one-minute
 captures of the 22:00 UTC window, which gave no fill in any case. The comparison's
 outputs changed with these fixes: its queue figures are the displayed size
@@ -607,27 +617,34 @@ frozen copy at commit 8554768 went on recording. A window that went by while the
 previous window's lookups or rounds ran got no line, so a run could end later than its
 start fixed; such a window now gets a line marked `skipped`, with zero requests, that
 counts toward `--windows` and toward the eight empty windows that end a run.
-`--min-left` was accepted up to 900 seconds, though a lookup made just after a close
-finds the new window's markets with under 882 seconds left; it must now stay under
-870. A Ctrl-C inside a request counted the round it cut short as done and its time as
-busy; such a round is now neither. In the experiment's recording no window went by
-without a line, `--min-left` kept its default of 60 seconds, and no line was ended by
-a Ctrl-C. The abandoned first run at 22:00 UTC, kept in its own folder, was stopped
-inside its fifth round and reports five rounds done where four were complete.
+`--min-left` was accepted below 900 seconds. In the regular schedule a lookup starts at
+least 3 seconds after a close, so the new window's markets have at most 897 seconds
+left at its first try and at most 882 at its last, 15 seconds later: a value above 897
+left such lookups nothing to find and made the recorder sleep through every other
+window without a line, and one above 882 could miss a market the listing showed late.
+It must now stay under 870. A Ctrl-C inside a request counted the round it cut short
+as done and its time as busy; such a round is now neither. In the experiment's
+recording no window went by without a line, `--min-left` kept its default of 60
+seconds, and no line was ended by a Ctrl-C. The abandoned first run at 22:00 UTC, kept
+in its own folder, was stopped inside its fifth round and reports five rounds done
+where four were complete.
 
 The same pass corrected `exit_compare.py`. A run the backtester stops with an error
-now names its market, capture, case and condition; `tapes` lists an unreadable capture
-of a market that has a readable one as excluded rather than skipped, and its error
-counts both; and the paired differences gained their twin for entries between 10 and
-90 cents, before any comparison was run on the full recording. The list above of what
-was seen before the limits changed was corrected too: it had named the first three
+now names its market, capture, case and condition; `tapes` now lists a missing or
+unreadable capture as excluded rather than skipped when its market has a readable
+capture that the screen left out as too short, as it already did when the screen kept
+the market, and its no-market error counts the excluded entries as well as the skipped
+ones; and the paired differences gained their twin for entries between 10 and 90
+cents, before any comparison was run on the full recording. The list above of what was
+seen before the limits changed was corrected too: it had named the first three
 windows, where the nine markets close 22:15 to 22:45, and had left out everything
-after the settlement figures.
+after the settlement figures. A last review of the write-up found more that it had
+left out, none of it a profit figure, now listed as well.
 
 Result, 2026-12-12: section 7 of the note reports the first comparison, on the 48
 markets of the 16 windows closing 22:15 to 02:00 UTC. The floor could not be told from
 the inventory-skew exit under any queue condition; with quotes at the best bid and ask
 it lost about half a dollar a market less than the same quotes without it, and neither
 case made money. Replayed on the same markets, the blind exit of section 6 lost too at
-the places in the queue where the maker's exits stood, and no case of the maker beat it
-by a margin these markets can show. The option stays off by default.
+the places in the queue where most of the maker's exits stood, and no case of the maker
+beat it by a margin these markets can show. The option stays off by default.

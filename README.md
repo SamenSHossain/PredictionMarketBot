@@ -318,3 +318,4 @@ Current code slices and suggested commit messages:
 - Recorder provenance: `Say which recorder code wrote each window and name the spill sample`
 - Experiment 5 results: `Report the exit floor comparison on recorded books`
 - Experiment 5 blind exit: `Set the exit floor against the blind exit and correct section 7`
+- Experiment 5 final review: `Apply the final review of section 7 and cover two untested guards`

@@ -149,7 +149,8 @@ def finished_captures(directory: Path) -> tuple[list[dict], list[dict], int]:
     The journal stores each path as typed on the recorder's command line, so a file is looked
     for by its name in the recording's own ``production`` folder. Returns the captures that
     read back whole, those that are missing or fail to read (with the error), and the number
-    of windows in which the recorder found no market.
+    of journal lines marked skipped: windows with no market to record, including those that
+    went by before a lookup.
     """
     directory = Path(directory)
     journal = directory / "windows.jsonl"
@@ -455,7 +456,7 @@ def _data_quality(captures: list[dict], rows: list[dict], excluded: list[dict], 
             "planned_stop_captures": sum(c["planned_stop"] for c in captures),
             "planned_stop_windows": len({c["close_time"] for c in captures if c["planned_stop"]}),
             "user_interrupt_captures": sum(c["user_interrupt"] for c in captures),
-            "skipped_windows": skipped_windows,         # journal windows in which the recorder found no market
+            "skipped_windows": skipped_windows,         # journal windows without a market, those that went by included
             "span_seconds": {"min": min(spans), "median": median(spans), "max": max(spans)},
             "excluded": excluded}
 
@@ -521,9 +522,10 @@ def save_tapes(reader, directory: Path, recording: Path) -> dict:
     As in ``round_trips.fetch_tapes`` the files are written under temporary names and renamed
     once every market has been tried, so an interrupted run leaves nothing that ``report``
     would take for a complete download, and a run that saves no market is an error.
-    ``fetch_meta.json`` lists the kept markets that were not saved and the markets none of
-    whose captures could be read (``skipped``), and the captures left out (``excluded``):
-    those the screen left out and unreadable captures of markets with a readable one.
+    ``fetch_meta.json`` lists the kept markets that were not saved and the failed captures
+    of markets none of whose captures could be read (``skipped``), and the captures left out
+    (``excluded``): those the screen left out and missing or unreadable captures of markets
+    with a readable one.
     """
     directory = Path(directory)
     names = ("trades.csv", "windows.csv")
@@ -533,8 +535,8 @@ def save_tapes(reader, directory: Path, recording: Path) -> dict:
     kept, excluded = screen(found)
     tickers = sorted(capture["ticker"] for capture in kept)
     readable = {capture["ticker"] for capture in found}
-    # A market without a readable capture is skipped; an unreadable capture of a market with a readable one is left
-    # out like a duplicate, whether the screen kept that market or not.
+    # A market without a readable capture is skipped; a missing or unreadable capture of a market with a readable
+    # one is left out like a duplicate, whether the screen kept that market or not.
     skipped = [capture for capture in failed if capture["ticker"] not in readable]
     excluded = [capture for capture in failed if capture["ticker"] in readable] + excluded
     directory.mkdir(parents=True, exist_ok=True)
