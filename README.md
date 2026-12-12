@@ -11,9 +11,64 @@ market data -> normalized orderbook -> fair value -> trade/no-trade decision -> 
 
 ## Current Phase
 
+Teammates can start without an account or shared credentials:
+
+```bash
+make setup
+make check
+make example
+make research SAMPLES=120 MARKETS=2
+```
+
+The example is synthetic. The short research run discovers active real markets,
+records public books/trades and compares five strategies under three stress settings.
+`make research` requests a longer run of 1,800 samples per market, at least one hour
+plus network time. Every round visits each market before pausing. Both modes use
+public reads and need no production key or money.
+Settings are saved before collection. Reports separate earlier/later periods and
+show fills, fees, drawdown, inventory and adverse markouts.
+See [developer setup](docs/development.md) and [experiments](docs/experiments.md).
+
+Research now includes alternate queue assumptions, controlled position reduction,
+loss stops, partial exits, recorded market fees, separate evaluation windows, and
+depth-limited exit values. Runs save their source code and settings for replay.
+The extended public-data test recorded 1,200 observations and 5,602 trades; results
+remain mixed after estimated exits. See the [research findings](docs/research-2026-12-09.md#extended-simulator-and-algorithm-tests).
+
+```bash
+make research CONFIG=experiments/recorded-fees.json SAMPLES=120 MARKETS=2
+.venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl \
+  --forecasts examples/maker-forecasts.json
+```
+
 The local foundation, **read-only market data**, **recording/replay**, and an
 **offline forecast-to-paper-entry loop**, and **authenticated demo execution**
 are implemented.
+
+The first **two-sided demo market maker** is also implemented: inventory-aware quotes,
+fee/movement-aware spreads, a bounded runner, quote replacement, and automatic cleanup.
+Learn the algorithm and run the example in [market-making.md](docs/market-making.md).
+
+**Real-data paper testing is now available without another key or deposit.**
+`collect-live` reads public production books and trades; `backtest-maker` runs the
+same quoting algorithm offline with queue, latency, fees, and cash assumptions.
+Demo remains the place to test actual order placement.
+
+```bash
+.venv/bin/python -m kalshiquant.cli collect-live YOUR_ACTIVE_REAL_MARKET_TICKER --samples 300 --interval 2
+.venv/bin/python -m kalshiquant.cli backtest-maker data/production/capture-YOUR_RUN_ID.jsonl
+.venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl
+```
+
+The last command uses deliberately synthetic fills to explain the accounting.
+See [real-data paper testing](docs/maker-research.md) for the workflow, assumptions,
+actual verification results, and interpretation. The first live active-market replay
+captured 256 trades and simulated no fills; profitability remains unmeasured.
+
+```bash
+.venv/bin/python -m kalshiquant.cli quote-plan examples/market-making-snapshot.json
+.venv/bin/python -m kalshiquant.cli demo-make YOUR_DEMO_TICKER --cycles 3 --interval 5
+```
 
 Phase 0 deliberately avoids AWS, Redis, Docker, and live execution. Those pieces matter later,
 but they add cost and complexity before we have proven the research loop.
@@ -71,6 +126,11 @@ outcomes, and checks account exposure. `demo-stop` blocks new placements; cancel
 is a separate command. Read [demo-execution.md](docs/demo-execution.md) for setup,
 limits, state-directory coordination, cancellation recovery, and validation status.
 Never paste private key material into chat.
+
+Validation: an actual one-contract $0.01 post-only demo order was accepted, observed
+resting, canceled, and reconciled on 2026-12-08. It produced no fills or positions.
+See [demo execution validation](docs/demo-execution.md) for the private report path
+and the remaining unverified execution paths.
 
 ## Run the Research Loop
 
@@ -159,6 +219,8 @@ src/kalshiquant/
   logging.py      # JSON logging baseline
   cli.py          # local commands
   market_data.py  # public GET requests, exact quote normalization, JSON snapshots
+  capture.py      # keyless production books/trades capture and schema validation
+  maker_backtest.py # offline maker queue, latency, fee and inventory simulation
   research.py     # bounded recordings and offline replay/quality reports
   models.py       # timestamped probabilities and normal-threshold baseline
   strategy.py     # fee estimates and entry decisions
@@ -166,6 +228,8 @@ src/kalshiquant/
   demo_api.py     # restricted authenticated demo transport and signing
   execution.py    # journal, risk limits, order lifecycle, emergency stop
   demo_cycle.py   # one forecast-driven demo entry
+  market_maker.py # pure two-sided inventory-aware quoting
+  maker_runner.py # bounded quote sessions and cleanup
 docs/
   phase-0.md
   git-guidelines.md
@@ -173,8 +237,20 @@ docs/
   decisions.md
   research-workflow.md
   demo-execution.md
+  market-making.md
+  maker-research.md
 tests/
   test_config.py
+studies/lbtrading/      # external strategy study; not imported by the package
+  window_capture.py     # records 15-minute crypto windows with the package's capture code (ADR-035)
+  exit_compare.py       # exit floor against the inventory-skew exit on those captures (ADR-035)
+  window_binary.py      # fair YES for start-versus-end window contracts
+  market_match.py       # exact Kalshi/Polymarket game matching, false when unsure
+  complement_quotes.py  # event-level YES offers under YES-biased taker flow
+  taker_flow.py         # public-tape sample of taker direction
+  window_tape.py        # late-window prices of averaged and point-fixed contracts
+  round_trips.py        # resting exits a set distance from maker fills: arithmetic and tape replay
+  stats_gauge.py        # recompute LB Trading's published metrics
 ```
 
 ## Next Milestones
@@ -206,3 +282,45 @@ Current code slices and suggested commit messages:
 - Forecasts and decisions: `Add point-in-time forecasts and fee-adjusted trade decisions`
 - Evaluation loop: `Add cash-limited paper evaluation with delayed fills and reproducible reports`
 - Demo execution: `Add secure demo execution with risk limits and persistent order recovery`
+- Quoting algorithm: `Add inventory-aware two-sided market-making quotes`
+- Bounded runner: `Run demo market making with quote replacement and automatic cleanup`
+- Window model study: `Add window binary fair-value study`
+- Matcher study: `Add exact Kalshi-Polymarket game matcher study`
+- Event quote study: `Add event-level quote study for YES-biased flow`
+- Tape study: `Add public tape taker-flow study`
+- Fixing check: `Add tape check of averaged and point-fixed window contracts`
+- Stats gauge: `Add LB Trading stats gauge`
+- Study records: `Document LB Trading study and study boundary`
+- Round-trip study: `Add round-trip exit study with tape replay`
+- Round-trip records: `Document micro round trips and study decision`
+- Reader retries: `Retry dropped connections in the public reader`
+- Exit crossings: `Measure how round-trip exits are first reached`
+- Review records: `Record jump and marking checks in the round-trip note`
+- Bitcoin sample: `Report ten Bitcoin windows in the round-trip note`
+- Reader refusals: `Do not retry a request that cannot be sent`
+- Fetch checks: `Refuse answers the report could not read in the round-trip fetch`
+- Test gaps: `Close test gaps found by mutation testing`
+- Bitcoin review: `Correct the Bitcoin reading in the round-trip note`
+- Queue place: `Report the Bitcoin replay by queue place, entry size and delay`
+- Gain scope: `Qualify where the Bitcoin replay shows a gain`
+- Listed draw: `Draw only listed windows in the round-trip fetch`
+- Other series: `Report the round-trip replay on the other 15-minute series`
+- Other-series review: `Correct the other-series reading in the round-trip note`
+- Exit floor: `Add an optional per-fill exit floor to the offline maker`
+- Window recorder: `Record consecutive 15-minute crypto windows for experiment 5`
+- Exit comparison: `Compare the exit floor with the inventory-skew exit on captures`
+- Floor pairing: `Close only the buys a floor exit's price clears`
+- Recorder fixes: `Journal skipped windows and stop the recorder cleanly`
+- Comparison limits: `Run the exit comparison with limits that cannot bind`
+- Floor wording: `Qualify what the exit floor guarantees`
+- Passed windows: `Account for passed windows and cut rounds in the recorder`
+- Comparison errors: `Name failing comparison runs and twin the paired difference`
+- Recorder provenance: `Say which recorder code wrote each window and name the spill sample`
+- Experiment 5 results: `Report the exit floor comparison on recorded books`
+- Experiment 5 blind exit: `Set the exit floor against the blind exit and correct section 7`
+- Experiment 5 final review: `Apply the final review of section 7 and cover two untested guards`
+- Experiment 5 wording review: `Correct what section 7 says was seen early and how the methods differ`
+- Round-trip fees: `Charge maker fees in the round-trip replay, rounded per fill`
+- Experiment 6 rule: `Freeze experiment 6's rule before fetching any tape (ADR-036)`
+- Experiment 6 code: `Add experiment 6's sample, fetch, book sessions and frozen reading`
+- Experiment 6 review fixes: `Apply experiment 6's code review before any replay`

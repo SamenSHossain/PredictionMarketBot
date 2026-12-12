@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import json
+import hashlib
 import math
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class ForecastSeries:
         self.ticker = ticker
         self.forecasts = forecasts
         self.times = [forecast.as_of for forecast in forecasts]
+        self.sha256 = None
 
     def at(self, observed_at: datetime, max_age_seconds: float) -> Forecast | None:
         index = bisect_right(self.times, observed_at) - 1
@@ -84,8 +86,12 @@ class ForecastSeries:
     @classmethod
     def load(cls, path: Path) -> "ForecastSeries":
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if payload["schema_version"] != 1:
+            with path.open("rb") as handle:
+                raw = handle.read(5_000_001)
+            if len(raw) > 5_000_000:
+                raise ModelError("Forecast file exceeds the 5 MB limit")
+            payload = json.loads(raw)
+            if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
                 raise ModelError("Unsupported forecast schema")
             forecasts = []
             for row in payload["forecasts"]:
@@ -99,7 +105,9 @@ class ForecastSeries:
                 else:
                     raise ModelError("Unsupported forecast model")
                 forecasts.append(Forecast(timestamp(row["as_of"]), row["source"], probability))
-            return cls(payload["ticker"], forecasts)
+            result = cls(payload["ticker"], forecasts)
+            result.sha256 = hashlib.sha256(raw).hexdigest()
+            return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             if isinstance(exc, ModelError):
                 raise

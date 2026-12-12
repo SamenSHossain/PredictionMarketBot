@@ -151,8 +151,23 @@ key was read and no account was accessed or order placed for that test.
 Update 2026-12-08: the configured local demo key authenticated successfully and
 read both balance and positions using the verified system CA bundle. The key file
 is at the ignored configured path with permissions 0600. No key values are recorded
-here. Actual demo order placement/cancellation and exchange fills remain unverified;
-the credential check made no order mutations.
+here. The credential check made no order mutations.
+
+Update 2026-12-08: a real demo lifecycle test submitted one post-only YES contract
+at $0.01. The exchange accepted it with zero filled and one resting contract. A
+cancel acknowledged the full remaining contract, and subsequent authenticated reads
+confirmed `canceled`, filled `0.00`, and remaining `0.00`. No fills or positions
+resulted. The private local report is
+`data/demo/lifecycle-b1847e65fc384eb987ab5ed1562e8658.json` (permissions 0600).
+The existing adapter completed this test without code changes. Actual exchange-fill
+processing remains unverified because the test order did not fill; fake-exchange
+tests cover that path. Continuous operation and strategy profitability are not
+established by this lifecycle check.
+
+The [bounded market maker](market-making.md) has subsequently run three demo cycles,
+maintained two passive quotes, and cleaned them up successfully. Its report records
+no fills and no cash change. Actual exchange-fill processing remains unobserved;
+synthetic round-trip tests exercise fill accounting and quote replenishment.
 
 ```bash
 PYTHONPATH=src .venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -v

@@ -138,7 +138,7 @@ def evaluate_recording(recording_path: Path, forecast_path: Path, policy: Resear
     collection = {key: value for key, value in replay.items() if key != "observations"}
     return _strings({
         "schema_version": 1, "ticker": replay["ticker"], "mode": "one_entry_next_observation_taker_simulation",
-        "inputs": {"recording_sha256": _sha256(recording_path), "forecasts_sha256": _sha256(forecast_path)},
+        "inputs": {"recording_sha256": _sha256(recording_path), "forecasts_sha256": forecasts.sha256},
         "policy": asdict(policy), "collection": collection,
         "decisions": decisions, "no_trade_or_no_fill_reasons": dict(reasons),
         "position": position, "cash_remaining": cash,

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import threading
 import time
 from uuid import uuid4
 
@@ -74,6 +75,8 @@ class DemoExecutor:
         self.client = client
         self.state_dir = state_dir
         self.limits = limits or DemoLimits()
+        self._session_connection = None
+        self._session_thread = None
 
     @classmethod
     def from_settings(cls, settings, *, state_dir: Path | None = None) -> "DemoExecutor":
@@ -88,6 +91,11 @@ class DemoExecutor:
 
     @contextmanager
     def _locked(self):
+        if self._session_connection is not None:
+            if self._session_thread != threading.get_ident():
+                raise ExecutionError("The demo session is owned by another thread")
+            yield self._session_connection
+            return
         private_directory(self.state_dir)
         descriptor = os.open(self.state_dir / "execution.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -126,8 +134,12 @@ class DemoExecutor:
                     raise ExecutionError("Journal belongs to a different demo key or endpoint")
                 if not identity:
                     connection.execute("INSERT INTO identity VALUES (?)", (self.client.identity,))
+                self._session_connection = connection
+                self._session_thread = threading.get_ident()
                 yield connection
             finally:
+                self._session_connection = None
+                self._session_thread = None
                 connection.close()
         finally:
             os.close(descriptor)
@@ -143,6 +155,10 @@ class DemoExecutor:
         for local in rows:
             if local["state"] == "rejected":
                 continue
+            if local["state"] in {"canceled", "executed"}:
+                stored = db.execute("SELECT quantity FROM fills WHERE order_id=?", (local["order_id"],)).fetchall()
+                if sum((number(row["quantity"]) for row in stored), Decimal("0")) == number(local["filled"]):
+                    continue  # Terminal order and complete fill ledger are already confirmed.
             order_id = local["order_id"]
             if not order_id:
                 matches = [order for order in candidates if order.get("client_order_id") == local["client_id"]]
@@ -195,6 +211,21 @@ class DemoExecutor:
             result = self._reconcile(db)
             result["positions"] = self.client.positions()
             return result
+
+    @contextmanager
+    def session(self):
+        """Keep one writer lease across a bounded strategy run and its cleanup."""
+        with self._locked():
+            yield self
+
+    def local_orders(self) -> list[dict]:
+        """Read persistent intents without depending on exchange availability."""
+        with self._locked() as db:
+            return self._rows(db)
+
+    def local_fills(self) -> list[dict]:
+        with self._locked() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM fills ORDER BY fill_id")]
 
     def _check_risk(self, db, ticker: str, quantity: int, price: Decimal) -> None:
         limits = self.limits

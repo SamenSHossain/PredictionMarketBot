@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "source": "kalshi",
+  "ticker": "SYNTHETIC-MAKER",
+  "observed_at": "2026-12-08T12:00:00Z",
+  "market": {
+    "ticker": "SYNTHETIC-MAKER",
+    "status": "active",
+    "notional_value_dollars": "1.00",
+    "close_time": "2026-12-08T13:00:00Z"
+  },
+  "orderbook_response": {
+    "orderbook_fp": {
+      "yes_dollars": [["0.44", "50.00"], ["0.45", "100.00"]],
+      "no_dollars": [["0.44", "50.00"], ["0.45", "100.00"]]
+    }
+  }
+}

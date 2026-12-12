@@ -1,0 +1,104 @@
+{
+ "name": "Experiment 6: section 6's micro round trip on every other Kalshi series",
+ "decision": "ADR-036",
+ "frozen": "2026-12-12, before any trade tape of either period was fetched and before any book of the drawn series was read",
+ "changes": "Any later change is reported with the reading under this rule and the reading under the change.",
+ "period": {
+  "first_ts": 1796323973,
+  "last_ts": 1796928772,
+  "first_utc": "2026-12-03T18:52:53Z",
+  "last_utc": "2026-12-10T18:52:52Z",
+  "what": "close times of settled markets; the last close is 48 hours before the listing, so every market had settled"
+ },
+ "confirmation_period": {
+  "first_ts": 1795719173,
+  "last_ts": 1796323972,
+  "first_utc": "2026-11-26T18:52:53Z",
+  "last_utc": "2026-12-03T18:52:52Z",
+  "what": "the preceding week; only the strata that are leads in the period are drawn there, by this rule"
+ },
+ "universe": {
+  "listing": "GET /markets with status=settled, mve_filter=exclude and limit=1000, in chunks of 10,800 seconds of close times; the draw refuses an incomplete listing",
+  "kept": "binary; result yes or no; settlement value 1 or 0 to match; volume above zero; close inside the period; price_level_structure linear_cent or tapered_deci_cent; a listed series (the longest series ticker that, with a hyphen, starts the event ticker)",
+  "left_out_frequencies": ["fifteen_min"],
+  "left_out_note": "section 6 replayed the 15-minute series; they are not drawn again and are cited from section 6"
+ },
+ "cluster": {
+  "unit": "anchored close hour",
+  "definition": "floor(t / 3600) of the latest close time t among all listed markets of the market's group, kept or not; the group is the game (the event ticker after its series prefix, shared across series) for series of the Sports category, and the event otherwise",
+  "resampled": "jointly across all strata: every row uses the same draws of anchored hours",
+  "sensitivities": ["blocks of 6 anchored hours", "UTC days of anchored hours"]
+ },
+ "strata": {
+  "series": "a series is its own stratum when 30 systematic volume-proportional draws are expected to reach at least 20 distinct anchored hours: the sum over its anchored hours of min(1, 30 * V_h / V), V_h being the kept volume closing in hour h and V the series' kept volume",
+  "pooled": "the other series are pooled by category (series.json); a pool that passes the same test is read like a series",
+  "context": "a pool that fails the test is context: point values only, never read, no interval",
+  "hits": {"series": 30, "pooled": 30, "context": 10}
+ },
+ "draw": {
+  "seed": 0,
+  "hours": "the stratum's anchored hours in increasing order, each sized by its kept volume; step = V / K; start = random.Random(f'{seed}:{stratum}').random() * step; the hits are the hours that hold start, start + step, ..., start + (K - 1) * step on the cumulative volume",
+  "market": "for each hit, one market of that hour with chance volume / hour volume: rng.choices over the hour's kept markets sorted by ticker, weights their volumes, from the same generator",
+  "weight": "a market hit n times stands for n * V / (m * v) markets' worth, v its volume and m the hits of its stratum whose markets were replayed (m = K when all were), so a stratum's weighted volume is V",
+  "names": "strata are series tickers, or 'pool:' and the category",
+  "fetch_order": "the series strata by volume, largest first, then the read pools, then the context pools; within a stratum its distinct markets in the order of random.Random(f'{seed}:order:{stratum}').shuffle of their sorted tickers; a stratum's markets are all attempted before the next stratum's"
+ },
+ "fetch": {
+  "trades": "GET /markets/trades by ticker, limit 1000, every page, without the is_block_trade filter; block trades are left out of the tape and counted",
+  "complete": "a tape is saved only when its prints, block trades included, add up exactly to the listed volume",
+  "max_pages": 2000,
+  "over_cap": "a tape longer than max_pages pages is recorded once, with its volume, and not read again",
+  "mismatch": "a tape whose prints do not add up to the listed volume is tried twice, then left",
+  "stopping": "the fetch runs until every drawn market has been attempted and failed requests retried; no reading decides when it stops",
+  "lost": "a market whose tape could not be saved, or whose maker fee is refused, is lost; a stratum that lost more than 10% of its hits is not read"
+ },
+ "fees": {
+  "rate": "round_trips.MAKER_RATES of the fee type times the multiplier, from the series' fee history at the market's open (the series listing when the history has none); an event that names both overrides sets them; a market whose series changed fees while it was open is refused",
+  "rounding": "each fill's maker fee rounded up to $0.0001 (the package's billing model, ADR-025); a cent per fill is a stress row",
+  "evidence": "the venue's fee history is saved when each fetch run starts and ends; the first 60 drawn events are read for override keys"
+ },
+ "replay": {
+  "function": "round_trips.replay",
+  "thresholds": [0.01, 0.02, 0.05],
+  "lot": 100,
+  "delay_seconds": 0.25,
+  "horizons_seconds": [1, 5, 30],
+  "queues": [10, 30, 100, 300, 1000],
+  "marks": "last"
+ },
+ "places": {
+  "books": "at least 2 sessions on different UTC days, at least 3 hours apart; at the start of a session one GET /markets per drawn series with min_close_ts = now and max_close_ts = now + 7 days (first page) chooses up to 5 open markets whose best YES bid is at least 0.10, best ask at most 0.90, bid below ask, both sizes above zero, by 24-hour volume, then volume, then ticker; then 10 reads of all chosen markets with GET /markets?tickers= in batches of up to 100, at least 60 seconds apart",
+  "rule": "section 6's place_in_queue over all of a series' rows: mostly wider than one cent, touch; otherwise the largest of the queues not above the median size at the best prices of the one-cent books, or touch when none is",
+  "too_few": "a series with fewer than 10 rows between 10 and 90 cents, fewer than 3 distinct markets, or rows from fewer than 2 sessions is placed through (last: only trades through the exit fill it)",
+  "frozen": "the places are written to places.json and its SHA-256 is committed before any tape is replayed",
+  "sensitivity": "one step further back: touch to queue_10, queue_10 to queue_30, queue_30 to queue_100, queue_100 to queue_300, queue_300 to queue_1000, queue_1000 to through"
+ },
+ "confirmatory_cell": {
+  "threshold": 0.01,
+  "lot": 100,
+  "place": "the frozen place of the market's series",
+  "band": "middle: entries between 10 and 90 cents",
+  "column": "result at settlement",
+  "fee_rounding": 0.0001,
+  "statistic": "cents per entry contract: the sum over the stratum's anchored hours of weighted results divided by the sum of weighted entry contracts"
+ },
+ "reading": {
+  "draws": 4000,
+  "draw_seed": "random.Random(f'{seed}:joint'); each draw takes as many anchored hours, with replacement, as there are distinct anchored hours among all replayed markets",
+  "interval": "the 1.25% and 98.75% quantiles of the drawn ratios (index round(q * (draws - 1)) of the sorted values); draws in which a stratum has no entry are left out for it and counted",
+  "p_value": "one-sided, (1 + draws with ratio at most zero) / (draws + 1)",
+  "gate": "a stratum is read only when, in the confirmatory cell: at least 20 anchored hours have entries; the Kish effective number of hours (weights: weighted entry contracts) is at least 10; the largest hour holds at most 25% of weighted entry contracts; at least 3 hours have a net loss; and it lost at most 10% of its hits. Context strata are never read",
+  "lead": "a read stratum whose lower quantile is above zero, stays above zero with its best hour (largest weighted result) removed and with its worst hour counted twice, and is rejected by Benjamini-Hochberg at q = 0.10 over the p-values of all read strata",
+  "loss": "a read stratum whose upper quantile is below zero is a clear loss",
+  "count": "the number of read strata with a lower quantile above zero, against the 95th percentile of the null count: on each draw, the strata whose centred draw exceeds minus their own lower quantile of centred draws",
+  "pooled_row": "all non-15-minute series: the sum over strata of weighted results over weighted entry contracts, intervals from the same draws, with the Kish effective numbers of markets and hours and the largest stratum's share; an equal-weight mean over read strata as a sensitivity; categories and fee groups are description only",
+  "exploratory": "every other threshold, place, column, rounding and cluster block; never a lead"
+ },
+ "confirmation": {
+  "how": "the leads' strata are drawn in the confirmation period by this rule (draw --only), fetched, replayed at the frozen places and read with the same gate",
+  "rule": "a lead is confirmed when its stratum passes the gate there, its lower quantile there is above zero, and Holm over the leads' p-values there rejects at 0.025",
+  "otherwise": "a lead that is not its own stratum or not read there is unconfirmed"
+ },
+ "null_check": "before any tape is replayed, the reading code runs on synthetic results with no edge laid on the drawn sample's strata, hours and weights, and the share of runs with a lead is recorded",
+ "claims": "conclusions per read stratum and week only; a confirmed lead is a lead for demo-only testing, never a profitability claim; unread strata and categories get point values marked not readable; the replay can only overstate a new exit's fills (ADR-034)"
+}
