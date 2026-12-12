@@ -903,3 +903,29 @@ await aligned, honestly timestamped index data and settlement evidence. Current
 Kalshi documentation provides an authenticated CF Benchmarks data path requiring
 account entitlement; prospective collection or as-published history is needed to
 address receipt timing and revisions. See [evaluation and data access](window-forecasts.md).
+
+## ADR-040 — Separate published rebate coverage from total program income
+
+Accepted 2026-12-12. Use each venue's lifetime JSON for both the income split and
+volume denominator. Leave missing components unknown. Show the gap to daily profit
+because the CSV totals can differ and daily residual income cannot identify rebates.
+Keep rebates out of simulated fills until venue, tier and eligibility are evidenced.
+See [the comparison](research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses).
+
+## ADR-041 — Estimate prior BTC volatility from published fixing pairs
+
+Accepted 2026-12-12. Use a bounded public listing for the preceding seven UTC
+days of KXBTC15M openings. Require consistent finalized settlements, compare
+adjacent fixings, and scale mean squared fractional moves by the discrete
+variance time of two sixty-sample averages. Default to complete weeks. After
+the [first observation](research-2026-12-12.md#bitcoin-volatility-from-settled-windows),
+add explicit exploratory gap handling and corroborate numeric targets against
+both the strike and preceding settlement. Report missing closes. No return spans
+a gap. Short samples and changing volatility limit the estimate.
+
+Preserve the raw response, receipt and computation times. Verify the estimate
+before preparing an ordinary later reference and keep the preparation hash
+with the upstream history. Existing version-1 references remain valid. Freeze
+bounded evaluator reference inputs before validation and compare the generated
+forecast hash with the backtest's loaded bytes. Revisit the volatility estimator
+once timestamped index history and held-out calibration results are available.

@@ -76,6 +76,30 @@ def identity_gap(summary: dict[str, float]) -> float:
     return summary["profit"] - parts
 
 
+def published_income(summary: dict[str, float]) -> dict:
+    """Use lifetime totals throughout. Daily residual income has no component split."""
+    contracts = summary.get("volume_contracts")
+    trading = summary["revenue"] - summary["fees"]
+    rebate = summary.get("rebate")
+    after = None if rebate is None else trading + rebate
+    amounts = {
+        "trading_after_fees": trading,
+        **{name: summary.get(name) for name in EXTRA_INCOME},
+        "after_rebate_only": after,
+        "after_rebate_and_bonus": None if after is None or "bonus_rebate" not in summary
+        else after + summary["bonus_rebate"],
+        "profit": summary["profit"],
+    }
+    return {
+        "volume_contracts": contracts,
+        "usd": amounts,
+        "cents_per_contract": {
+            name: 100 * value / contracts if contracts and contracts > 0 and value is not None else None
+            for name, value in amounts.items()
+        },
+    }
+
+
 def gauge(history: list[dict]) -> dict:
     """Totals, unit economics, daily risk and NAV-index figures for one venue."""
     active = [row for row in history if (row["volume_contracts"] or 0) > 0 and row["profit_usd"] is not None]
@@ -227,13 +251,15 @@ def _number(text: str | None) -> float | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Recompute LB Trading's published metrics from their public stats files.")
     parser.add_argument("directory", type=Path, help="folder holding <venue>_stats.json and <venue>_stats.csv")
+    parser.add_argument("--venue", action="append", choices=VENUES, help="limit to this venue (repeatable)")
     parser.add_argument("--fetch", action="store_true", help="download the public files into the folder first")
     parser.add_argument("--monthly", action="store_true", help="also print per-month unit economics")
     args = parser.parse_args(argv)
+    venues = tuple(dict.fromkeys(args.venue or VENUES))
     if args.fetch:
-        fetch(args.directory)
+        fetch(args.directory, venues)
     histories = {}
-    for venue in VENUES:
+    for venue in venues:
         history = read_history(args.directory / f"{venue}_stats.csv")
         summary = read_summary(args.directory / f"{venue}_stats.json")
         histories[venue] = history
@@ -241,10 +267,13 @@ def main(argv: list[str] | None = None) -> int:
         report["published_sharpe"] = summary.get("sharpe_ratio")
         report["published_profit"] = summary["profit"]
         report["identity_gap"] = identity_gap(summary)
+        report["published_income"] = published_income(summary)
+        report["published_minus_daily_profit"] = summary["profit"] - report["profit"]
         if args.monthly:
             report["monthly"] = monthly(history)
         print(json.dumps({"venue": venue, **report}, indent=1))
-    print(json.dumps({"venue": "combined", **combined(histories)}, indent=1))
+    if len(histories) > 1:
+        print(json.dumps({"venue": "combined", **combined(histories)}, indent=1))
     return 0
 
 

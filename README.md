@@ -54,6 +54,11 @@ Learn the algorithm and run the example in [market-making.md](docs/market-making
 same quoting algorithm offline with queue, latency, fees, and cash assumptions.
 Demo remains the place to test actual order placement.
 
+The [window forecast study](docs/window-forecasts.md) can estimate Bitcoin
+volatility from public settlements, then compare forecasts with book prices on
+later recordings. The [rebate comparison](docs/research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses)
+separates LB Trading's reported Polymarket and Polymarket US income.
+
 ```bash
 .venv/bin/python -m kalshiquant.cli collect-live YOUR_ACTIVE_REAL_MARKET_TICKER --samples 300 --interval 2
 .venv/bin/python -m kalshiquant.cli backtest-maker data/production/capture-YOUR_RUN_ID.jsonl
@@ -245,12 +250,15 @@ studies/lbtrading/      # external strategy study; not imported by the package
   window_capture.py     # records 15-minute crypto windows with the package's capture code (ADR-035)
   exit_compare.py       # exit floor against the inventory-skew exit on those captures (ADR-035)
   window_binary.py      # fair YES for start-versus-end window contracts
+  window_volatility.py  # prior-week BTC volatility from public settlement averages
+  window_forecasts.py   # timestamped reference inputs to offline forecast files
+  window_evaluate.py    # paired calibration and maker comparisons
   market_match.py       # exact Kalshi/Polymarket game matching, false when unsure
   complement_quotes.py  # event-level YES offers under YES-biased taker flow
   taker_flow.py         # public-tape sample of taker direction
   window_tape.py        # late-window prices of averaged and point-fixed contracts
   round_trips.py        # resting exits a set distance from maker fills: arithmetic and tape replay
-  stats_gauge.py        # recompute LB Trading's published metrics
+  stats_gauge.py        # LB Trading metrics and rebate coverage by venue (repeat --venue to select)
 ```
 
 ## Next Milestones

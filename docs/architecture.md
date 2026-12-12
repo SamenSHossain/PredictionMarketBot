@@ -249,12 +249,13 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 `studies/lbtrading/` holds research that is deliberately not part of the package
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
 cannot place orders. Each file runs on the standard library alone. The capture and
-comparison scripts of experiment 5 (ADR-035) and the reference-forecast bridge
-(ADR-038) also import the local package to read or write its research formats.
+comparison scripts of experiment 5 (ADR-035), the reference-forecast bridge,
+evaluator and volatility study also import the local package for research formats.
 
 | File | Purpose |
 | --- | --- |
 | `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
+| `window_volatility.py` | Estimates fractional volatility from seven UTC days of public BTC settlement averages. Stores raw markets, request, estimate or failure, verifies offline and prepares later reference files (ADR-041) |
 | `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
 | `window_evaluate.py` | Scores one forecast per labelled market at a fixed horizon, compares paired makers with matching lifetimes, retains failed windows, and archives study/package source |
 | `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
@@ -263,12 +264,13 @@ comparison scripts of experiment 5 (ADR-035) and the reference-forecast bridge
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
 | `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions with an optional maker fee, how far past each exit the market first traded, and a sample of resting size at the best prices |
 | `all_markets.py` | The same replay, with each market's maker fee, on a frozen sample of every other Kalshi series that settled markets in a week (ADR-036, rule in `all_markets_rule.json`): lists the period's settled markets in chunks that can be retried, draws markets by volume from strata of series and category pools with anchored close hours as clusters, saves their complete tapes, the fee history and drawn events' fee overrides, reads book sessions that freeze each series' place in the queue, checks the reading on results with no edge, and reads each stratum's confirmatory cell on joint draws of anchored hours |
-| `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
+| `stats_gauge.py` | Recomputes daily metrics and separates lifetime rebates, bonuses and incentives per reported contract. Repeat `--venue` to select venues (ADR-040) |
 | `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
 | `exit_compare.py` | Runs `backtest_maker` on those captures with and without the exit floor under both queue models, sets the results against settlement, and saves the same markets' complete tapes for `round_trips.py report` (ADR-035) |
 
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
+PYTHONPATH=src python3 studies/lbtrading/window_volatility.py verify data/btc-volatility-20261212-observed
 python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
 python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
@@ -297,6 +299,9 @@ python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+See [window forecasts](window-forecasts.md) for volatility collection, explicit gap
+handling, forecast generation and archived evaluation. The evaluator checks
+the model backtest's forecast hash against the generated scoring input.
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets

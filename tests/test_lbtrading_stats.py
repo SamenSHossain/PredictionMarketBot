@@ -36,6 +36,25 @@ class StatsFiles(unittest.TestCase):
 
 
 class GaugeTests(StatsFiles):
+    def test_rebates_are_distinct_from_bonus_incentive_and_interest(self):
+        summary = dict(revenue=-9, fees=1, rebate=6, bonus_rebate=2, incentive=3,
+                       interest=1, profit=2, volume_contracts=2000)
+        result = sg.published_income(summary)
+        self.assertEqual(result["usd"]["trading_after_fees"], -10)
+        self.assertEqual(result["cents_per_contract"]["after_rebate_only"], -0.2)
+        self.assertEqual(result["cents_per_contract"]["after_rebate_and_bonus"], -0.1)
+        self.assertEqual(result["cents_per_contract"]["profit"], 0.1)
+
+    def test_missing_component_or_denominator_stays_unknown(self):
+        summary = dict(revenue=-9, fees=1, profit=2, volume_contracts=100)
+        self.assertIsNone(sg.published_income(summary)["usd"]["after_rebate_only"])
+        summary["rebate"] = 12
+        self.assertIsNone(sg.published_income(summary)["usd"]["after_rebate_and_bonus"])
+        self.assertEqual(sg.published_income(summary)["cents_per_contract"]["after_rebate_only"], 2)
+        for volume in (None, 0, -1):
+            summary["volume_contracts"] = volume
+            self.assertIsNone(sg.published_income(summary)["cents_per_contract"]["profit"])
+
     def test_missing_cells_stay_missing_and_rows_are_ordered(self):
         history = self.history(rows=list(reversed(ROWS)))
         self.assertEqual([row["date"] for row in history], sorted(row.split(",")[0] for row in ROWS))
@@ -129,6 +148,19 @@ class GaugeTests(StatsFiles):
 
 
 class FetchTests(StatsFiles):
+    def test_selected_venue_uses_only_its_own_published_denominator(self):
+        import contextlib
+        import io
+        self.write("polymarket_stats.csv", "\n".join([HEADER, *ROWS]))
+        self.write("polymarket_stats.json", json.dumps(dict(
+            revenue=-9, fees=1, rebate=12, profit=2, volume_contracts=100)))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(sg.main([str(self.path), "--venue", "polymarket"]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["published_income"]["cents_per_contract"]["rebate"], 12)
+        self.assertEqual(report["published_minus_daily_profit"], -28)
+
     def test_fetch_saves_public_files_unchanged_without_credentials(self):
         seen = []
 

@@ -47,7 +47,8 @@ The [example file](../examples/window-reference.json) specifies:
 - Positive `sigma`, a decimal string giving fractional volatility per square-root
   second, and `sigma_as_of`, when that assumption became available. For example,
   50% annual volatility would be `0.5 / sqrt(365 * 86400)` in these units. Estimate
-  it from an earlier period and save the method separately. The bridge uses the
+  it from an earlier period and save the method separately. The BTC workflow
+  below can supply both fields. The bridge uses the
   Gaussian arithmetic-price model already implemented by `WindowContract`.
 - `observations`, strictly ordered by `observed_at`, each with a positive decimal
   string `price` and an `available_at` local receipt timestamp. The receipt must be
@@ -168,10 +169,82 @@ No-fill windows remain in paired summaries. Means across windows are descriptive
 and do not pool their bankrolls. Missing scores stay null.
 
 The output directory must be new. It stores the original manifest, frozen settings,
-copied reference inputs and exact input hashes. The `source/` folder contains the
-package plus all three window-study scripts, with `source-manifest.json` file hashes.
+copied reference inputs and exact input hashes. Even malformed reference files
+within the size limit are copied before validation. The evaluator checks that
+the model backtest loaded exactly the forecast bytes generated for scoring.
+The `source/` folder contains the package, window model, forecast bridge and
+evaluator, with `source-manifest.json` file hashes. Keep upstream volatility
+inputs and the estimator separately.
 For an archived replay use `PYTHONPATH=YOUR_OUTPUT/source`, run the archived
 `source/studies/lbtrading/window_evaluate.py`, pass the original manifest and the same
 CLI settings, and choose a new output directory. Capture files remain at their
 original paths and must match their recorded hashes. Replay from archived source
 is verified in a separate-process test.
+
+## BTC volatility from public settlements
+
+The [public market listing](https://docs.kalshi.com/api-reference/market/get-markets)
+supplies settled KXBTC15M opening targets and final averages. A week of these
+pairs can supply a historical volatility assumption for a later test. They do
+not recover the 60 separate prices in each average or when those prices arrived.
+
+```bash
+PYTHONPATH=src .venv/bin/python studies/lbtrading/window_volatility.py fetch \
+  data/btc-week --end 2026-12-12
+```
+
+The date is the last included close at UTC midnight. The study makes one
+keyless HTTPS GET with a 1,000-market limit for the preceding seven days.
+A complete week has 672 quarter-hour windows. Use a fresh directory for each
+attempt. The December 5–11 example above is expected to **fail the strict check**
+because eight closes were absent when checked. For the separate exploratory
+reading use the following commands, or run only `verify` on the existing snapshot.
+
+```bash
+PYTHONPATH=src .venv/bin/python studies/lbtrading/window_volatility.py fetch \
+  data/btc-volatility-20261212-observed --end 2026-12-12 --allow-gaps
+PYTHONPATH=src .venv/bin/python studies/lbtrading/window_volatility.py verify \
+  data/btc-volatility-20261212-observed
+```
+
+The request, raw response (when received) and estimate or failure remain on
+disk. An oversized response retains only its first 10,000,001 bytes. The gap
+option lists missing closes and uses only observed 15-minute pairs. It never
+connects levels across gaps. A nonempty cursor, duplicate, unexpected duration,
+unrecognized fixing language, inconsistent adjacent values or conflicting
+settlement still fails. If the rule gives a numeric opening target it must match
+both the strike and the preceding final average. These are structural checks.
+Audit the actual settlement terms before using a new rule or index.
+
+For each window use the fractional change from `floor_strike` to
+`expiration_value`. Under the driftless model estimate
+`sigma = sqrt(mean(fractional_change²) / variance_time)`. The variance time is
+`WindowContract.trailing_average(900, 60).variance_time(-59)`, about 880.006
+seconds. This accounts for smoothing at both ends. The estimate approximates
+spot scale with the opening average, ignores cent rounding and assumes stable
+volatility. Adjacent windows can share a fixing. Missing periods can bias it.
+
+`verify` reads local files only. It recomputes the estimate and raw response
+hash and checks request, receipt and availability ordering. Local timestamps
+depend on a trustworthy clock and unaltered records. Use the saved
+`sigma_as_of` from after computation. A later download gets a new timestamp.
+
+To make a version-1 reference for a **later** window, start with the reference
+input described above, omit both volatility fields and give `source` a separate
+`BRTI` word, for example `CF Benchmarks BRTI`. Supply the actual KXBTC15M ticker,
+rule source, sixty one-second fixing times at each boundary fifteen minutes
+apart and honestly timed observations. The estimate must precede the first
+opening sample. Run from the repository root with a new output filename.
+
+```bash
+PYTHONPATH=src .venv/bin/python studies/lbtrading/window_volatility.py prepare \
+  data/btc-volatility-20261212-observed data/btc-template.json \
+  --output data/btc-reference.json > data/btc-preparation.json
+```
+
+This verifies the original week again and inserts the two volatility fields.
+Keep the preparation report with the estimate. Its `reference_sha256` links
+the training history and gaps to the exact reference used by the evaluator.
+The bridge checks the ticker, final fixing, freshness and due samples when the
+capture is supplied. Each forecast file records sigma and its availability.
+See [the first measurement](research-2026-12-12.md#bitcoin-volatility-from-settled-windows).

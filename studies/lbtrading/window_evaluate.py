@@ -26,9 +26,10 @@ DEFAULT_SIMULATION = SimulationPolicy(latency_seconds=Decimal('0.25'), quote_ttl
 
 
 def _json(path, value):
-    raw = json.dumps(wire(value), indent=2, allow_nan=False) + '\n'
-    with path.open('x', encoding='utf-8') as handle:
+    raw = (json.dumps(wire(value), indent=2, allow_nan=False) + '\n').encode()
+    with path.open('xb') as handle:
         handle.write(raw)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _source_files():
@@ -167,27 +168,31 @@ def evaluate_windows(manifest_path: Path, output: Path, *, quotes: QuotePolicy |
         try:
             reference_path = manifest_path.parent / window['reference']
             capture_path = manifest_path.parent / window['capture']
-            reference, expected_hash = load_reference(reference_path)
+            with reference_path.open('rb') as handle:
+                reference_raw = handle.read(LIMIT + 1)
+            if len(reference_raw) > LIMIT:
+                raise ModelError('Reference file exceeds the 5 MB limit')
+            frozen_reference = directory / 'reference.json'
+            frozen_reference.write_bytes(reference_raw)
+            reference, expected_hash = load_reference(frozen_reference)
             if reference['ticker'] in tickers:
                 raise ModelError('Each ticker may appear only once, including failed windows')
             tickers.add(reference['ticker'])
             close = reference['end_times'][-1]
             outcome = _outcome(window['outcome'], close)
-            # Freeze the exact reference bytes and refuse changes between validation and copy.
-            reference_raw = reference_path.read_bytes()
-            if hashlib.sha256(reference_raw).hexdigest() != expected_hash:
-                raise ModelError('Reference input changed during evaluation')
-            frozen_reference = directory / 'reference.json'
-            frozen_reference.write_bytes(reference_raw)
             forecasts = build_forecasts(frozen_reference, capture_path, max_reference_age=max_reference_age)
+            if forecasts['provenance']['reference_sha256'] != expected_hash:
+                raise ModelError('Reference input changed during evaluation')
             forecast_path = directory / 'forecasts.json'
-            _json(forecast_path, forecasts)
+            forecast_hash = _json(forecast_path, forecasts)
             expected_capture = forecasts['provenance']['capture_sha256']
             reports = {}
             for name, supplied in (('model', forecast_path), ('book', None)):
                 report = backtest_maker(capture_path, quotes, simulation, forecast_path=supplied)
                 if report['input_sha256'] != expected_capture:
                     raise ModelError('Capture changed during paired backtests')
+                if supplied is not None and report['forecast_sha256'] != forecast_hash:
+                    raise ModelError('Forecasts changed between scoring input and backtest')
                 _json(directory / f'{name}-backtest.json', report)
                 reports[name] = {key: report[key] for key in (
                     'fill_count', 'contracts_filled', 'fees', 'simulated_midpoint_pnl',

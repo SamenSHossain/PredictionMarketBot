@@ -165,6 +165,26 @@ class WindowEvaluationTests(TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('Capture changed', result['windows'][0]['error'])
 
+    def test_invalid_reference_is_frozen_even_for_failed_window(self):
+        raw = b'{"schema_version":'
+        (self.root / 'one-ref.json').write_bytes(raw)
+        result = self.run_evaluation()
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual((self.output / 'window-000/reference.json').read_bytes(), raw)
+
+    def test_scoring_and_backtest_must_use_the_same_forecasts(self):
+        original = window_evaluate.backtest_maker
+
+        def changed(*args, **kwargs):
+            path = kwargs['forecast_path']
+            path.write_bytes(path.read_bytes() + b' ')
+            return original(*args, **kwargs)
+
+        with patch.object(window_evaluate, 'backtest_maker', side_effect=changed):
+            result = self.run_evaluation()
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('Forecasts changed', result['windows'][0]['error'])
+
     def test_cli_and_archived_source_reproduce_from_another_directory(self):
         self.manifest.write_text(json.dumps(self.data))
         command = [sys.executable, str(ROOT/'studies/lbtrading/window_evaluate.py'), str(self.manifest),

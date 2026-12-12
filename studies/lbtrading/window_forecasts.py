@@ -138,6 +138,7 @@ def build_forecasts(reference_path: Path, capture_path: Path, *, max_reference_a
     return {'schema_version': 1, 'ticker': reference['ticker'], 'forecasts': forecasts,
             'provenance': {'reference_sha256': reference_hash, 'capture_sha256': digest.hexdigest(),
                            'capture_complete': complete, 'rule_source': reference['rule_source'],
+                           'sigma': str(reference['sigma']), 'sigma_as_of': reference['sigma_as_of'].isoformat(),
                            'max_reference_age_seconds': max_reference_age,
                            'bridge_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                            'model_sha256': hashlib.sha256(Path(window_binary.__file__).read_bytes()).hexdigest()}}
