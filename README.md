@@ -320,3 +320,6 @@ Current code slices and suggested commit messages:
 - Experiment 5 blind exit: `Set the exit floor against the blind exit and correct section 7`
 - Experiment 5 final review: `Apply the final review of section 7 and cover two untested guards`
 - Experiment 5 wording review: `Correct what section 7 says was seen early and how the methods differ`
+- Round-trip fees: `Charge maker fees in the round-trip replay, rounded per fill`
+- Experiment 6 rule: `Freeze experiment 6's rule before fetching any tape (ADR-036)`
+- Experiment 6 code: `Add experiment 6's sample, fetch, book sessions and frozen reading`

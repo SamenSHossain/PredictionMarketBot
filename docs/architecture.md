@@ -258,7 +258,8 @@ experiment 5 (ADR-035), which import the package to write and read its captures.
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
-| `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions, how far past each exit the market first traded, and a sample of resting size at the best prices |
+| `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions with an optional maker fee, how far past each exit the market first traded, and a sample of resting size at the best prices |
+| `all_markets.py` | The same replay, with each market's maker fee, on a frozen sample of every other Kalshi series that settled markets in a week (ADR-036, rule in `all_markets_rule.json`): lists the period's settled markets in chunks that can be retried, draws markets by volume from strata of series and category pools with anchored close hours as clusters, saves their complete tapes, the fee history and drawn events' fee overrides, reads book sessions that freeze each series' place in the queue, checks the reading on results with no edge, and reads each stratum's confirmatory cell on joint draws of anchored hours |
 | `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
 | `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
 | `exit_compare.py` | Runs `backtest_maker` on those captures with and without the exit floor under both queue models, sets the results against settlement, and saves the same markets' complete tapes for `round_trips.py report` (ADR-035) |
@@ -280,6 +281,13 @@ PYTHONPATH=src python3 studies/lbtrading/exit_compare.py compare data/exp5/rec d
 PYTHONPATH=src python3 studies/lbtrading/exit_compare.py tapes data/exp5/rec data/exp5/tapes
 python3 studies/lbtrading/round_trips.py report data/exp5/tapes > data/exp5/blind_lot100.json
 python3 studies/lbtrading/round_trips.py report data/exp5/tapes --lot 1 > data/exp5/blind_lot1.json
+python3 studies/lbtrading/all_markets.py scan data/exp6/universe --first 1796323973 --last 1796928772
+python3 studies/lbtrading/all_markets.py draw data/exp6/universe data/exp6/sample
+python3 studies/lbtrading/all_markets.py fetch data/exp6/sample
+python3 studies/lbtrading/all_markets.py books data/exp6/sample
+python3 studies/lbtrading/all_markets.py places data/exp6/sample
+python3 studies/lbtrading/all_markets.py null-check data/exp6/sample
+python3 studies/lbtrading/all_markets.py report data/exp6/sample --workers 4 > data/exp6/report.json
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
@@ -318,6 +326,29 @@ how many markets each series listed. `depth` adds `depth.csv`, which `report`
 summarises by price band. `report --marks sides` values open contracts between the
 last taker buy and the last taker sale instead of at the last print. The exit rule in
 that file is a study function and is not wired into the maker.
+`all_markets.py scan` writes the venue's list of series to `series.json` and each
+chunk of close times to `chunks/<first>-<last>.jsonl` (one settled market per line,
+with the fields `draw` reads) once all its pages are read; a chunk that keeps failing
+is named in `scan_meta.json` and in the run's line of `scan_log.jsonl`, and the next
+run lists only the chunks that are missing. `draw` refuses an incomplete scan and
+writes `sample.json`: the SHA-256 of the rule file and of the listing, the draw's
+settings, how many listed markets were left out and why, each stratum (kind, member
+series, volume, anchored hours, expected distinct hours, the systematic start and step,
+and the tickers of its hits), each kept series' stratum and fee type, and each drawn
+market in fetch order with its anchored hour, hits and weight. `fetch` adds
+`tapes/<ticker>.csv` (every print but block trades, oldest first, in the columns
+`round_trips.py` saves), `fee_changes.jsonl` (the venue's fee history at the start and
+end of each run), `events.json` (each audited event's fee override, or why it could not
+be read) and `fetch_log.jsonl` (one line per attempt: saved, failed with its reason, or
+over the page cap with the listed volume), and skips what is saved or settled, so a run
+that stops can be started again. `books` appends one session's rows to `depth.csv`
+(the columns of `round_trips.py depth` and the session's start) and the session's
+choices, counts and failures to `books_meta.json`. `places` writes `places.json` (each
+series' place, the place one step back, and the books behind it) from the sessions that
+count; its SHA-256 is committed before `report` runs. `null-check` writes
+`null_check.json`. `report` needs `places.json`, replays only tapes that the fetch log
+records as saved, and prints the reading, the pooled row, the sensitivities, the
+exploratory rows and the maker account.
 Results, verification status and limits are in
 [the 2026-12-10 research note](research-2026-12-10.md).
 
