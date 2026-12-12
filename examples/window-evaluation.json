@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "windows": [
+    {
+      "id": "synthetic-hourly-window",
+      "reference": "window-reference.json",
+      "capture": "maker-capture.jsonl",
+      "outcome": {
+        "result": "yes",
+        "available_at": "2026-12-08T13:00:01+00:00",
+        "source": "Fabricated settlement for the synthetic TEST example"
+      }
+    }
+  ]
+}

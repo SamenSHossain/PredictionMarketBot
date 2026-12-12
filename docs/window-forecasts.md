@@ -96,7 +96,18 @@ resolution index for the same windows. Include every opening-average sample and
 closing-average sample that is due during the capture. Preserve local receipt times,
 the audited rule, and a volatility assumption estimated before the test period.
 The existing production recordings do not contain those underlying-index prices.
-No additional trading credential supplies this missing history.
+Kalshi documents a CF Benchmarks passthrough for current and historical index values.
+It requires authenticated production requests and an account with the appropriate
+data entitlement. This access has not been tested in this project. Documentation
+was checked on 2026-12-12. [Kalshi data access](https://docs.kalshi.com/cfbenchmarks/rest-passthrough)
+
+An historical download does not establish when a price was originally received.
+Kalshi also notes that values obtained after expiry can reflect later revisions.
+Collect live receipt times for a prospective test, or obtain an as-published archive
+with that evidence. Historical prices can help estimate volatility, but should not
+be backdated into the bridge's availability field as if they were observed locally.
+Each contract's settlement terms still determine its actual fixing schedule.
+[Kalshi crypto pricing explanation](https://help.kalshi.com/en/articles/13823838-crypto-markets)
 
 Fix the hypothesis, volatility method, fee and latency assumptions before collecting
 new windows. Compare the model with the existing book reference on those same
@@ -104,3 +115,63 @@ windows, then use separate events/days to confirm the result. Keep no-fill perio
 losses, gaps and unavailable fixing samples in the research record. Synthetic checks
 verify causal selection and integration, including an actual simulated fill. They
 provide no estimate of forecast calibration or real returns.
+
+## Evaluate predictions and matched backtests
+
+`window_evaluate.py` accepts a manifest of up to 100 windows. Each row gives a unique
+`id`, `capture` and `reference` paths relative to the manifest, and an `outcome`.
+The outcome is either null for an unresolved/unlabelled market, or an object with
+`result` (`yes` or `no`), `available_at` at or after its final fixing, and `source`
+identifying the settlement evidence. Duplicate captures are rejected before output
+creation. Duplicate tickers are retained as failed windows so they cannot inflate
+the scored sample. The original labels are frozen before evaluation and kept out of
+forecast generation.
+
+```bash
+PYTHONPATH=src .venv/bin/python studies/lbtrading/window_evaluate.py \
+  examples/window-evaluation.json --output-dir data/window-evaluation-example \
+  --score-seconds-to-close 3585 --score-tolerance 10
+```
+
+This checked-in example has fabricated index prices and a fabricated YES outcome.
+It validates the complete command. Its results describe that fixture only.
+The default scoring horizon for real inputs is 300 seconds before close with a
+30-second tolerance. Select the closest observation whose time remaining is between
+300 and 330 seconds, using clock time before checking quote quality. A missing or
+crossed book at the selected observation leaves the score unavailable; another time
+is not substituted. Missing horizons and unknown labels remain explicit.
+
+The output gives the model probability, raw book midpoint, Brier scores (squared
+probability errors, where smaller is better), and ten fixed probability bins with
+mean prediction and observed YES frequency. It scores at most one observation per
+ticker. Calibration counts are market counts rather than repeated frame counts.
+Markets can still be correlated; distinct closing times and UTC days are recorded.
+There is no automated significance or profitability decision.
+
+The same command runs the index-driven maker and the book-driven adaptive maker
+with identical policies, bankroll, quote lifetime and placement latency. Defaults
+use two-second lifetimes and a quarter-second latency. `--lifetime` changes both
+forecast freshness and quote TTL; latency must leave a usable quote lifetime.
+This avoids confounding the price reference with different quote lifetimes. Each
+backtest starts independently. Maker fees, rounding and exit fees are explicit
+assumptions in `settings.json`; the library entry point also accepts `QuotePolicy`
+and `SimulationPolicy` for measured fee/queue/latency sensitivities. The accuracy
+baseline is the raw midpoint, while the trading control uses the existing adaptive
+planner with its microprice/smoothing defaults.
+
+Each window keeps the forecast file, model and book backtests, fixed-horizon score,
+settlement P&L when labelled, hypothetical book-exit P&L, paired differences and
+quality counts. Settlement P&L uses cash plus holdings' labelled payouts, including
+entry fees. It is separate from the hypothetical exit estimate. Failed windows are
+listed alongside successful ones, and the command exits nonzero if any window fails.
+No-fill windows remain in paired summaries. Means across windows are descriptive
+and do not pool their bankrolls. Missing scores stay null.
+
+The output directory must be new. It stores the original manifest, frozen settings,
+copied reference inputs and exact input hashes. The `source/` folder contains the
+package plus all three window-study scripts, with `source-manifest.json` file hashes.
+For an archived replay use `PYTHONPATH=YOUR_OUTPUT/source`, run the archived
+`source/studies/lbtrading/window_evaluate.py`, pass the original manifest and the same
+CLI settings, and choose a new output directory. Capture files remain at their
+original paths and must match their recorded hashes. Replay from archived source
+is verified in a separate-process test.

@@ -881,3 +881,25 @@ forecast lifetime and placement latency need separate assumptions. Tests cover
 future-data independence, delayed observations, point and averaged fixings, failure
 before export, exclusive output creation and a fill through the existing backtester.
 See [the schema, example and data requirements](window-forecasts.md).
+
+## ADR-039 — Evaluate reference forecasts at a fixed horizon and match execution timing
+
+Accepted 2026-12-12. Add an offline window evaluator using the existing forecast
+bridge and maker backtester. Score at most one forecast per unique market, selected
+by a declared time-to-close horizon before reading its book quality or result. Pair
+the model's Brier score and calibration bins with raw midpoint probabilities. Retain
+unlabelled markets, missing horizons and invalid inputs explicitly. Keep settlement
+labels separate from model inputs and require their availability after final fixing.
+
+Give model and book maker comparisons equal quote lifetimes and latency assumptions.
+Report both settlement and hypothetical book-exit P&L with each window's own bankroll.
+Freeze the manifest and settings, copy reference inputs, check capture hashes across
+passes, and archive package plus study sources. Failed windows preserve artifacts and
+return a nonzero CLI status while other windows continue. Counts of closing times
+and UTC days expose repeated/correlated samples; summaries remain descriptive.
+
+The runnable synthetic example is also exercised in CI. Real calibration and returns
+await aligned, honestly timestamped index data and settlement evidence. Current
+Kalshi documentation provides an authenticated CF Benchmarks data path requiring
+account entitlement; prospective collection or as-published history is needed to
+address receipt timing and revisions. See [evaluation and data access](window-forecasts.md).

@@ -256,6 +256,7 @@ comparison scripts of experiment 5 (ADR-035) and the reference-forecast bridge
 | --- | --- |
 | `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
 | `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
+| `window_evaluate.py` | Scores one forecast per labelled market at a fixed horizon, compares paired makers with matching lifetimes, retains failed windows, and archives study/package source |
 | `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |

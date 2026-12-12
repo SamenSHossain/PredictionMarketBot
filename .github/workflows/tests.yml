@@ -26,3 +26,7 @@ jobs:
       - run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - run: git diff --check
       - run: python -m kalshiquant.cli research-compare examples/maker-capture.jsonl --output-dir /tmp/kq-example
+      - run: >-
+          python studies/lbtrading/window_evaluate.py examples/window-evaluation.json
+          --output-dir /tmp/kq-window-evaluation
+          --score-seconds-to-close 3585 --score-tolerance 10
