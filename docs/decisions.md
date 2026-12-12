@@ -754,7 +754,8 @@ Costs and limits:
   exit's fills (ADR-034).
 - A confirmed lead is a lead for demo-only testing, not a profitability claim.
 
-See section 8 of [the research note](research-2026-12-10.md).
+The implementation and frozen rule are recorded here. A completed experiment-6
+reading is not yet included in the research note.
 
 ### Amendment, 2026-12-12, before any replay
 
@@ -847,3 +848,18 @@ the reviewer's example (100 contracts filled at 0.51 by ten prints), at $0.0001 
 confirmatory cell overstates the result by 0.0006 cents per entry contract; at the cent
 the overstatement is 0.06 cents. The cent stress therefore understates the fee and is not
 a conservative bound.
+
+## ADR-037 — Retain microprice after the reference comparison
+
+Accepted 2026-12-12. Compare the current maker's microprice and midpoint references
+in otherwise identical policy pairs, alongside the earlier tighter policy and cash.
+Use every available local capture, three later windows, and the existing queue,
+latency and fee stresses. Keep the original evidence thresholds and save full input
+hashes, policies and archived source through `research-compare`.
+
+This is retrospective research on previously examined recordings. The 800 cases
+reuse ten captures from one UTC day. All fail the evidence screen. Midpoint worsens
+the current-default mean under each stress. It improves the tighter policy under
+normal timing but reverses under slow execution. Retain the microprice default.
+The next pricing change needs new events/days recorded after its hypothesis and
+settings are fixed. See [the result and reproduction command](research-2026-12-12.md).
