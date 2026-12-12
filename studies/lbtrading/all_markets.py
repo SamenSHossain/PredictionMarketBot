@@ -774,8 +774,8 @@ def places(directory: Path, queues: Sequence[float] = QUEUES) -> dict:
     """Each drawn series' place in the queue from all its book rows (the frozen rule); write ``places.json``.
 
     Every row of a session that ``books_meta.json`` records as finished with ``BOOK_READS``
-    reads enters; a stopped session appended rows but left no record, and its rows are left
-    out and counted, as is a row that cannot be read. Of the finished sessions, those that
+    reads enters. The rows of any other session (a stopped one appended rows but left no
+    record) are left out and counted, as is a row that cannot be read. Of the finished sessions, those that
     ``_valid_sessions`` keeps count. A series with at least ``LEAST_BOOK_ROWS`` rows between
     10 and 90 cents, from at least ``LEAST_BOOK_MARKETS`` distinct markets, with such rows in
     at least ``LEAST_SESSIONS`` counted sessions, is placed by ``place_in_queue`` over all its
@@ -1219,10 +1219,11 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
 
     The places must have been frozen (``places.json``). Each market's weight is recomputed
     from its stratum's draws whose markets were replayed: ``n * V / (m * v)``. A drawn market
-    whose tape is over the page cap, that failed for a fixed reason in two runs, or whose
+    whose tape is over the rule's page cap, that failed for a fixed reason in two runs, or whose
     maker fee is refused, is lost; one that ``fetch`` would still try leaves its stratum
-    incomplete. Once fetching has stopped, ``still_failing_lost`` counts a market whose
-    requests still fail as lost, as the rule's "could not be saved" does. The confirmatory
+    incomplete. Once fetching has stopped, ``still_failing_lost`` counts a market whose last
+    attempt failed because its requests kept failing as lost, as the rule's "could not be
+    saved" does. The confirmatory
     cell of each market is the one-cent exit
     at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
     rounded up to $0.0001 a fill; ``read_strata`` reads the strata on joint draws of anchored
@@ -1256,7 +1257,8 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     attempted = {entry["ticker"] for entry in _log_entries(directory) if "ticker" in entry}
     settled = _settled_failures(directory, MAX_PAGES)
     if still_failing_lost:          # fetching has stopped: a market whose requests still fail could not be saved (the rule's "lost")
-        last = {entry["ticker"]: entry.get("reason") for entry in _log_entries(directory) if entry.get("status") == "failed" and "ticker" in entry}
+        last = {entry["ticker"]: entry.get("reason") if entry.get("status") == "failed" else None   # each market's last attempt
+                for entry in _log_entries(directory) if "ticker" in entry}
         settled = settled | {ticker: "requests kept failing when fetching stopped" for ticker, reason in last.items()
                              if reason == RETRYABLE and ticker not in settled}
     jobs, used, lost_markets, lost_list, status, defaulted = [], [], Counter(), [], {}, Counter()
@@ -1580,7 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--marks", choices=(MARK_LAST, MARK_SIDES), default=MARK_LAST)
     show.add_argument("--workers", type=int, default=1)
     show.add_argument("--still-failing-lost", action="store_true",
-                      help="fetching has stopped: count markets whose requests still fail as lost (the rule's reading)")
+                      help="fetching has stopped: count markets whose last attempt's requests kept failing as lost (the rule's reading)")
     confirming = commands.add_parser("confirm", help="confirm the period's leads from the two weeks' report outputs (Holm)")
     confirming.add_argument("period_report", type=Path)
     confirming.add_argument("confirmation_report", type=Path)

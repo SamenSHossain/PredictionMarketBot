@@ -342,8 +342,9 @@ each drawn market in fetch order with its anchored hour, hits and weight. `fetch
 `tapes/<ticker>.csv` (every print but block trades, oldest first, in the columns
 `round_trips.py` saves), `fee_changes.jsonl` (the venue's fee history at the start and
 end of each run), `events.json` (each audited event's fee override, or why it could not
-be read; a failed read is tried again by the next run), `fetch_log.jsonl` (one line per
-attempt: saved, failed with its reason, or over the page cap with the listed volume) and
+be read; a failed read is tried again for the event's next drawn market and by later
+runs, until 60 events have been read), `fetch_log.jsonl` (one line per attempt: saved,
+failed with its reason, or over the page cap with the listed volume) and
 `fetch_meta.json` (the run's counts, with the markets left, those still to try and those
 whose requests kept failing). It skips what is saved or settled (a tape over the page
 cap, or a market whose failure would repeat, after two runs), so a run that stops can be
@@ -363,12 +364,12 @@ and smallest p-value. `report` needs `places.json` and a saved fee history. It r
 every tape on disk, counts a market lost when its tape is over the rule's page cap, a
 failure that would repeat came in two runs or its fee is refused, and not finished while
 `fetch` would still try it; once fetching has stopped, `--still-failing-lost` counts a
-market whose last failure was requests that kept failing as lost. It refuses frozen
-places it did not replay. With another sample's `places.json` (the confirmation week) a
-series that file does not place is placed last and counted. It prints the reading, the
-pooled row, the exploratory sensitivities (the block ones re-read only the primary read
-set, and are description only with fewer clusters than the gate's 20 hours), the
-exploratory rows (unread strata and categories with point values only, marked not
+market whose last attempt failed because its requests kept failing as lost. It refuses
+frozen places it did not replay. With another sample's `places.json` (the confirmation
+week) a series that file does not place is placed last and counted. It prints the
+reading, the pooled row, the exploratory sensitivities (the block ones re-read only the
+primary read set, and are description only with fewer clusters than the gate's 20 hours),
+the exploratory rows (unread strata and categories with point values only, marked not
 readable), the maker account, and whether it ran at the frozen settings. `confirm` reads
 the period's leads in the confirmation week's report: drawn as the same kind of stratum,
 read with a lower quantile above zero, at the same `places.json`, and Holm over all of

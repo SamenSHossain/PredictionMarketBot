@@ -134,6 +134,7 @@ class FrozenRuleTests(TestCase):
                   "report": {"thresholds": all_markets.THRESHOLDS, "lot": all_markets.LOT, "delay": all_markets.DELAY, "queues": all_markets.QUEUES,
                              "resamples": all_markets.READ_DRAWS, "marks": round_trips.MARK_LAST, "seed": all_markets.SEED},
                   "fetch": {"max_pages": all_markets.MAX_PAGES, "audit_events": all_markets.AUDIT_EVENTS},
+                  "places": {"queues": all_markets.QUEUES},
                   "books": {"reads": all_markets.BOOK_READS, "gap": all_markets.BOOK_GAP, "per_series": all_markets.BOOK_MARKETS},
                   "null_check": {"runs": all_markets.NULL_RUNS, "resamples": all_markets.READ_DRAWS, "seed": all_markets.SEED},
                   "confirm": {"alpha": all_markets.CONFIRM_ALPHA},
@@ -143,7 +144,7 @@ class FrozenRuleTests(TestCase):
             got = defaults(getattr(all_markets, name))
             self.assertEqual({key: got[key] for key in want}, want, name)
         seen, kept = {}, {}
-        commands = {"scan": ["scan", "x", "--first", "1", "--last", "2"], "report": ["report", "x"], "fetch": ["fetch", "x"], "books": ["books", "x"], "null_check": ["null-check", "x"],
+        commands = {"scan": ["scan", "x", "--first", "1", "--last", "2"], "report": ["report", "x"], "fetch": ["fetch", "x"], "places": ["places", "x"], "books": ["books", "x"], "null_check": ["null-check", "x"],
                     "confirm": ["confirm", "a", "b"], "draw": ["draw", "u", "x"]}
         for name in commands:
             kept[name] = getattr(all_markets, name)
@@ -183,22 +184,28 @@ class ScanTests(TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             self.assertIsNone(all_markets._listed_at(folder))                          # nothing scanned yet
-            before = time.time()
-            scan(FakeReader(listing_handler(markets)), folder, FIRST, LAST)
+            asked, listing = {}, listing_handler(markets)
+
+            def handler(path, params):
+                if path == "/series":
+                    asked["at"] = time.time()
+                return listing(path, params)
+            scan(FakeReader(handler), folder, FIRST, LAST)
             read_at = json.loads((folder / "series.json").read_text())["read_at"]
-            self.assertTrue(before <= read_at <= time.time())
-            with open(folder / "scan_log.jsonl", "a") as handle:                       # an earlier logged start does not override it
-                handle.write(json.dumps({"started": 5}) + "\n")
+            self.assertTrue(asked["at"] <= read_at <= time.time())                     # when the answer came, not when the run began
+            with open(folder / "scan_log.jsonl", "a") as handle:                       # earlier logged starts do not override it
+                handle.write(json.dumps({"started": 5}) + "\n" + json.dumps({"started": 7}) + "\n")
             self.assertEqual(all_markets._listed_at(folder), read_at)
             listing = json.loads((folder / "series.json").read_text())
             del listing["read_at"]                                                     # a listing saved before read_at was recorded
             (folder / "series.json").write_text(json.dumps(listing))
-            self.assertEqual(all_markets._listed_at(folder), 5.0)                      # the first logged run's start
+            self.assertEqual(all_markets._listed_at(folder), 5.0)                      # the smallest logged start
             for bad in (True, "soon", float("nan"), None):                             # not a time: the log's start again
                 (folder / "series.json").write_text(json.dumps({**listing, "read_at": bad}))
                 self.assertEqual(all_markets._listed_at(folder), 5.0, bad)
-            (folder / "series.json").write_text("[]")
-            self.assertEqual(all_markets._listed_at(folder), 5.0)
+            for broken in ("[]", "{"):
+                (folder / "series.json").write_text(broken)
+                self.assertEqual(all_markets._listed_at(folder), 5.0, broken)
             (folder / "series.json").write_text(json.dumps(listing))
             self.assertEqual(sorted(read_universe(folder)[1]), sorted(BY_TICKER))
 
@@ -1004,19 +1011,35 @@ class ReportTests(TestCase):
         self.assertEqual(stopped["markets"]["not finished"], 2)                         # fetch would try each once more
         self.assertNotIn("requests kept failing when fetching stopped", stopped["markets"]["lost_by_reason"])
 
-    def test_a_tape_over_a_smaller_page_cap_than_the_rules_is_not_lost(self):
-        over = {"ticker": "CCC-OPEN", "status": "over the page cap", "pages": 4, "volume_fp": "9.00"}
+    def test_at_the_stop_a_settled_market_keeps_its_reason_and_event_lines_are_not_markets(self):
         with tempfile.TemporaryDirectory() as name:
             copy = Path(name) / "sample"
             shutil.copytree(self.sample, copy)
             with open(copy / "fetch_log.jsonl", "a") as handle:
-                handle.write("\n" + json.dumps({**over, "max_pages": 4}) + "\n")
+                handle.write("\n" + json.dumps({"ticker": "AAA-LOST", "status": "failed", "reason": "request kept failing"}) + "\n")
+                handle.write(json.dumps({"event": "CCC-E9", "status": "failed", "error": "request kept failing"}) + "\n")
+            stopped = report(copy, thresholds=(0.01, 0.02), resamples=60, still_failing_lost=True)
+        self.assertEqual(stopped["markets"]["lost_by_reason"]["failed twice"], 1)                       # AAA-LOST, settled before
+        self.assertEqual(stopped["markets"]["lost_by_reason"]["requests kept failing when fetching stopped"], 1)    # BBB-RETRY only
+
+    def test_a_tape_over_a_smaller_page_cap_than_the_rules_is_not_lost(self):
+        smaller = all_markets.MAX_PAGES - 1
+        over = {"ticker": "CCC-OPEN", "status": "over the page cap", "pages": smaller, "volume_fp": "9.00"}
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            with open(copy / "fetch_log.jsonl", "a") as handle:      # requests that kept failing, then a run at a smaller cap
+                handle.write("\n" + json.dumps({"ticker": "CCC-OPEN", "status": "failed", "reason": "request kept failing"}) + "\n")
+                handle.write(json.dumps({**over, "max_pages": smaller}) + "\n")
             small = report(copy, thresholds=(0.01, 0.02), resamples=60)
+            stopped = report(copy, thresholds=(0.01, 0.02), resamples=60, still_failing_lost=True)
             with open(copy / "fetch_log.jsonl", "a") as handle:
                 handle.write(json.dumps({**over, "max_pages": all_markets.MAX_PAGES}) + "\n")
             capped = report(copy, thresholds=(0.01, 0.02), resamples=60)
         self.assertEqual(small["markets"]["not finished"], 2)            # BBB-RETRY and CCC-OPEN: fetch at the rule's cap would try it
         self.assertNotIn("over the page cap", small["markets"]["lost_by_reason"])
+        self.assertEqual(stopped["markets"]["not finished"], 1)          # CCC-OPEN's last attempt read its pages: it is not still failing
+        self.assertEqual(stopped["markets"]["lost_by_reason"]["requests kept failing when fetching stopped"], 1)    # BBB-RETRY
         self.assertEqual(capped["markets"]["lost_by_reason"]["over the page cap"], 1)
         self.assertEqual(capped["markets"]["not finished"], 1)
 
@@ -1237,6 +1260,18 @@ class ReadPathTests(TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.folder.cleanup()
+
+    def test_the_report_counts_prints_after_the_close(self):
+        self.assertEqual((self.one["prints_after_close"], self.two["prints_after_close"]), (0, 0))
+        market = self.drawn[0]
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(Path(self.folder.name) / "sample", copy)
+            late = [Print(0, market["close_ts"] + 60 * number, market["ticker"], True, 10.0, 0.51) for number in (1, 2)]
+            write_tape(copy, market["ticker"], self.tapes[market["ticker"]] + late, market["close_ts"])
+            result = report(copy, resamples=40)
+        self.assertEqual(result["prints_after_close"], 2)
+        self.assertEqual(result["prints"], self.one["prints"] + 2)
 
     def direct_sums(self):
         used = [item for item in self.drawn if item["series"] not in ("BAD", "OBAD")]

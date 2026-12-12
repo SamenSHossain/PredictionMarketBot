@@ -761,10 +761,10 @@ See section 8 of [the research note](research-2026-12-10.md).
 Recorded before any tape was replayed and before `places.json` was frozen. Nothing of the
 replay had been seen, only the fetch's progress and book session 1.
 
-**Null check.** First run 20:34–20:38 UTC; reruns at 21:29–21:33 and 21:52–21:56 UTC with
-added fields, the earlier fields identical each time (a scratch run of the same code, ending
-21:26, gave the second run's bytes). 200 runs of each shape, 4,000 draws, on the drawn
-strata, hours and weights (sample `382301f9…`):
+**Null check.** First run 20:34–20:38 UTC; reruns at 21:29–21:33 and 21:51–21:56 UTC with
+added fields, the earlier fields identical each time (a scratch run of the same
+null-check code, ending 21:26, gave the second run's bytes). 200 runs of each shape,
+4,000 draws, on the drawn strata, hours and weights (sample `382301f9…`):
 
 | No-edge shape | Runs with a lead | Mean leads | Strata read | Read strata with lower quantile above zero | Runs whose count beats the null's 95th |
 |---|---|---|---|---|---|
@@ -809,8 +809,8 @@ mechanics and tests. Each correction changes only what it says.
     neither the market nor the listing. The listing was read by a probe at 18:52:35 UTC on
     2026-12-12 and copied into the universe folder before any scan run (`scan` keeps a
     listing it finds), so the code took the start of the first logged scan run, 19:35:09
-    UTC. No saved change is scheduled after 2026-09-03, so no maker rate moves. `scan` now saves the listing's read time with it (`read_at`), and
-    the code prefers that.
+    UTC. No saved change is scheduled after 2026-09-03, so no maker rate moves. `scan` now
+    saves the listing's read time with it (`read_at`), and the code prefers that.
   - A change that repeats the fee in force is no change.
   - A change strictly between a market's open and close refuses the market; one at the
     close comes after it.
@@ -850,13 +850,14 @@ mechanics and tests. Each correction changes only what it says.
 - Places, decided before `places.json` is frozen.
   - Every row of a session that `books_meta.json` records as finished with ten reads enters
     `place_in_queue`, as the rule's "all of a series' rows" says.
-  - Rows of a stopped session, and rows that cannot be read, are left out and counted
-    (`rows_of_unfinished_sessions` and `rows_unreadable` in `places.json`).
+  - Rows of any other session (a stopped one leaves no record), and rows that cannot be
+    read, are left out and counted (`rows_of_unfinished_sessions` and `rows_unreadable` in
+    `places.json`).
   - The two-session test counts only sessions on different UTC days at least three hours
     apart.
   - With the two planned sessions none of this changes anything.
-  - From session 2, `books_meta.json` records each chosen market's status; session 1
-    recorded counts by status only.
+  - From session 2, `books_meta.json` records each chosen market's status and the counts
+    by status; session 1 ran before either was added and recorded neither.
 - Confirmation (`confirm`).
   - The confirmation week's sample is replayed at the period's `places.json` (the same
     SHA-256). A drawn series that file does not place is placed last, and counted.
@@ -876,7 +877,7 @@ before anything was replayed. Where one could move a figure:
   code leaves its stratum incomplete while its requests keep failing. If any is still
   failing when fetching stops, this entry will list it, and the report will be read both
   ways: as the code reads it, and with `report --still-failing-lost`, which counts a market
-  lost when its last failure was requests that kept failing, as the rule does.
+  lost when its last attempt failed because its requests kept failing, as the rule does.
 - Places: with the two planned sessions both finished, the places are the same however
   the sessions are counted.
 - Report: point values without intervals, the labels on the sensitivities and the
@@ -884,26 +885,26 @@ before anything was replayed. Where one could move a figure:
 
 **Tests.** The tests now pin:
 - the rule file's SHA-256, and against it the constants and each command's keyword and
-  command-line defaults, among them the scan's chunk, the draw's grids and the report's
-  still-failing option, off;
+  command-line defaults, among them the scan's chunk, the draw's grids, the places' queues
+  and the report's still-failing option, off;
 - the gate at each boundary;
 - the read path through `report` against direct replays, with one worker and with two,
-  with the fee rows, prints after the close and the block sensitivities' description-only
-  flag;
+  with the fee rows, the count of prints after the close and the block sensitivities'
+  description-only flag;
 - the draw's sequence over ten seeds, and a series at exactly the least hours;
 - the null check's arguments, its shared draws and its counts per run;
 - the confirmation week's end and length, and a lower quantile of exactly zero there;
 - the listing's read time, the rows of unfinished sessions, each chosen market's status,
-  and which unsaved markets `report` counts lost.
+  and which unsaved markets `report` counts lost, with and without `--still-failing-lost`.
 
-Four batches of mutants were run, the last on the final code with the first three rerun
-on it: all 94 distinct mutants were caught (three whose code moved were rerun in the
-fourth batch). One mutant from the first review's batch survives, and it is equivalent:
-it drops the lead's test that the lower quantile is above zero. With nearest-rank
-quantiles, a lower quantile above zero without the best hour implies one above zero with
-it. Dropping the hour with the largest result lowers every draw's summed result, so no
-draw at or below zero rises above it, and a draw left with no entries drops out, which
-can only lower the quantile's rank.
+Five batches of mutants were run, all of them on the final code, and all 103 distinct
+mutants were caught (four whose code moved were rerun with new anchors in a later batch).
+One mutant from the first review's batch survives, and it is equivalent: it drops the
+lead's test that the lower quantile is above zero, which the lead's worst-twice test
+already implies. A lower quantile at or below zero needs a draw whose results sum to at
+most zero, so the worst hour's result is at most zero. Counting that hour twice then
+lowers or keeps every draw's summed result and leaves the same draws with entries, so the
+worst-twice quantile is at or below zero too.
 
 **Left as it is.** The exit is charged as one fill per valuation time, not one per print. In
 the reviewer's example (100 contracts filled at 0.51 by ten prints), at $0.0001 the
