@@ -530,3 +530,17 @@ report key `exit_legs_by_basis` became `exit_rounds_by_basis`, with
 `queue_ahead_at_placement` already includes the queue multiplier; and
 `seconds_resting` now starts when the order becomes live rather than when it was
 placed.
+
+The same review corrected `window_capture.py`, after the experiment's windows had
+begun to be recorded; all of them were recorded by the earlier version. Its journal
+now has a line for every window a run attempts. A window with nothing to record,
+because no market was listed, the markets were found too close to their stop time,
+or the lookups ran past the close, gets a line marked `skipped`, and `--windows`
+counts it, so a run ends at a time fixed by its start; lines written before have no
+`skipped` key, which reads as false. Each line's request counts now include the
+window's lookups, and its `lowest_remaining` is the window's own rather than the
+run's. The period, and its stretch after slow windows, is held to 24 seconds, inside
+the backtester's 30-second gap limit; options are checked before any wait or lookup;
+a rate header that is not a finite number is ignored; and SIGTERM, which `timeout`
+sends, takes the Ctrl-C path, so open captures get their footers, and the run exits
+with status 130.

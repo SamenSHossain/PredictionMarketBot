@@ -242,6 +242,7 @@ docs/
 tests/
   test_config.py
 studies/lbtrading/      # external strategy study; not imported by the package
+  window_capture.py     # records 15-minute crypto windows with the package's capture code (ADR-035)
   window_binary.py      # fair YES for start-versus-end window contracts
   market_match.py       # exact Kalshi/Polymarket game matching, false when unsure
   complement_quotes.py  # event-level YES offers under YES-biased taker flow
@@ -308,3 +309,4 @@ Current code slices and suggested commit messages:
 - Window recorder: `Record consecutive 15-minute crypto windows for experiment 5`
 - Exit comparison: `Compare the exit floor with the inventory-skew exit on captures`
 - Floor pairing: `Close only the buys a floor exit's price clears`
+- Recorder fixes: `Journal skipped windows and stop the recorder cleanly`
