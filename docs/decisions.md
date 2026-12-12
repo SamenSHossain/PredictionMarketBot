@@ -524,9 +524,14 @@ Amended 2026-12-12 after an adversarial review of the first version. That versio
 priced the exit for the cheapest open buy but left the leg at the planner's quantity,
 so a fill larger than that buy, such as one closing a fractional remnant, also closed
 older and dearer buys at the same price, inside their floors, and was still counted as
-a floor or quote exit. On synthetic markets with fractional prints, 87 of the study's
-653 join-case trips closed inside the floor this way; the reviewer found none in the
-first 15 recordings under the study's cases. The leg is now cut and paired as above,
+a floor or quote exit. In the reviewer's run on 40 synthetic markets with fractional
+prints under the four queue conditions, 87 of the 653 trips of the `join_floor` case
+closed inside the floor this way, as did 11 of 169 in `floor`, 2 of 180 in
+`floor_release_5c` and 54 of 810 in `join_floor_release_5c`; on the same markets the
+corrected code closes none inside the floor. On the first 15 recordings the reviewer
+found none under the default cap of 10 gross contracts; with the cap lifted, 8 trips
+closed inside the floor this way and 20 more by closes the floor never priced. The leg
+is now cut and paired as above,
 and the backtester raises an error if a floor exit ever fills beyond its buys. Closes
 the floor never priced were reported as `quote` and are now `unchecked`. The report
 key `exit_legs_by_basis` became `exit_rounds_by_basis`, with `exit_rounds_capped`
@@ -566,8 +571,17 @@ and `tapes` writes temporary files, fails when it saves no market, and lists the
 markets it did not save.
 
 The same review corrected `window_capture.py`, after the experiment's windows had
-begun to be recorded; all of them were recorded by the earlier version. Its journal
-now has a line for every window a run attempts. A window with nothing to record,
+begun to be recorded; none of them was recorded with these corrections. The file was
+first committed in 10cbc7d, at 22:28 UTC, after the runs that recorded the windows
+closing 22:00 to 00:00 had started. Those windows came from the uncommitted working
+copy as it stood at 21:58 (closing 22:00 and 22:15) and, with more retries in its
+client and transient errors counted apart, from 22:08 (22:30 to 00:00). Neither state
+waited, as 10cbc7d does, for a close less than `--min-left` away before looking for
+markets, so the run started at 22:14:40 began the 22:30 window with Solana alone. The
+windows closing 00:15 to 02:00 came from a frozen copy of 8554768, whose recorder is
+that of 10cbc7d. `capture.py`, which writes the captures, has been unchanged since
+2026-12-09. The corrected recorder's journal now has a line for every window a run
+attempts. A window with nothing to record,
 because no market was listed, the markets were found too close to their stop time,
 or the lookups ran past the close, gets a line marked `skipped`, and `--windows`
 counts it, so a run ends at a time fixed by its start; lines written before have no
