@@ -172,6 +172,50 @@ class MatcherTests(TestCase):
         self.assertEqual(matcher.explain(KALSHI, self.den), "2 polymarket markets share this key")
         self.assertIs(matcher.match(POLYMARKET, twin["conditionId"]), False)
 
+    def test_shared_numeric_alias_never_chooses_the_last_condition(self):
+        event = kalshi_event("NBA", DAY, "Bulls", "Magic")
+        market = polymarket_market("NBA", DAY, "Bulls", "Magic", market_id="2")
+        market["id"] = 1
+        for rows in ([market, self.market], [self.market, market]):
+            matcher = MarketMatcher([event, self.event], rows)
+            self.assertIs(matcher.match(POLYMARKET, "1"), False)
+            self.assertEqual(matcher.explain(POLYMARKET, "1"), "ambiguous market alias")
+            self.assertEqual(matcher.match(POLYMARKET, self.market["conditionId"]).market_id, self.den)
+
+    def test_shared_condition_and_token_ids_rejected_in_both_directions(self):
+        event = kalshi_event("NBA", DAY, "Bulls", "Magic")
+        other = polymarket_market("NBA", DAY, "Bulls", "Magic", market_id="2")
+        for change in (dict(conditionId=self.market["conditionId"]),
+                       dict(clobTokenIds=json.dumps(["token2a", "token1b"]))):
+            broken = dict(other, **change)
+            for rows in ([broken, self.market], [self.market, broken]):
+                matcher = MarketMatcher([self.event, event], rows)
+                for market in rows:
+                    self.assertIs(matcher.match(POLYMARKET, market["conditionId"]), False)
+                    self.assertIs(matcher.match(POLYMARKET, market["slug"]), False)
+                for game in (self.event, event):
+                    for side in game["markets"]:
+                        self.assertIs(matcher.match(KALSHI, side["ticker"]), False)
+
+    def test_malformed_duplicate_and_condition_alias_collision_fail_closed(self):
+        other = polymarket_market("NBA", DAY, "Bulls", "Magic", market_id="2")
+        for conflict in (dict(self.market, negRisk=True), dict(other, id=self.market["conditionId"])):
+            matcher = MarketMatcher([self.event], [conflict, self.market])
+            self.assertIs(matcher.match(POLYMARKET, self.market["conditionId"]), False)
+            self.assertIs(matcher.match(POLYMARKET, self.market["slug"]), False)
+            self.assertIs(matcher.match(KALSHI, self.den), False)
+
+    def test_invalid_calendar_dates_are_local_rejections(self):
+        event = deepcopy(self.event)
+        row = event["markets"][0]
+        row["rules_primary"] = row["rules_primary"].replace("Dec 10,", "Dec 32,")
+        self.assertIs(MarketMatcher([event], [self.market]).match(KALSHI, self.den), False)
+        market = dict(self.market, description=self.market["description"].replace("December 10,", "December 32,"))
+        matcher = MarketMatcher([self.event], [market])
+        self.assertIs(matcher.match(KALSHI, self.den), False)
+        self.assertEqual(matcher.explain(POLYMARKET, self.market["conditionId"]),
+                         "Polymarket rule text date is invalid")
+
     def test_look_alike_markets_outside_audited_families_never_match(self):
         # Both venues list "BTC up or down, 15 minutes"; the fixings differ, so they are not in a family.
         kalshi = {"event_ticker": "KXBTC15M-26DEC101200", "series_ticker": "KXBTC15M", "title": "BTC price up in next 15 mins?",

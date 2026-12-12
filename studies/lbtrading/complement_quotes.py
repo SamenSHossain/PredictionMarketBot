@@ -99,7 +99,7 @@ class SimulationResult:
 
 def simulate(policy: str, arrivals: int, yes_buyer_share: float, fair_a: float = 0.5, half_spread: float = 0.01,
              skew: float = 0.0005, market_limit: float | None = None, elasticity: float = 60.0, reroute: float = 1.0,
-             seed: int = 0) -> SimulationResult:
+             seed: int = 0, min_edge: float | None = None) -> SimulationResult:
     """Two-outcome event (A, B) under identical taker arrivals for either policy.
 
     Each arriving taker wants exposure to A or B with equal chance. With probability
@@ -115,10 +115,13 @@ def simulate(policy: str, arrivals: int, yes_buyer_share: float, fair_a: float =
     half spread to fair. A taker who would have sold has no bid to hit; ``reroute`` is the
     chance they buy YES on their outcome instead.
 
-    Both policies see the same random draws for a given seed, so differences in the result
-    come from the quotes alone.
+    ``event_two_sided`` also posts each event offer as a complementary bid, so takers
+    can use their original route. Set min_edge to apply the same floor to every
+    policy. Omitting it preserves the original policy-specific behavior.
     """
-    _require(policy in ("per_market", "event"), "unknown policy")
+    _require(policy in ("per_market", "event", "event_two_sided"), "unknown policy")
+    _require(min_edge is None or (isfinite(min_edge) and 0 <= min_edge <= half_spread),
+             "min_edge must be within the half spread")
     _require(arrivals >= 0 and 0 <= yes_buyer_share <= 1 and 0 < fair_a < 1 and 0 <= reroute <= 1, "invalid simulation inputs")
     rng = random.Random(seed)
     fair = (fair_a, 1.0 - fair_a)
@@ -132,11 +135,14 @@ def simulate(policy: str, arrivals: int, yes_buyer_share: float, fair_a: float =
         other = 1 - wants
         buys_yes = rng.random() < yes_buyer_share
         accept, rerouted = rng.random(), rng.random()
-        if policy == "event":
-            if not buys_yes and rerouted >= reroute:
+        if policy in ("event", "event_two_sided"):
+            if policy == "event" and not buys_yes and rerouted >= reroute:
                 continue
-            offers = event_offers(fair, half_spread, sold, shade=skew, min_edge=half_spread / 4)
-            price, market, change = offers[wants], wants, 1.0
+            offers = event_offers(fair, half_spread, sold, shade=skew,
+                                  min_edge=half_spread / 4 if min_edge is None else min_edge)
+            price = offers[wants]
+            # Buying YES on the other book at 1 - price carries the same exposure.
+            market, change = (other, -1.0) if policy == "event_two_sided" and not buys_yes else (wants, 1.0)
         elif buys_yes:
             _, price = per_market_quotes(fair[wants], half_spread, sold[wants], skew)
             market, change = wants, 1.0
@@ -147,6 +153,8 @@ def simulate(policy: str, arrivals: int, yes_buyer_share: float, fair_a: float =
             price, market, change = 1.0 - bid, other, -1.0   # taker pays 1 - bid for exposure to `wants`
             if market_limit is not None and sold[market] - 1 < -market_limit:
                 continue
+        if policy == "per_market" and min_edge is not None:
+            price = min(1.0, max(price, fair[wants] + min_edge))
         markup = price - fair[wants]
         if accept >= exp(-elasticity * max(markup, 0.0)):
             continue

@@ -929,3 +929,66 @@ with the upstream history. Existing version-1 references remain valid. Freeze
 bounded evaluator reference inputs before validation and compare the generated
 forecast hash with the backtest's loaded bytes. Revisit the volatility estimator
 once timestamped index history and held-out calibration results are available.
+
+## ADR-042 — Measure settlement disagreement before considering cross-venue hedges
+
+Accepted 2026-12-12. For challenges 1 and 2 compare all 672 UTC quarter hours
+opening December 5–11. The Kalshi side was examined in ADR-041. Before retrieving
+Polymarket results for that week, fix the primary measure as the fraction of
+validated pairs with opposite outcomes, counting each window once. Show both
+directions, days by UTC open, and absolute Kalshi moves of up to 1, (1,5],
+(5,10] and over 10 basis points. Also record absolute differences between fractional
+moves, missing evidence and the possible range if all unpaired Kalshi observations
+agreed or disagreed. Two Polymarket schema probes used the following day.
+Never insert these pairs into the equivalence matcher. Separate indices can
+disagree, close windows can be correlated, and this retrospective comparison
+has no trading prices. Revisit with other weeks and point-in-time prices.
+
+Follow-up fixed after seeing 4 disagreements in 664 pairs, all within 1 basis
+point, and before reading either venue for November 28–December 4. Repeat on
+the immediately preceding UTC week with the same checks and bins. Use the same
+explicit missing-window policy. Report whether disagreements also occur beyond
+1 basis point. The cutoff uses final prices and cannot be a live trading signal.
+
+Result, 2026-12-12. The earlier week had only 29 pairs under the original
+wording. Preserve this failed coverage check. After inspecting the earlier
+outcomes add a separate diagnostic for a second pinned text and legacy
+resolution field. Keep it outside primary counts. See [results](cross-venue-windows.md).
+
+## ADR-043 — Target Python workers with optional PM2 supervision
+
+Accepted 2026-12-12. Exercise a bounded offline Python job under PM2 in fork
+mode with one instance and no automatic restart. Preserve direct Python commands.
+Redis Streams become useful when multiple independent consumers share a live
+feed. Defer that operational dependency and EC2 deployment until timing,
+recovery and storage needs are measured. See [runtime and venues](research-runtime.md).
+
+## ADR-044 — Separate event inventory from removing bids
+
+Accepted 2026-12-12 before the comparison. For challenge 3 add a four-quote
+control using event inventory. Compare independent four-quote books, event
+inventory with both routes, and event offers alone with zero, half and full
+rerouting. All use the same 0.25-cent minimum edge, one-cent half spread,
+0.0005 skew, 50% fair probability, 3,000 synthetic arrivals, elasticity 60,
+no position cap, seeds 0–11 and identical random draws. YES buyer shares are
+50%, 72.8% (the earlier two-market tape share of prints) and 90%. Report
+fill counts, modeled edge, worst settlement and peak imbalance, with flat
+per-fill cost sensitivities of 0, 0.5 and 1 cent. These illustrate mechanisms.
+Actual rerouting, queues, adverse selection and venue costs remain unknown.
+
+Result, 2026-12-12. Event inventory with bids and offers increased fills at
+72.8% YES demand. A flat cost of half a cent reversed the ranking by modeled
+expected settlement value. Retain both routes for the next recorded-book
+comparison and leave the demo unchanged. See [the follow-up](research-2026-12-12.md#challenge-3-follow-up-on-inventory-and-routing).
+
+## ADR-045 — Reject ambiguous identifiers in both matching directions
+
+Accepted 2026-12-12. Challenge 2's original slug and numeric-ID aliases could
+overwrite one another in input order. A condition ID could also name two
+different games without either canonical game key having two candidates.
+Track all owners of each alias. Reject ambiguous lookups, repeated primary
+IDs and tokens shared across parsed conditions, including on the return path.
+An ambiguous numeric alias alone leaves distinct canonical conditions usable.
+Impossible calendar dates in audited slots reject that market locally.
+Synthetic tests cover both directions and reversed input order. Live game
+coverage has not been remeasured after these changes.

@@ -58,6 +58,9 @@ The [window forecast study](docs/window-forecasts.md) can estimate Bitcoin
 volatility from public settlements, then compare forecasts with book prices on
 later recordings. The [rebate comparison](docs/research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses)
 separates LB Trading's reported Polymarket and Polymarket US income.
+The [BTC settlement comparison](docs/cross-venue-windows.md) found four
+opposite outcomes across 664 paired windows. See [research runtime and venues](docs/research-runtime.md)
+for optional local PM2 replay and the team's venue list.
 
 ```bash
 .venv/bin/python -m kalshiquant.cli collect-live YOUR_ACTIVE_REAL_MARKET_TICKER --samples 300 --interval 2
@@ -251,10 +254,12 @@ studies/lbtrading/      # external strategy study; not imported by the package
   exit_compare.py       # exit floor against the inventory-skew exit on those captures (ADR-035)
   window_binary.py      # fair YES for start-versus-end window contracts
   window_volatility.py  # prior-week BTC volatility from public settlement averages
+  window_basis.py       # compare settlement outcomes across BTC indices
   window_forecasts.py   # timestamped reference inputs to offline forecast files
   window_evaluate.py    # paired calibration and maker comparisons
-  market_match.py       # exact Kalshi/Polymarket game matching, false when unsure
+  market_match.py       # exact Kalshi/Polymarket games, rejects ambiguous IDs and tokens
   complement_quotes.py  # event-level YES offers under YES-biased taker flow
+  quote_routes.py       # separate shared inventory, taker rerouting and assumed costs
   taker_flow.py         # public-tape sample of taker direction
   window_tape.py        # late-window prices of averaged and point-fixed contracts
   round_trips.py        # resting exits a set distance from maker fills: arithmetic and tape replay

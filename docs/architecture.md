@@ -256,10 +256,12 @@ evaluator and volatility study also import the local package for research format
 | --- | --- |
 | `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
 | `window_volatility.py` | Estimates fractional volatility from seven UTC days of public BTC settlement averages. Stores raw markets, request, estimate or failure, verifies offline and prepares later reference files (ADR-041) |
+| `window_basis.py` | Pairs verified BTC windows by time for a settlement disagreement study only. Checks rule hashes, retains exclusions, isolates earlier wording (ADR-042) |
 | `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
 | `window_evaluate.py` | Scores one forecast per labelled market at a fixed horizon, compares paired makers with matching lifetimes, retains failed windows, and archives study/package source |
-| `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
+| `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that rejects ambiguous aliases, repeated market IDs, shared outcome tokens and failed structural or rule checks |
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
+| `quote_routes.py` | Synthetic comparison of shared inventory, keeping bids and taker rerouting with a common edge floor and flat cost stresses (ADR-044) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
 | `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions with an optional maker fee, how far past each exit the market first traded, and a sample of resting size at the best prices |
@@ -270,6 +272,7 @@ evaluator and volatility study also import the local package for research format
 
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
+python3 studies/lbtrading/quote_routes.py > data/quote-routes.json
 PYTHONPATH=src python3 studies/lbtrading/window_volatility.py verify data/btc-volatility-20261212-observed
 python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
 python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
@@ -302,6 +305,10 @@ The scripts use keyless GETs only and write under the Git-ignored `data/` folder
 See [window forecasts](window-forecasts.md) for volatility collection, explicit gap
 handling, forecast generation and archived evaluation. The evaluator checks
 the model backtest's forecast hash against the generated scoring input.
+The [settlement comparison](cross-venue-windows.md) uses the verified Kalshi
+week plus a separate plan, raw Gamma responses and receipts. The optional
+[PM2 job](research-runtime.md) runs only its offline report in a single Python
+process. Redis and EC2 are deferred (ADR-043).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets

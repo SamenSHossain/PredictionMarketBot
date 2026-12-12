@@ -94,6 +94,33 @@ class EventOfferTests(unittest.TestCase):
 
 
 class SimulationTests(unittest.TestCase):
+    def test_four_event_quotes_reproduce_both_economic_routes(self):
+        for share in (0, .5, .728, 1):
+            args = dict(arrivals=1200, yes_buyer_share=share, fair_a=.37, min_edge=.0025, seed=13)
+            both = cq.simulate("event_two_sided", reroute=0, **args)
+            offers = cq.simulate("event", reroute=1, **args)
+            self.assertEqual((both.resting_orders, offers.resting_orders), (4, 2))
+            self.assertEqual(both.fills, offers.fills)
+            self.assertEqual(both.peak_abs_imbalance, offers.peak_abs_imbalance)
+            self.assertAlmostEqual(both.worst_case_pnl, offers.worst_case_pnl)
+            self.assertAlmostEqual(both.expected_pnl, both.edge_captured)
+            self.assertAlmostEqual(both.expected_pnl, offers.expected_pnl)
+
+    def test_sellers_can_hit_the_event_bid_without_rerouting(self):
+        args = dict(arrivals=150, yes_buyer_share=0, elasticity=0, reroute=0)
+        self.assertEqual(cq.simulate("event", **args).fills, 0)
+        self.assertEqual(cq.simulate("event_two_sided", **args).fills, 150)
+
+    def test_common_margin_floor_on_bids_and_offers(self):
+        for policy in ("per_market", "event", "event_two_sided"):
+            for share in (0, 1):
+                result = cq.simulate(policy, 200, share, skew=.001, elasticity=0, min_edge=.01)
+                self.assertGreaterEqual(result.edge_captured + 1e-10, result.fills * .01)
+                self.assertAlmostEqual(result.edge_captured, result.expected_pnl)
+        for bad in (-.01, .011, float("nan")):
+            with self.assertRaises(cq.QuoteError):
+                cq.simulate("per_market", 100, .5, min_edge=bad)
+
     def test_policies_are_the_same_trade_without_skew_or_limits(self):
         for share in (0.5, 0.9):
             per_market = cq.simulate("per_market", 3000, share, skew=0.0, seed=3)
