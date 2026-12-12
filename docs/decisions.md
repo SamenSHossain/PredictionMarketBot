@@ -653,3 +653,105 @@ it lost about half a dollar a market less than the same quotes without it, and n
 case made money. Replayed on the same markets, the blind exit of section 6 lost too at
 the places in the queue where most of the maker's exits stood, and no case of the maker
 beat it by a margin these markets can show. The option stays off by default.
+
+## ADR-036 — Apply section 6's exit to a frozen sample of every other Kalshi series
+
+Accepted 2026-12-12. Experiment 6 replays section 6's micro round trip (a resting exit
+a set distance from every maker fill, `round_trips.replay`) on complete public tapes of
+a sample of Kalshi's other series, in `studies/lbtrading/all_markets.py`, with each
+market's maker fee. The rule was frozen in `studies/lbtrading/all_markets_rule.json`
+(SHA-256 `92ed5dcd6e96742a41f84b3deeeef578c80b9594f01b54f3c83c19555a6c81da`) before any
+tape of a drawn market or any book of a drawn series was read. It came after two
+reviews of an earlier draft. The mechanics review moved the period 48 hours before the
+listing, so every market had settled, and asked for complete tapes. The statistics review
+found that the draft's design would show false gains:
+- ten clusters with unequal weights give a 95% interval wholly above zero in 7% to 74%
+  of runs with no edge;
+- a market's own close hour splits one event or game across clusters;
+- a same-week redraw is not an independent check;
+- counting gains against 2.5% of the series read understates chance.
+
+The rule:
+- **Period and universe.** Settled markets closing 2026-12-03 18:52:53 to 2026-12-10
+  18:52:52 UTC: binary, settled yes or no, traded, on a whole-cent grid, in a listed
+  series. The 15-minute series are left out: section 6 replayed them. The listing has
+  743,241 markets; 213,930 are kept, in 1,849 series holding 4.29 billion contracts
+  (listing SHA-256 `8217d263cfb7e9fb56e06f93cd0b8d0315c8f749fc07410560cbd25c6a068971`).
+- **Cluster.** A market's anchored close hour: the hour of the latest close among the
+  listed markets of its event, or of its game for Sports. The game is the event ticker
+  after the series prefix, shared across series. Clusters are resampled jointly across
+  all strata.
+- **Strata.** A series is its own stratum when 30 draws proportional to volume are
+  expected to reach at least 20 distinct anchored hours: 57 series, 37.2% of the kept
+  volume. The review's test, 20 anchored hours, would have admitted 30 series whose
+  volume sits in a few hours. The other series are pooled by category. The Sports pool
+  (57.6%) and the Climate and Weather pool (0.3%) pass the same test and are read. Nine
+  pools (4.9%) are context: point values only.
+- **Draw.** In each stratum, 30 draws (10 for context) by systematic sampling with
+  chances proportional to anchored-hour volume, in time order, with a seeded random
+  start. Each draw takes one market of its hour with chance proportional to volume. A
+  market drawn n times stands for n·V/(m·v), so each stratum's weighted volume is its
+  volume. The draw reproduces byte for byte: 1,762 markets, `sample.json` SHA-256
+  `382301f9c3ad22fb4f69673be027ff1310212a319c002315752d7904595b3340`. That file is under
+  the git-ignored `data/exp6/sample/`; the hash commits it.
+- **Fetch.** Every print, without the block-trade filter. A tape is saved only when its
+  prints add up to the listed volume, block trades included; block trades are then left
+  out of it. A tape over 2,000 pages is recorded once and not read again. Strata are
+  fetched in a fixed order (series strata by volume, the read pools, then context). No
+  reading decides when the fetch stops. A stratum that loses more than 10% of its draws
+  is not read. The fee history is saved when each run starts and ends, and the first 60
+  drawn events are read for fee overrides.
+- **Fees.** Each fill's maker fee is rounded up to $0.0001, the package's billing model
+  (ADR-025); a cent per fill is a stress row. `round_trips.replay` and `maker_account`
+  gained `fee_quantum`, and 0 leaves them unchanged bit for bit.
+- **Places.** At least two book sessions on different UTC days, at least three hours
+  apart. Each session takes ten reads of up to five open markets per drawn series, found
+  by close time: on 2026-12-12 the listing's `status=open` filter returned no markets. The
+  reads use the `tickers=` batch form of `GET /markets`. Section 6's `place_in_queue` sets
+  each series' place. Too few books (under 10 rows between 10 and 90 cents, under 3
+  markets, or one session) place it last. `places.json` is frozen before any replay.
+- **Reading.** The confirmatory cell is a one-cent exit, entries up to 100 contracts, at
+  the frozen place, entries between 10 and 90 cents, result at settlement, in cents per
+  entry contract. There are 4,000 joint draws of anchored hours, with the 1.25% and 98.75%
+  quantiles and a one-sided p-value. A stratum is read only when:
+  - at least 20 hours have entries;
+  - the Kish effective number of hours is at least 10;
+  - no hour holds more than 25%;
+  - at least 3 hours lose.
+
+  A lead needs:
+  - its lower quantile above zero;
+  - that bound to stay above zero without its best hour and with its worst hour counted
+    twice;
+  - Benjamini-Hochberg at q = 0.10 over the read strata.
+
+  The count of strata with a gain is set against a null from the same draws. The pooled
+  row covers all non-15-minute series, with Kish effective numbers. Every other cell is
+  exploratory.
+- **Confirmation.** Leads are drawn by the same rule in the preceding week (closes
+  2026-11-26 18:52:53 to 2026-12-03 18:52:52 UTC). A lead is confirmed only when it is read
+  there with a lower quantile above zero and Holm over the leads rejects at 0.025.
+- **Null check.** Before any replay, the reading code runs on synthetic results with no
+  edge laid on the drawn strata, hours and weights, and the share of runs with a lead is
+  recorded.
+
+Files go under the git-ignored `data/exp6/`:
+- `universe/`: `series.json`; `chunks/<first>-<last>.jsonl` with the listing's kept
+  fields; `scan_meta.json`; `scan_log.jsonl`.
+- `sample/`:
+  - `sample.json`: the draw, its strata, series and markets in fetch order, each with its
+    anchored hour, draws and weight;
+  - `tapes/<ticker>.csv`;
+  - `fetch_log.jsonl`, `fetch_meta.json`, `events.json`, `fee_changes.jsonl`;
+  - `depth.csv` and `books_meta.json`;
+  - `places.json`.
+
+Costs and limits:
+- About 6,400 trade pages at about 4 seconds each, under a rate budget the egress
+  address shares with others.
+- One week, and per-stratum readings only.
+- Entries are fills that went to other traders, so the replay can only overstate a new
+  exit's fills (ADR-034).
+- A confirmed lead is a lead for demo-only testing, not a profitability claim.
+
+See section 8 of [the research note](research-2026-12-10.md).
