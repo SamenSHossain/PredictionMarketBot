@@ -21,7 +21,7 @@ DEMO_URLS = frozenset({
     "https://external-api.demo.kalshi.co/trade-api/v2",
     "https://demo-api.kalshi.co/trade-api/v2",
 })
-IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
 
 class ExecutionError(ValueError):
@@ -115,10 +115,10 @@ class DemoClient:
 
     def _request(self, method: str, path: str, *, params: dict | None = None, payload: dict | None = None) -> dict:
         allowed = (
-            method == "GET" and re.fullmatch(r"/portfolio/(balance|positions|fills|orders(?:/[A-Za-z0-9_-]+)?)", path)
-            or method == "GET" and re.fullmatch(r"/markets/[A-Za-z0-9_-]+", path)
+            method == "GET" and re.fullmatch(r"/portfolio/(balance|positions|fills|orders(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?)", path)
+            or method == "GET" and re.fullmatch(r"/markets/[A-Za-z0-9][A-Za-z0-9_.-]*", path)
             or method == "POST" and path == "/portfolio/events/orders"
-            or method == "DELETE" and re.fullmatch(r"/portfolio/events/orders/[A-Za-z0-9_-]+", path)
+            or method == "DELETE" and re.fullmatch(r"/portfolio/events/orders/[A-Za-z0-9][A-Za-z0-9_.-]*", path)
         )
         if not allowed:
             raise ExecutionError("Authenticated route is outside the demo adapter allowlist")

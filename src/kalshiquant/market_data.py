@@ -74,23 +74,85 @@ class MarketDataClient:
         if not ticker:
             raise MarketDataError("A nonempty market ticker is required")
         path = "/markets/" + quote(ticker, safe="")
+        request_started_at = datetime.now(timezone.utc).isoformat()
         metadata = self._get(path)
         market = metadata.get("market")
         if not isinstance(market, dict) or market.get("ticker") != ticker:
             raise MarketDataError("Market metadata does not match the requested ticker")
         # Metadata is checked first: the book endpoint can return an empty book
         # for an unknown ticker as well as a real market with no resting orders.
+        book_requested_at = datetime.now(timezone.utc).isoformat()
         book = self._get(path + "/orderbook")
         return {
             "schema_version": 1,
             "source": "kalshi",
             "rest_base_url": self.base_url,
             "observed_at": datetime.now(timezone.utc).isoformat(),
+            "request_started_at": request_started_at,
+            "book_requested_at": book_requested_at,
             "ticker": ticker,
             "market": market,
             "orderbook_response": book,
             "normalized": normalize_orderbook(book),
         }
+
+    def trades(self, ticker: str, *, min_ts: int, max_ts: int) -> list[dict]:
+        """Read a complete bounded public-trade window; never return partial pages."""
+        if not ticker or any(type(value) is not int or not 0 <= value <= 10_000_000_000 for value in (min_ts, max_ts)) or min_ts > max_ts:
+            raise MarketDataError("Trade windows require a ticker and ordered Unix timestamps in seconds")
+        rows, cursor, cursors, pages = [], "", set(), set()
+        for _ in range(10):
+            params = {"ticker": ticker, "min_ts": min_ts, "max_ts": max_ts, "limit": 1000, "is_block_trade": "false"}
+            if cursor:
+                params["cursor"] = cursor
+            payload = self._get("/markets/trades", params)
+            page, cursor = payload.get("trades"), payload.get("cursor")
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page) or not isinstance(cursor, str):
+                raise MarketDataError("Invalid public trade page")
+            fingerprint = json.dumps(page, sort_keys=True)
+            if page and fingerprint in pages:
+                raise MarketDataError("Repeated public trade page; window coverage is uncertain")
+            pages.add(fingerprint)
+            rows.extend(page)
+            if not cursor:
+                return rows
+            if cursor in cursors:
+                raise MarketDataError("Repeated trade cursor; window coverage is uncertain")
+            cursors.add(cursor)
+        raise MarketDataError("Trade pagination limit reached; window coverage is incomplete")
+
+    def recent_trades(self, *, limit: int = 1000) -> list[dict]:
+        """One public page for activity discovery, not a complete trade history."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise MarketDataError("Recent trade limit must be between 1 and 1000")
+        payload = self._get("/markets/trades", {"limit": limit, "is_block_trade": "false"})
+        rows = payload.get("trades")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise MarketDataError("Invalid recent trade page")
+        return rows
+
+    def fee_metadata(self, ticker: str) -> dict:
+        """Read current market/event/series relationships and fee overrides."""
+        market = self._get("/markets/" + quote(ticker, safe="")).get("market")
+        if not isinstance(market, dict) or market.get("ticker") != ticker:
+            raise MarketDataError("Fee metadata market does not match its requested ticker")
+        event_ticker = market.get("event_ticker")
+        if not isinstance(event_ticker, str) or not event_ticker:
+            raise MarketDataError("Fee metadata requires an event ticker")
+        event_response = self._get("/events/" + quote(event_ticker, safe=""), {"exclude_markets": "true"})
+        event = event_response.get("event")
+        if not isinstance(event, dict) or event.get("event_ticker") != event_ticker:
+            raise MarketDataError("Fee metadata event identity does not match")
+        series_ticker = event.get("series_ticker")
+        if not isinstance(series_ticker, str) or not series_ticker:
+            raise MarketDataError("Fee metadata requires a series ticker")
+        series_response = self._get("/series/" + quote(series_ticker, safe=""))
+        series = series_response.get("series")
+        if not isinstance(series, dict) or series.get("ticker") != series_ticker:
+            raise MarketDataError("Fee metadata series identity does not match")
+        return {"ticker": ticker, "source_url": self.base_url,
+                "observed_at": datetime.now(timezone.utc).isoformat(), "market": market,
+                "event_response": event_response, "series_response": series_response}
 
 
 def normalize_orderbook(payload: dict) -> dict[str, str | None]:

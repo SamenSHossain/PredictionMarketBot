@@ -9,7 +9,7 @@ from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from kalshiquant.demo_api import DemoClient, ExecutionError, RequestSigner, validate_demo_url
+from kalshiquant.demo_api import DemoClient, ExecutionError, RequestSigner, identifier, validate_demo_url
 
 
 DEMO = 'https://external-api.demo.kalshi.co/trade-api/v2'
@@ -58,6 +58,17 @@ class SigningTests(TestCase):
 
 
 class TransportTests(TestCase):
+    def test_decimal_market_tickers_are_valid_but_path_characters_are_not(self):
+        ticker = 'KXHIGHNY-26DEC09-B50.5'
+        self.assertEqual(identifier(ticker), ticker)
+        client, signer = self.make_client()
+        client._opener.open.return_value = BytesIO(json.dumps({'market': {'ticker': ticker}}).encode())
+        self.assertEqual(client.market(ticker)['ticker'], ticker)
+        self.assertTrue(client._opener.open.call_args.args[0].full_url.endswith('/markets/' + ticker))
+        for value in ['..', '.', '../OTHER', 'A/B', 'A?key=value', 'A#fragment', 'A%2FB', 'A\r\nHeader: value']:
+            with self.subTest(value=value), self.assertRaises(ExecutionError):
+                identifier(value)
+
     def make_client(self):
         signer = Mock(identity='fake-key-identity')
         signer.headers.return_value = {'KALSHI-ACCESS-KEY': 'sensitive-test-key'}

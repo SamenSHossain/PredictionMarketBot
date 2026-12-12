@@ -1,0 +1,1198 @@
+"""Offline checks of experiment 6's all-markets study (synthetic listings, tapes and books, and a fake reader)."""
+
+import contextlib
+from collections import Counter, defaultdict
+import csv
+from datetime import datetime, timezone
+import io
+import json
+from math import fsum
+from pathlib import Path
+import random
+import shutil
+import sys
+import tempfile
+from unittest import TestCase
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
+
+from taker_flow import FlowError, Print  # noqa: E402
+import all_markets  # noqa: E402
+from all_markets import (  # noqa: E402
+    HOUR, KEEP_FIELDS, TRADE_FIELDS, books, chunk_bounds, draw, fee_changes, fetch, main, maker_rate, place_in_queue,
+    read_universe, report, scan, series_of, tape_path, why_left_out,
+)
+import round_trips  # noqa: E402
+from round_trips import MIDDLE, THROUGH, TOUCH, TripError, Window, queue_rule, read_depth, replay  # noqa: E402
+
+FIRST = 282 * 3600                  # on a third hour, so that hour h of the period is FIRST + h * 3600 onward
+LAST = FIRST + 24 * 3600 - 1
+GRID_REASON = "price grid without one-cent steps from 10 to 90 cents"
+
+
+def iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def market(ticker, event, close, result="yes", volume="10.00", kind="binary", value=None, grid="linear_cent"):
+    return {"ticker": ticker, "event_ticker": event, "market_type": kind, "open_time": iso(close - 7200), "close_time": iso(close),
+            "settlement_ts": iso(close + 60), "result": result,
+            "settlement_value_dollars": value if value is not None else ("1.0000" if result == "yes" else "0.0000"),
+            "volume_fp": volume, "open_interest_fp": "0.00", "price_level_structure": grid, "strike_type": "greater",
+            "status": "finalized", "rules_primary": "long text that the scan does not keep"}
+
+
+SERIES = [{"ticker": "AAA", "category": "Sports", "frequency": "custom", "fee_type": "quadratic", "fee_multiplier": 1},
+          {"ticker": "AAA-B", "category": "Sports", "frequency": "custom", "fee_type": "quadratic", "fee_multiplier": 1},
+          {"ticker": "BBB", "category": "Sports", "frequency": "custom", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1},
+          {"ticker": "CCC", "category": "Economics", "frequency": "daily", "fee_type": "quadratic", "fee_multiplier": 1},
+          {"ticker": "DDD", "category": "Economics", "frequency": "daily", "fee_type": "made_up_type", "fee_multiplier": 1},
+          {"ticker": "QQQ", "category": "Crypto", "frequency": "fifteen_min", "fee_type": "quadratic", "fee_multiplier": 1}]
+BY_TICKER = {item["ticker"]: item for item in SERIES}
+
+
+class FakeReader:
+    """Answers GETs from a handler, records them, and raises FlowError where the handler says so."""
+
+    def __init__(self, handler):
+        self.handler, self.calls = handler, []
+
+    def get(self, path, params=None):
+        self.calls.append((path, dict(params or {})))
+        answer = self.handler(path, dict(params or {}))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def listing_handler(markets, page=2, fail=()):
+    """Pages of ``page`` markets per chunk, filtered by close time; chunks whose low bound is in ``fail`` fail."""
+    def handler(path, params):
+        if path == "/series":
+            return {"series": SERIES}
+        assert path == "/markets" and params["status"] == "settled" and params["mve_filter"] == "exclude", (path, params)
+        if params["min_close_ts"] in fail:
+            return FlowError("request kept failing")
+        inside = [item for item in markets if params["min_close_ts"] <= datetime.fromisoformat(
+            item["close_time"].replace("Z", "+00:00")).timestamp() <= params["max_close_ts"]]
+        start = int(params.get("cursor") or 0)
+        chunk = inside[start:start + page]
+        return {"markets": chunk, "cursor": str(start + page) if start + page < len(inside) else ""}
+    return handler
+
+
+class ScanTests(TestCase):
+    def test_chunks_cover_the_period_once(self):
+        bounds = chunk_bounds(10, 35, size=10)
+        self.assertEqual(bounds, [(10, 19), (20, 29), (30, 35)])
+        self.assertEqual(chunk_bounds(5, 5, size=10), [(5, 5)])
+        for first, last, size in ((10, 9, 5), (0, 10, 0)):
+            with self.assertRaises(TripError):
+                chunk_bounds(first, last, size)
+
+    def test_a_failed_chunk_is_listed_again_by_the_next_run_and_only_it(self):
+        markets = [market(f"AAA-{index}", f"AAA-E{index // 2}", FIRST + 600 * index) for index in range(30)]
+        failing = FIRST + 3 * 3600
+        with tempfile.TemporaryDirectory() as folder:
+            reader = FakeReader(listing_handler(markets, fail=(failing,)))
+            meta = scan(reader, Path(folder), FIRST, LAST, size=3 * 3600)
+            self.assertEqual((meta["chunks"], meta["chunks_done"]), (8, 7))
+            self.assertEqual(list(meta["failed"]), [f"{failing}-{failing + 3 * 3600 - 1}"])
+            with self.assertRaisesRegex(TripError, "incomplete"):
+                read_universe(Path(folder))
+            again = FakeReader(listing_handler(markets))
+            meta = scan(again, Path(folder), FIRST, LAST, size=3 * 3600)
+            self.assertEqual((meta["chunks_done"], meta["failed"]), (8, {}))
+            # The second run read only the missing chunk, and the series list was not read again.
+            self.assertTrue(all(params["min_close_ts"] == failing for path, params in again.calls))
+            listed, series, _ = read_universe(Path(folder))
+            self.assertEqual([item["ticker"] for item in listed], [item["ticker"] for item in markets])
+            self.assertEqual(set(listed[0]), set(KEEP_FIELDS))
+            self.assertEqual(sorted(series), sorted(BY_TICKER))
+            log = [json.loads(line) for line in (Path(folder) / "scan_log.jsonl").read_text().splitlines()]
+            self.assertEqual([len(line["failed"]) for line in log], [1, 0])
+
+
+class _Start:
+    """A generator whose draws are fixed, to check the systematic draw by hand."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def random(self):
+        return self.value
+
+
+class AnchorTests(TestCase):
+    def test_games_anchor_across_series_and_events_on_their_own(self):
+        series = {"AAA": {"category": "Sports"}, "AAA-B": {"category": "Sports"}, "CCC": {"category": "Economics"}}
+        hour = lambda h, minute=0: FIRST + h * 3600 + 60 * minute  # noqa: E731
+        markets = [market("AAA-G1-X", "AAA-G1", hour(5, 10)), market("AAA-G1-Y", "AAA-G1", hour(5, 50)),
+                   market("AAA-B-G1-T", "AAA-B-G1", hour(7, 20)),        # the same game in another series ends the game later
+                   market("AAA-G2-X", "AAA-G2", hour(9)),
+                   market("CCC-E1-A", "CCC-E1", hour(3)), market("CCC-E1-B", "CCC-E1", hour(4, 30)),
+                   market("CCC-G1-A", "CCC-G1", hour(1)),                 # not Sports: an event of its own, whatever its name
+                   market("ZZZ-E1-A", "ZZZ-E1", hour(2)), market("ZZZ-E1-B", "ZZZ-E1", hour(6))]
+        broken = market("CCC-E1-C", "CCC-E1", hour(11))
+        broken["close_time"] = "not a time"
+        anchors = all_markets.anchor_hours(markets + [broken], series)
+        base = FIRST // HOUR
+        self.assertEqual({ticker: hour_ - base for ticker, hour_ in anchors.items()},
+                         {"AAA-G1-X": 7, "AAA-G1-Y": 7, "AAA-B-G1-T": 7, "AAA-G2-X": 9, "CCC-E1-A": 4, "CCC-E1-B": 4, "CCC-E1-C": 4,
+                          "CCC-G1-A": 1, "ZZZ-E1-A": 6, "ZZZ-E1-B": 6})
+
+    def test_systematic_draws_and_their_expected_reach(self):
+        chosen, start, step = all_markets._systematic([1.0, 2.0, 3.0, 4.0], 4, _Start(0.5))
+        self.assertEqual((chosen, start, step), ([1, 2, 3, 3], 1.25, 2.5))       # points 1.25, 3.75, 6.25 and 8.75 on 1, 3, 6, 10
+        self.assertEqual(all_markets._systematic([5.0], 3, _Start(0.0))[0], [0, 0, 0])
+        self.assertAlmostEqual(all_markets.expected_hours([1.0, 2.0, 3.0, 4.0], 4), 0.4 + 0.8 + 1 + 1)
+        self.assertEqual(all_markets.expected_hours([], 4), 0.0)
+        for bad in ([], [1.0, 0.0], [1.0, float("nan")]):
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                all_markets._systematic(bad, 2, _Start(0.5))
+        # Each unit is drawn at least once with chance min(1, hits * size / total).
+        sizes, hits, runs = [1.0, 2.0, 3.0, 10.0, 0.5, 6.0], 3, 4000
+        seen = [0] * len(sizes)
+        for run in range(runs):
+            for index in set(all_markets._systematic(sizes, hits, random.Random(run))[0]):
+                seen[index] += 1
+        for count, size in zip(seen, sizes):
+            self.assertAlmostEqual(count / runs, min(1.0, hits * size / sum(sizes)), delta=0.03)
+
+
+class DrawTests(TestCase):
+    """AAA: 23 events in 23 hours (hour h: 1 + h % 3 markets). AAA-B and BBB: three hours, pooled as Sports. CCC: Economics, one big hour.
+
+    With 6 draws and a test of 3 expected hours: AAA reaches more than 3; the Sports pool exactly 3 (each of its hours holds at
+    least a sixth of its volume); CCC about 1, so it is context.
+    """
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.universe = Path(self.folder.name) / "universe"
+        markets = [market(f"AAA-E{hour:02d}-{number}", f"AAA-E{hour:02d}", FIRST + hour * 3600 + 60 * number, volume=f"{10 + 7 * number + hour}.00")
+                   for hour in range(23) for number in range(1 + hour % 3)]
+        markets += [market("AAA-B-E05-X", "AAA-B-E05", FIRST + 7 * 3600 + 100, volume="40.00")]       # AAA-E05's game ends in hour 7
+        markets += [market(f"BBB-F{hour}-{side}", f"BBB-F{hour}", FIRST + hour * 3600 + 200, result="no" if side == "N" else "yes",
+                           volume="40.00") for hour in (10, 11) for side in "YN"]
+        markets += [market(f"CCC-{index}", f"CCC-E{index}", FIRST + 5 * 3600 * index + 100, result="no",
+                           volume="1000.00" if index == 0 else "1.00") for index in range(4)]
+        markets += [market(f"QQQ-{index}", f"QQQ-E{index}", FIRST + 900 * index) for index in range(3)]
+        markets += [market("CCC-QUIET", "CCC-EQ", FIRST + 100, volume="0.00"),
+                    market("CCC-SCALAR", "CCC-ES", FIRST + 100, result="scalar", value="0.4200"),
+                    market("CCC-ODD", "CCC-EO", FIRST + 100, result="yes", value="0.0000"),
+                    market("ZZZ-1", "ZZZ-E1", FIRST + 100),
+                    market("CCC-RANGE", "CCC-ER", FIRST + 100, kind="scalar"),
+                    market("CCC-DECI", "CCC-ED", FIRST + 100, grid="deci_cent")]
+        scan(FakeReader(listing_handler(markets, page=50)), self.universe, FIRST, LAST)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def read(self, folder):
+        return json.loads((folder / "sample.json").read_text())
+
+    def test_strata_draws_weights_and_order(self):
+        out = Path(self.folder.name) / "sample"
+        result = draw(self.universe, out, min_hours=3, hits=6, context_hits=4, seed=0)
+        sample = self.read(out)
+        self.assertEqual(result["left_out"], {"fifteen_min series, replayed in section 6": 3, "no volume": 1, "not binary": 1,
+                                              GRID_REASON: 1, "result 'scalar'": 1, "settlement value does not match the result": 1,
+                                              "unknown series": 1})
+        self.assertEqual(result["strata"], {"context": 1, "pooled": 1, "series": 1})
+        strata = sample["strata"]
+        self.assertEqual({name: (info["kind"], info["series"], info["hits"]) for name, info in strata.items()},
+                         {"AAA": ("series", ["AAA"], 6), "pool:Sports": ("pooled", ["AAA-B", "BBB"], 6),
+                          "pool:Economics": ("context", ["CCC"], 4)})
+        self.assertEqual((strata["AAA"]["anchored_hours"], strata["pool:Sports"]["anchored_hours"], strata["pool:Economics"]["anchored_hours"]),
+                         (22, 3, 4))       # AAA's hour 5 moved to hour 7 with its game; the pool holds hours 7, 10 and 11
+        self.assertEqual(sample["series"]["AAA-B"]["stratum"], "pool:Sports")
+        for name, info in strata.items():
+            drawn = [item for item in sample["markets"] if item["stratum"] == name]
+            self.assertEqual(sum(item["hits"] for item in drawn), info["hits"])
+            self.assertEqual(sorted(info["hit_tickers"]), sorted(item["ticker"] for item in drawn for _ in range(item["hits"])))
+            for item in drawn:
+                self.assertAlmostEqual(item["weight"], item["hits"] * info["volume"] / (info["hits"] * item["volume"]))
+            self.assertAlmostEqual(sum(item["weight"] * item["volume"] for item in drawn), info["volume"])   # calibrated to volume
+            # Shuffled within the stratum by its own generator.
+            order = sorted({item["ticker"] for item in drawn})
+            random.Random(f"0:order:{name}").shuffle(order)
+            self.assertEqual([item["ticker"] for item in drawn], order)
+        self.assertEqual([item["fetch_rank"] for item in sample["markets"]], list(range(len(sample["markets"]))))
+        kinds = [item["kind"] for item in sample["markets"]]
+        self.assertEqual(kinds, sorted(kinds, key=("series", "pooled", "context").index))
+        aaa = {item["ticker"]: item for item in sample["markets"] if item["series"] == "AAA"}
+        for ticker, item in aaa.items():
+            hour = int(ticker[5:7])
+            self.assertEqual(item["anchor_hour"] - FIRST // HOUR, 7 if hour == 5 else hour)
+        self.assertTrue(all(item["settlement"] == 0.0 for item in sample["markets"] if item["series"] == "CCC"))
+        self.assertIsNotNone(sample["listing_sha256"])
+        self.assertEqual(result["sample_sha256"], all_markets._digest([out / "sample.json"]))
+        with self.assertRaises(TripError):
+            draw(self.universe, out, hits=0)
+
+    def test_the_frozen_defaults_and_the_rule_file_agree(self):
+        rule = json.loads(Path(all_markets.__file__).with_name(all_markets.RULE_FILE).read_text())
+        self.assertEqual(rule["strata"]["hits"], {"series": all_markets.HITS, "pooled": all_markets.HITS, "context": all_markets.CONTEXT_HITS})
+        self.assertEqual(rule["draw"]["seed"], all_markets.SEED)
+        self.assertEqual(rule["fetch"]["max_pages"], all_markets.MAX_PAGES)
+        self.assertEqual(rule["universe"]["left_out_frequencies"], list(all_markets.SKIP_FREQUENCIES))
+        self.assertEqual(rule["replay"]["queues"], list(all_markets.QUEUES))
+        self.assertIn(f"at least {all_markets.MIN_HOURS} distinct anchored hours", rule["strata"]["series"])
+        out = Path(self.folder.name) / "defaults"
+        draw(self.universe, out)
+        self.assertEqual(self.read(out)["rule"]["sha256"], all_markets._digest([Path(all_markets.__file__).with_name(all_markets.RULE_FILE)]))
+
+    def test_the_draw_is_fixed_by_its_seed_and_only_limits_the_strata(self):
+        first, same, other, only = (Path(self.folder.name) / name for name in ("a", "b", "c", "d"))
+        for folder, seed in ((first, 0), (same, 0), (other, 5)):
+            draw(self.universe, folder, min_hours=3, hits=6, context_hits=4, seed=seed)
+        self.assertEqual(self.read(first)["markets"], self.read(same)["markets"])
+        self.assertNotEqual([item["ticker"] for item in self.read(first)["markets"]], [item["ticker"] for item in self.read(other)["markets"]])
+        draw(self.universe, only, min_hours=3, hits=6, context_hits=4, only=("pool:Sports",))
+        sample = self.read(only)
+        self.assertEqual(set(sample["strata"]), {"pool:Sports"})
+        self.assertEqual(sample["left_out"]["stratum not asked for"], 45 + 4)        # AAA's 8 + 16 + 21 markets and CCC's 4
+        self.assertEqual([item["ticker"] for item in sample["markets"]],
+                         [item["ticker"] for item in self.read(first)["markets"] if item["stratum"] == "pool:Sports"])
+
+    def test_reasons_and_series_names(self):
+        series = {"AAA": {}}
+        self.assertEqual(series_of("AAA-26DEC11-T5"), "AAA")
+        named = {"AAA", "AAA-B"}           # a few old series tickers hold a hyphen
+        self.assertEqual([series_of(event, named) for event in ("AAA-26DEC11-T5", "AAA-B-26DEC11", "AAA-B26DEC11", "ZZZ-1", "AAA")],
+                         ["AAA", "AAA-B", "AAA", None, None])
+        self.assertIsNone(why_left_out(market("AAA-1", "AAA-E", FIRST), series, FIRST, LAST))
+        self.assertEqual(why_left_out(market("AAA-1", "AAA-E", LAST + 1), series, FIRST, LAST), "closed outside the period")
+        for broken_time in ("2026-12-11T10:00:00", "not a time"):          # no zone; not a time at all
+            broken = market("AAA-1", "AAA-E", FIRST)
+            broken["close_time"] = broken_time
+            self.assertEqual(why_left_out(broken, series, FIRST, LAST), "unreadable settlement, volume or close time")
+        self.assertEqual(why_left_out(market("AAA-1", "AAA-E", FIRST, grid="tapered_deci_cent"), series, FIRST, LAST), None)
+
+
+def trade(ticker, seconds, yes, count, price, trade_id):
+    return {"ticker": ticker, "created_time": iso(seconds), "taker_outcome_side": "yes" if yes else "no",
+            "count_fp": f"{count:.2f}", "yes_price_dollars": f"{price:.4f}", "trade_id": trade_id, "is_block_trade": False}
+
+
+HISTORY = [{"id": "c1", "series_ticker": "BBB", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1,
+            "scheduled_ts": "1970-01-01T00:00:00Z"}]
+
+
+class FetchTests(TestCase):
+    def sample(self, folder, markets):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "sample.json").write_text(json.dumps({"markets": markets}))
+
+    def drawn(self, ticker, volume, event="AAA-E"):
+        return {"ticker": ticker, "event": event, "series": "AAA", "close_ts": FIRST + 60, "volume_fp": volume}
+
+    def handler(self, tapes, events, failures=None, history=True):
+        failures = failures if failures is not None else {}
+
+        def answer(path, params):
+            if path == "/series/fee_changes":
+                assert params == {"show_historical": "true"}, params
+                return {"series_fee_change_arr": HISTORY} if history else FlowError("request kept failing")
+            if path.startswith("/events/"):
+                name = path.split("/")[-1]
+                if failures.get(name):
+                    failures[name] -= 1
+                    return FlowError("request kept failing")
+                return {"event": events[name], "markets": []}
+            assert path == "/markets/trades" and "is_block_trade" not in params, (path, params)
+            tape = tapes[params["ticker"]]
+            start = int(params.get("cursor") or 0)
+            return {"trades": tape[start:start + 2], "cursor": str(start + 2) if start + 2 < len(tape) else ""}
+        return answer
+
+    def test_tapes_are_saved_oldest_first_once_and_failures_are_kept(self):
+        tapes = {"AAA-1": [trade("AAA-1", FIRST - 10 * index, index % 2 == 0, 1 + index, 0.40 + 0.01 * index, f"t{index}") for index in range(5)],
+                 "AAA-2": [trade("AAA-2", FIRST - 10 * index, True, 1, 0.5, f"u{index}") for index in range(9)]}
+        tapes["AAA-1"].insert(2, dict(tapes["AAA-1"][1]))      # the venue can repeat a print across pages
+        tapes["AAA-1"].insert(4, {**trade("AAA-1", FIRST - 25, True, 5000, 0.45, "block"), "is_block_trade": True})
+        events = {"AAA-E": {"event_ticker": "AAA-E", "series_ticker": "AAA"}}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            # AAA-1's listed volume counts its block trade: 1 + 2 + 3 + 4 + 5 + 5,000.
+            self.sample(folder, [self.drawn("AAA-1", "5015.00"), self.drawn("AAA-2", "9.00")])
+            meta = fetch(FakeReader(self.handler(tapes, events)), folder, max_pages=4)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"], meta["tapes_saved"], meta["events_read"]), (1, 1, 1, 1))
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(tuple(rows[0]), TRADE_FIELDS)
+            self.assertEqual([row["trade_id"] for row in rows], ["t4", "t3", "t2", "t1", "t0"])      # the block trade is left out
+            self.assertFalse(tape_path(folder, "AAA-2").exists())       # nine prints are five pages: longer than four
+            for cap in (4, 3):                                           # recorded once: not read again under the same or a lower cap
+                reader = FakeReader(self.handler(tapes, events))
+                fetch(reader, folder, max_pages=cap)
+                self.assertFalse([path for path, params in reader.calls if path == "/markets/trades"])
+            reader = FakeReader(self.handler(tapes, events))
+            meta = fetch(reader, folder, max_pages=5)
+            self.assertEqual((meta["saved_this_run"], meta["tapes_saved"]), (1, 2))
+            # The event was read once; each run saved the fee history when it started and when it ended.
+            self.assertEqual([path for path, params in reader.calls if not path.startswith("/markets/trades")], ["/series/fee_changes"] * 2)
+            self.assertTrue(all(params.get("ticker") == "AAA-2" for path, params in reader.calls if path == "/markets/trades"))
+            log = [json.loads(line) for line in (folder / "fetch_log.jsonl").read_text().splitlines()]
+            self.assertEqual([(line.get("ticker"), line["status"]) for line in log if "ticker" in line],
+                             [("AAA-1", "saved"), ("AAA-2", "over the page cap"), ("AAA-2", "saved")])
+            self.assertEqual([(line["block_trades_left_out"], line["block_contracts_left_out"]) for line in log if line.get("status") == "saved"],
+                             [(1, "5000.00"), (0, "0")])
+            over = [line for line in log if line.get("status") == "over the page cap"][0]
+            self.assertEqual((over["max_pages"], over["pages"], over["volume_fp"]), (4, 4, "9.00"))
+            self.assertEqual(len((folder / "fee_changes.jsonl").read_text().splitlines()), 8)
+            self.assertEqual(fee_changes(folder), HISTORY)                 # eight saved histories hold one change
+
+    def test_a_tape_that_does_not_add_up_to_the_listed_volume_is_not_saved(self):
+        tapes = {"AAA-1": [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(3)]}
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "4.00")])
+            meta = fetch(FakeReader(self.handler(tapes, events, history=False)), folder)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (0, 1))
+            log = [json.loads(line) for line in (folder / "fetch_log.jsonl").read_text().splitlines()]
+            self.assertIn("the prints add up to 3.00 contracts and the listing to 4.00", [line.get("reason") for line in log])
+            self.assertEqual([line["fee_history"] for line in log if "fee_history" in line], ["failed", "failed"])
+            self.assertFalse((folder / "fee_changes.jsonl").exists())
+            # Tried once more, then left.
+            reader = FakeReader(self.handler(tapes, events))
+            fetch(reader, folder)
+            self.assertTrue([path for path, params in reader.calls if path == "/markets/trades"])
+            reader = FakeReader(self.handler(tapes, events))
+            fetch(reader, folder)
+            self.assertFalse([path for path, params in reader.calls if path == "/markets/trades"])
+
+    def test_events_are_read_until_enough_are_and_one_that_failed_is_read_again(self):
+        events = {"AAA-E": {"event_ticker": "AAA-E", "series_ticker": "AAA", "fee_type_override": "quadratic_with_maker_fees",
+                            "fee_multiplier_override": "0.5"},
+                  "AAA-F": {"event_ticker": "AAA-F", "series_ticker": "AAA"}}
+        tapes = {"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")], "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00"), self.drawn("AAA-2", "1.00", event="AAA-F")])
+            fetch(FakeReader(self.handler(tapes, events, failures={"AAA-E": 1})), folder, audit_events=1)
+            read = json.loads((folder / "events.json").read_text())
+            self.assertEqual(set(read), {"AAA-E", "AAA-F"})          # the first failed, so the second was read in its place
+            self.assertIn("error", read["AAA-E"])
+            fetch(FakeReader(self.handler(tapes, events)), folder, audit_events=2)
+            self.assertEqual(json.loads((folder / "events.json").read_text())["AAA-E"],
+                             {"series_ticker": "AAA", "fee_keys": ["fee_multiplier_override", "fee_type_override"],
+                              "fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": "0.5"})
+            reader = FakeReader(self.handler(tapes, events))
+            fetch(reader, folder, audit_events=2)
+            self.assertFalse([path for path, params in reader.calls if path.startswith("/events/")])     # enough have been read
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00"), self.drawn("AAA-2", "1.00", event="AAA-F")])
+            reader = FakeReader(self.handler(tapes, events))
+            meta = fetch(reader, folder, audit_events=1)
+            self.assertEqual([path for path, params in reader.calls if path.startswith("/events/")], ["/events/AAA-E"])
+            self.assertEqual((meta["events_read"], meta["tapes_saved"]), (1, 2))
+
+    def test_a_market_that_failed_in_two_runs_is_left_and_a_cut_line_is_mended(self):
+        tapes = {"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")], "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        answer = self.handler(tapes, events)
+
+        def flaky(path, params):
+            return FlowError("request kept failing") if params.get("ticker") == "AAA-2" else answer(path, params)
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00"), self.drawn("AAA-2", "1.00")])
+            meta = fetch(FakeReader(flaky), folder)
+            self.assertEqual((meta["tapes_saved"], meta["markets_left"], meta["markets_still_to_try"]), (1, 0, 1))
+            with open(folder / "fetch_log.jsonl", "a") as handle:
+                handle.write('{"ticker": "AAA-2", "stat')                   # a run stopped while writing a line
+            meta = fetch(FakeReader(flaky), folder)
+            self.assertEqual((meta["failed_this_run"], meta["markets_left"], meta["markets_still_to_try"]), (1, 1, 0))
+            self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-2": "failed twice"})
+            reader = FakeReader(flaky)
+            fetch(reader, folder)
+            self.assertFalse([path for path, params in reader.calls if path == "/markets/trades"])
+            lines = (folder / "fetch_log.jsonl").read_text().splitlines()
+            self.assertEqual(sum(line.startswith('{"ticker": "AAA-2", "stat') and not line.endswith("}") for line in lines), 1)
+            self.assertEqual(len(all_markets._log_entries(folder)), len(lines) - 1)
+
+    def test_a_complete_tape_that_ends_at_the_page_cap_is_saved(self):
+        tape = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(4)]
+
+        def answer(path, params):
+            if path == "/series/fee_changes":
+                return {"series_fee_change_arr": HISTORY}
+            if path.startswith("/events/"):
+                return {"event": {"event_ticker": "AAA-E"}}
+            start = int(params.get("cursor") or 0)
+            return {"trades": tape[start:start + 2], "cursor": str(start + 2)}        # a cursor even with the last page
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "4.00")])
+            meta = fetch(FakeReader(answer), folder, max_pages=2)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (1, 0))
+            self.sample(folder / "short", [self.drawn("AAA-1", "5.00")])               # more listed than two pages hold: over the cap
+            meta = fetch(FakeReader(answer), folder / "short", max_pages=2)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (0, 1))
+            self.assertEqual(all_markets._settled_failures(folder / "short", 2), {"AAA-1": "over the page cap"})
+
+    def test_a_print_report_could_not_read_fails_the_market(self):
+        bad = trade("AAA-1", FIRST, True, 1, 0.5, "t0")
+        bad["taker_outcome_side"] = "maybe"
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00")])
+            meta = fetch(FakeReader(self.handler({"AAA-1": [bad]}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (0, 1))
+
+    def test_tickers_that_cannot_be_file_names_are_refused(self):
+        for bad in ("", "..", "A/B", "A B"):
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                tape_path(Path("x"), bad)
+
+    def test_a_drawn_ticker_that_cannot_name_a_file_stops_the_run_before_any_request(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00"), self.drawn("A/B", "1.00")])
+            reader = FakeReader(self.handler({}, {}))
+            with self.assertRaisesRegex(TripError, "file name"):
+                fetch(reader, folder)
+            self.assertEqual((reader.calls, (folder / "fetch_log.jsonl").exists()), ([], False))
+
+    def test_a_cut_fee_history_line_is_skipped_and_the_next_starts_on_its_own_line(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00")])
+            (folder / "fee_changes.jsonl").write_text(json.dumps({"at": 1, "changes": HISTORY}) + "\n" + '{"at": 2, "changes": [{"id"')
+            self.assertEqual((fee_changes(folder), all_markets._fee_history(folder)[1]), (HISTORY, 1))
+            fetch(FakeReader(self.handler({"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")]}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
+            self.assertEqual((fee_changes(folder), all_markets._fee_history(folder)[1]), (HISTORY, 3))   # saved when the run started and ended
+
+
+class FeeTests(TestCase):
+    def drawn(self, series="BBB"):
+        return {"event": "E", "series": series, "open_time": iso(FIRST), "close_ts": float(FIRST + 3600)}
+
+    def change(self, moment, kind="quadratic_with_maker_fees", multiplier=1, series="BBB", name="c"):
+        return {"id": f"{name}{moment}", "series_ticker": series, "fee_type": kind, "fee_multiplier": multiplier, "scheduled_ts": iso(moment)}
+
+    def test_the_event_then_the_fee_history_then_the_series_listing(self):
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, [], {}), (0.0175, "series"))
+        self.assertEqual(maker_rate(self.drawn("AAA"), BY_TICKER, [], {"E": {"error": "failed"}}), (0.0, "series"))
+        override = {"E": {"series_ticker": "AAA", "fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": "0.5"}}
+        self.assertEqual(maker_rate(self.drawn("AAA"), BY_TICKER, [], override), (0.0175 * 0.5, "event"))
+        before = [self.change(FIRST - 10), self.change(FIRST - 99, kind="quadratic")]
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, before, {}), (0.0175, "fee history"))
+        # A change after the close: the market paid the fee of the last change before it opened.
+        later = [self.change(FIRST - 10, kind="quadratic"), self.change(FIRST + 7200)]
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, later, {}), (0.0, "fee history"))
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, [self.change(FIRST - 10, series="AAA")], {}), (0.0175, "series"))
+
+    def test_changes_after_the_listing_do_not_count_and_a_repeated_fee_is_no_change(self):
+        listed = FIRST + 10_000
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, [self.change(FIRST + 20_000, kind="quadratic")], {}, listed), (0.0175, "series"))
+        with self.assertRaises(TripError):                       # after the close, before the listing: the fee before it is not known
+            maker_rate(self.drawn(), BY_TICKER, [self.change(FIRST + 7200, kind="quadratic")], {}, listed)
+        same = [self.change(FIRST - 10), self.change(FIRST + 1800, name="again")]
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, same, {}), (0.0175, "fee history"))
+        with self.assertRaises(TripError):                       # a real change while the market was open
+            maker_rate(self.drawn(), BY_TICKER, same + [self.change(FIRST + 1900, kind="quadratic")], {})
+        with self.assertRaisesRegex(TripError, "no readable time"):
+            maker_rate(self.drawn(), BY_TICKER, [{"series_ticker": "BBB", "fee_type": "quadratic", "fee_multiplier": 1}], {}, listed)
+
+    def test_empty_event_values_are_absent_and_a_change_at_the_close_comes_after_the_market(self):
+        empty = {"E": {"series_ticker": "BBB", "fee_type_override": "", "fee_multiplier_override": None}}
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, [], empty), (0.0175, "series"))
+        with self.assertRaisesRegex(TripError, "only one of"):
+            maker_rate(self.drawn("AAA"), BY_TICKER, [], {"E": {"fee_type_override": "quadratic", "fee_multiplier_override": ""}})
+        closing = [self.change(FIRST - 10, kind="quadratic"), self.change(FIRST + 3600)]
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, closing, {}), (0.0, "fee history"))
+        with self.assertRaisesRegex(TripError, "while the market was open"):            # a second before the close it was open
+            maker_rate(self.drawn(), BY_TICKER, [self.change(FIRST - 10, kind="quadratic"), self.change(FIRST + 3599)], {})
+        self.assertEqual(maker_rate(self.drawn(), BY_TICKER, [self.change(FIRST)], {}), (0.0175, "fee history"))
+
+    def test_unknown_partial_or_changing_fees_are_refused(self):
+        cases = [({"E": {"fee_type_override": "quadratic"}}, [], "AAA"), ({"E": {"series_ticker": "CCC"}}, [], "AAA"),
+                 ({}, [], "DDD"), ({"E": {"fee_type_override": "quadratic", "fee_multiplier_override": "-1"}}, [], "AAA"),
+                 ({"E": {"fee_type_override": "quadratic", "fee_multiplier_override": "lots"}}, [], "AAA"),
+                 ({}, [self.change(FIRST + 1800)], "BBB"),                        # changed while the market was open
+                 ({}, [self.change(FIRST + 7200)], "BBB"),                        # its fee before the first change is not known
+                 ({}, [self.change(FIRST - 10, kind="quadratic")], "BBB"),        # the history and the listing disagree
+                 ({}, [{"series_ticker": "BBB", "fee_type": "quadratic"}], "BBB")]  # a change without a time
+        for events, changes, series in cases:
+            with self.subTest(events=events, changes=changes, series=series), self.assertRaises(TripError):
+                maker_rate(self.drawn(series), BY_TICKER, changes, events)
+
+
+def depth_row(series, bid, bid_size, ask, ask_size, ticker="T"):
+    return (0.0, ticker, series, 100.0, bid, bid_size, ask, ask_size, bid_size, ask_size)
+
+
+class PlaceTests(TestCase):
+    def test_places_follow_section_six(self):
+        self.assertEqual(place_in_queue([])[0], THROUGH)
+        self.assertEqual(place_in_queue([depth_row("S", 0.95, 10, 0.97, 10)])[0], THROUGH)       # no book between 10 and 90 cents
+        wide = [depth_row("S", 0.40, 500, 0.43, 500)] * 3 + [depth_row("S", 0.40, 500, 0.41, 500)] * 2
+        self.assertEqual(place_in_queue(wide)[0], TOUCH)
+        tight = [depth_row("S", 0.40, 120, 0.41, 400)] * 3 + [depth_row("S", 0.40, 500, 0.43, 500)] * 2
+        rule, detail = place_in_queue(tight)
+        self.assertEqual((rule, detail["median_at_best_one_cent_books"]), (queue_rule(100), 260.0))
+        self.assertEqual(place_in_queue([depth_row("S", 0.40, 5, 0.41, 7)])[0], TOUCH)        # fewer than 10 at the best price
+        self.assertEqual(place_in_queue([depth_row("S", 0.40, 5000, 0.41, 7000)])[0], queue_rule(1000))
+        self.assertEqual(place_in_queue([depth_row("S", 0.40, 50, 0.41, 50)], queues=(10.0, 100.0))[0], queue_rule(10))
+
+
+class BookTests(TestCase):
+    """One session: a listing per drawn series chooses its two-sided middle books, then timed batch reads of them."""
+
+    def listed(self, ticker, bid, bid_size, ask, ask_size, day_volume="0", close=None):
+        return {"ticker": ticker, "close_time": iso(close if close is not None else FIRST + 7200), "yes_bid_dollars": bid,
+                "yes_bid_size_fp": bid_size, "yes_ask_dollars": ask, "yes_ask_size_fp": ask_size, "volume_24h_fp": day_volume,
+                "volume_fp": "5.00", "status": "initialized" if ticker == "AAA-5" else "active"}
+
+    def test_a_session_chooses_middle_books_and_reads_them_in_timed_batches(self):
+        listings = {
+            "AAA": [self.listed("AAA-1", "0.4000", "120.00", "0.4100", "400.00", "10"), self.listed("AAA-2", "0.0500", "9.00", "0.0700", "9.00", "999"),
+                    self.listed("AAA-3", "0.5000", "0.00", "0.5100", "3.00", "50"), self.listed("AAA-4", "0.5500", "10.00", "0.5600", "30.00", "70"),
+                    self.listed("AAA-5", "0.3000", "4.00", "0.3200", "4.00", "70"), self.listed("AAA-6", "0.6000", "1.00", "0.9500", "1.00", "80"),
+                    {"ticker": "AAA-7", "yes_bid_dollars": "x"}],
+            "CCC": [self.listed("CCC-1", "0.9500", "5.00", "0.9700", "5.00")],
+        }
+        reads = {"AAA-1": ("0.4000", "100.00", "0.4100", "300.00"), "AAA-4": ("0.5500", "0.00", "0.5600", "30.00"),
+                 "AAA-5": ("0.3100", "6.00", "0.3200", "8.00")}
+        clock = {"now": float(FIRST)}
+        calls = []
+
+        def answer(path, params):
+            assert path == "/markets", path
+            clock["now"] += 1.0
+            calls.append(dict(params))
+            if "series_ticker" in params:
+                assert params["max_close_ts"] - params["min_close_ts"] == 7 * 24 * 3600 and params["limit"] == 1000, params
+                if params["series_ticker"] == "BBB":
+                    return FlowError("request kept failing")
+                return {"markets": listings.get(params["series_ticker"], [])}
+            asked = params["tickers"].split(",")
+            assert len(asked) <= 2, asked
+            return {"markets": [self.listed(ticker, *reads[ticker]) for ticker in asked] + [self.listed("ZZZ-9", "0.5", "1", "0.6", "1")]}
+
+        def sleep(seconds):
+            clock["now"] += seconds
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "sample.json").write_text(json.dumps({"markets": [{"series": "AAA"}, {"series": "BBB"}, {"series": "CCC"}, {"series": "AAA"}]}))
+            batch = all_markets.BOOK_BATCH
+            all_markets.BOOK_BATCH = 2
+            try:
+                meta = books(FakeReader(answer), folder, reads=3, gap=60.0, per_series=3, sleep=sleep, clock=lambda: clock["now"])
+                clock["now"] += 6 * 3600
+                books(FakeReader(answer), folder, reads=1, gap=60.0, per_series=3, sleep=sleep, clock=lambda: clock["now"])
+            finally:
+                all_markets.BOOK_BATCH = batch
+            # AAA-2 lies below 10 cents, AAA-3 has an empty side, AAA-6 an ask above 90 cents: AAA-4, AAA-5 and AAA-1 by day volume.
+            self.assertEqual(json.loads((folder / "books_meta.json").read_text())["sessions"][0]["chosen"], {"AAA": ["AAA-4", "AAA-5", "AAA-1"], "CCC": []})
+            batches = [call["tickers"] for call in calls if "tickers" in call]
+            self.assertEqual(batches, ["AAA-4,AAA-5", "AAA-1"] * 4)
+            with open(folder / "depth.csv", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(tuple(rows[0]), all_markets.SESSION_FIELDS)
+            self.assertEqual([row["ticker"] for row in rows], ["AAA-5", "AAA-1"] * 4)       # AAA-4's bid side is empty when read
+            self.assertEqual([row["session"] for row in rows].count(str(float(FIRST))), 6)
+            starts = [float(rows[index]["observed_ts"]) for index in (0, 2, 4)]
+            self.assertTrue(all(later - earlier >= 60.0 for earlier, later in zip(starts, starts[1:])))
+            self.assertEqual(len(read_depth(folder / "depth.csv")), 8)
+            self.assertEqual((meta["rows"], meta["counts"]["a side empty or crossed"], meta["counts"]["markets not asked for"],
+                              meta["counts"]["listed markets unreadable"], meta["series_drawn"]), (6, 3, 6, 1, 3))
+            self.assertEqual(meta["failures"], [{"series": "BBB", "step": "listing", "reason": "request kept failing"}])
+            self.assertEqual((meta["counts"]["chosen markets with status active"], meta["counts"]["chosen markets with status initialized"]), (2, 1))
+            # The second session appended to the same files.
+            self.assertEqual(len(json.loads((folder / "books_meta.json").read_text())["sessions"]), 2)
+
+    def test_a_session_after_a_stopped_one_starts_on_a_new_line(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "sample.json").write_text(json.dumps({"markets": [{"series": "AAA"}]}))
+            with open(folder / "depth.csv", "w", newline="") as handle:
+                csv.writer(handle).writerow(all_markets.SESSION_FIELDS)
+                handle.write("1797000000.0,AAA-9,AA")                 # the last row of a stopped session, cut off
+            market = self.listed("AAA-1", "0.4000", "120.00", "0.4100", "400.00", "10")
+            books(FakeReader(lambda path, params: {"markets": [market]}), folder, reads=1, gap=60.0, per_series=1,
+                  sleep=lambda seconds: None, clock=lambda: float(FIRST))
+            with open(folder / "depth.csv", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([(row["ticker"], row["session"]) for row in rows], [("AAA-9", None), ("AAA-1", str(float(FIRST)))])
+
+
+class PlacesTests(TestCase):
+    def write(self, folder, rows, series=("AAA", "BBB", "CCC", "DDD", "EEE"), finished=(), short=()):
+        (folder / "sample.json").write_text(json.dumps({"markets": [{"series": name} for name in series]}))
+        with open(folder / "depth.csv", "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(all_markets.SESSION_FIELDS)
+            writer.writerows(rows)
+        sessions = [{"session": session, "reads": all_markets.BOOK_READS} for session in finished]
+        sessions += [{"session": session, "reads": all_markets.BOOK_READS - 6} for session in short]
+        (folder / "books_meta.json").write_text(json.dumps({"sessions": sessions}))
+
+    def test_places_need_enough_books_from_two_counted_sessions(self):
+        day = 1797033600                                  # 2026-12-12 00:00 UTC
+        first, second, third = day + 20 * 3600, day + 25 * 3600, day + 26 * 3600     # the third is the second's day, an hour later
+        row = lambda session, series, ticker, bid, bid_size, ask, ask_size: (session + 5, ticker, series, 900, bid, bid_size, ask, ask_size, "nan", "nan", session)  # noqa: E731
+        rows = []
+        for session in (first, second):
+            rows += [row(session, "AAA", f"AAA-{index % 3}", 0.40, 150, 0.41, 160) for index in range(6)]
+            rows += [row(session, "DDD", f"DDD-{index % 3}", 0.40, 500, 0.45, 500) for index in range(6)]
+            rows += [row(session, "CCC", f"CCC-{index % 2}", 0.40, 150, 0.41, 160) for index in range(6)]
+        rows += [row(first, "BBB", f"BBB-{index % 3}", 0.40, 5000, 0.41, 5000) for index in range(12)]
+        rows += [row(third, "BBB", f"BBB-{index % 3}", 0.40, 5000, 0.41, 5000) for index in range(12)]     # its rows enter; the session does not count
+        rows += [row(first, "EEE", f"EEE-{index % 3}", 0.95, 50, 0.96, 50) for index in range(12)]
+        rows += [row(second, "EEE", f"EEE-{index % 3}", 0.95, 50, 0.96, 50) for index in range(12)]       # outside 10 to 90 cents
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder, rows, finished=(first, second, third))
+            result = all_markets.places(folder)
+            placed = json.loads((folder / "places.json").read_text())
+            self.assertEqual(placed["sessions_counted"], [first, second])
+            self.assertEqual(placed["sessions_read"], [first, second, third])
+            self.assertEqual((placed["sessions_finished"], placed["rows_unreadable"]), ([first, second, third], 0))
+            got = {name: (item["place"], item["enough_books"], item["middle_rows"], item["markets"], item["sessions"])
+                   for name, item in placed["series"].items()}
+            self.assertEqual(got, {"AAA": (queue_rule(100), True, 12, 3, 2), "BBB": (THROUGH, False, 24, 3, 1),
+                                   "CCC": (THROUGH, False, 12, 2, 2), "DDD": (TOUCH, True, 12, 3, 2), "EEE": (THROUGH, False, 0, 0, 0)})
+            self.assertEqual(placed["series"]["AAA"]["back"], queue_rule(300))
+            self.assertEqual(result["series_with_enough_books"], 2)
+            self.assertEqual(result["places_sha256"], all_markets._digest([folder / "places.json"]))
+        with tempfile.TemporaryDirectory() as name:                # no books at all: every series is placed last
+            folder = Path(name)
+            (folder / "sample.json").write_text(json.dumps({"markets": [{"series": "AAA"}]}))
+            self.assertEqual(all_markets.places(folder)["places"], {THROUGH: 1})
+
+    def test_only_sessions_recorded_as_finished_count_and_unreadable_rows_are_left_out(self):
+        day = 1797033600                                  # 2026-12-12 00:00 UTC
+        first, stopped, short, later = day + 20 * 3600, day + 25 * 3600, day + 26 * 3600, day + 28 * 3600
+        row = lambda session, ticker: (session + 5, ticker, "AAA", 900, 0.40, 150, 0.41, 160, "nan", "nan", session)  # noqa: E731
+        rows = [row(session, f"AAA-{index % 3}") for session in (first, stopped, short, later) for index in range(6)]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            # The stopped session left rows but no record and was the first of its day; the short one read fewer times.
+            self.write(folder, rows, series=("AAA",), finished=(first, later), short=(short,))
+            with open(folder / "depth.csv", "a", newline="") as handle:
+                handle.write(f"{later + 9},AAA-1,AA")             # a row cut off by a stopped write
+            all_markets.places(folder)
+            placed = json.loads((folder / "places.json").read_text())
+            self.assertEqual(placed["sessions_read"], [first, stopped, short, later])
+            self.assertEqual((placed["sessions_finished"], placed["sessions_counted"]), ([first, later], [first, later]))
+            self.assertEqual(placed["rows_unreadable"], 1)
+            self.assertEqual((placed["series"]["AAA"]["middle_rows"], placed["series"]["AAA"]["sessions"]), (12, 2))
+
+    def test_one_step_back(self):
+        self.assertEqual([all_markets.one_step_back(rule) for rule in (TOUCH, queue_rule(10), queue_rule(300), queue_rule(1000), THROUGH)],
+                         [queue_rule(10), queue_rule(30), queue_rule(1000), THROUGH, THROUGH])
+        with self.assertRaises(TripError):
+            all_markets.one_step_back("queue_7")
+
+
+def write_tape(folder, ticker, prints, close):
+    path = tape_path(folder, ticker)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(TRADE_FIELDS)
+        for number, item in enumerate(prints):
+            writer.writerow((int(close), iso(item.seconds), ticker, "yes" if item.yes else "no", f"{item.contracts:.2f}",
+                             f"{item.price:.4f}", f"{ticker}-{number}"))
+
+
+def random_tape(rng, ticker, start, close, count=120):
+    level, tape = rng.randrange(30, 70), []
+    for seconds in sorted(rng.uniform(start, close - 1) for _ in range(count)):
+        level = min(95, max(5, level + rng.choice((-2, -1, 0, 0, 1, 2))))
+        tape.append(Print(0, round(seconds, 3), ticker, rng.random() < 0.5, rng.randrange(1, 20_000) / 100, level / 100))
+    return tape
+
+
+def sums_of(per_hour):
+    return {hour: tuple(value) for hour, value in per_hour.items()}
+
+
+class ReportTests(TestCase):
+    UNSAVED = ("AAA-LOST", "CCC-OPEN", "BBB-RETRY")
+    """A sample of three strata saved as ``fetch`` saves it, read against direct replays at the frozen places.
+
+    AAA (a series stratum, 8 draws over 6 markets, one drawn twice and one lost after failing in two runs), pool:Sports (BBB, which
+    pays maker fees, and AAA-B; one market failed once and is not finished) and pool:Economics (context, one market never attempted).
+    One saved tape has no saved line in the log. Anchored hours overlap across strata.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        root = Path(cls.folder.name)
+        universe, sample = root / "universe", root / "sample"
+        universe.mkdir()
+        (universe / "series.json").write_text(json.dumps({"series": SERIES}))
+        rng = random.Random(3)
+        cls.tapes, drawn = {}, []
+        plan = [("AAA", "AAA", "series", hour, 2 if hour == 2 else 1) for hour in range(6)]
+        plan += [("pool:Sports", "BBB", "pooled", hour, 1) for hour in (1, 3, 5, 7)] + [("pool:Sports", "AAA-B", "pooled", 8, 2)]
+        plan += [("pool:Economics", "CCC", "context", hour, 1) for hour in (0, 4)]
+        volumes = {"AAA": 1000.0, "pool:Sports": 5000.0, "pool:Economics": 300.0}
+        hits = {"AAA": 8, "pool:Sports": 7, "pool:Economics": 4}
+        categories = {"AAA": "Sports", "AAA-B": "Sports", "BBB": "Sports", "CCC": "Economics"}
+        for number, (stratum, name, kind, hour, times) in enumerate(plan):
+            close = FIRST + hour * HOUR + 1800
+            ticker = f"{name}-{number}"
+            tape = random_tape(rng, ticker, close - 3000, close, count=160)
+            cls.tapes[ticker] = tape
+            write_tape(sample, ticker, tape, close)
+            volume = 10.0 + 7 * number
+            drawn.append({"ticker": ticker, "event": f"{name}-E{number}", "series": name, "category": categories[name], "stratum": stratum,
+                          "kind": kind, "anchor_hour": FIRST // HOUR + hour, "hits": times, "stratum_hits": hits[stratum],
+                          "stratum_volume": volumes[stratum], "volume": volume, "volume_fp": f"{volume:.2f}",
+                          "weight": times * volumes[stratum] / (hits[stratum] * volume), "open_time": iso(close - 3000), "close_ts": float(close),
+                          "close_time": iso(close), "result": "yes" if number % 2 else "no", "settlement": float(number % 2),
+                          "price_level_structure": "linear_cent", "fetch_rank": number})
+        lost = {**drawn[0], "ticker": "AAA-LOST", "hits": 1, "fetch_rank": 90}
+        unseen = {**drawn[-1], "ticker": "CCC-OPEN", "hits": 1, "fetch_rank": 91}
+        retry = {**drawn[6], "ticker": "BBB-RETRY", "hits": 1, "fetch_rank": 92}
+        drawn += [lost, unseen, retry]
+        strata = {name: {"kind": kind, "category": category, "series": members, "markets": 50, "volume": volumes[name], "anchored_hours": 9,
+                         "expected_hours": 9.0, "hits": hits[name]}
+                  for name, kind, category, members in (("AAA", "series", "Sports", ["AAA"]), ("pool:Sports", "pooled", "Sports", ["AAA-B", "BBB"]),
+                                                         ("pool:Economics", "context", "Economics", ["CCC"]))}
+        (sample / "sample.json").write_text(json.dumps({
+            "universe": str(universe), "first_ts": FIRST, "last_ts": LAST, "draw": {}, "listed": 99, "kept": 50, "left_out": {},
+            "rule": {"file": "x", "sha256": None}, "listing_sha256": "y", "strata": strata, "series": {}, "markets": drawn}))
+        cls.events = {"AAA-E0": {"series_ticker": "AAA", "fee_keys": ["fee_multiplier_override", "fee_type_override"],
+                                 "fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": "1"}}
+        (sample / "events.json").write_text(json.dumps(cls.events))
+        log = [{"ticker": item["ticker"], "status": "saved"} for item in drawn if item["ticker"] not in cls.UNSAVED + ("AAA-1",)]
+        log.insert(3, {"ticker": "AAA-LOST", "status": "failed", "reason": "request kept failing"})
+        log.insert(5, {"ticker": "BBB-RETRY", "status": "failed", "reason": "request kept failing"})
+        log.insert(9, {"ticker": "AAA-LOST", "status": "failed", "reason": "the prints add up to 3 contracts and the listing to 4"})
+        (sample / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in log) + '{"ticker": "cut off')
+        (sample / "fee_changes.jsonl").write_text(json.dumps({"at": 1.0, "changes": []}) + "\n" + '{"at": 2.0, "chan')
+        cls.places = {"AAA": (queue_rule(100), queue_rule(300)), "AAA-B": (TOUCH, queue_rule(10)), "BBB": (THROUGH, THROUGH),
+                      "CCC": (TOUCH, queue_rule(10))}
+        (sample / "places.json").write_text(json.dumps({"series": {name: {"place": place, "back": back} for name, (place, back) in cls.places.items()}}))
+        cls.sample, cls.drawn = sample, drawn
+        cls.result = report(sample, thresholds=(0.01, 0.02), resamples=300)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def replayed(self):
+        return [item for item in self.drawn if item["ticker"] not in self.UNSAVED]
+
+    def direct(self, chosen, which="place", quantum=0.0001, threshold=0.01, rule=None, band=MIDDLE):
+        """Per anchored hour: (weighted result at settlement, weighted entry contracts) of the chosen markets, weights from replayed draws."""
+        replayed_hits = Counter()
+        for item in self.replayed():
+            replayed_hits[item["stratum"]] += item["hits"]
+        volumes = {"AAA": 1000.0, "pool:Sports": 5000.0, "pool:Economics": 300.0}
+        hours = {}
+        for item in chosen:
+            rate = 0.0175 if item["series"] == "BBB" or item["event"] == "AAA-E0" else 0.0
+            cells = replay(self.tapes[item["ticker"]], Window(item["series"], item["close_ts"], item["settlement"]), (0.01, 0.02),
+                           lot=100.0, delay=0.25, queues=all_markets.QUEUES, fee_rate=rate, fee_quantum=quantum)
+            weight = item["hits"] * volumes[item["stratum"]] / (replayed_hits[item["stratum"]] * item["volume"])
+            want = rule or self.places[item["series"]][0 if which == "place" else 1]
+            for (step, kind, _side, part, _left), cell in cells.items():
+                if (step, kind, part) == (threshold, want, band):
+                    total = hours.setdefault(item["anchor_hour"], [0.0, 0.0])
+                    total[0] += weight * cell[10]
+                    total[1] += weight * cell[1]
+        return hours
+
+    def joint(self):
+        return all_markets._Joint({item["anchor_hour"] for item in self.replayed()}, 300, "0:joint")
+
+    def test_each_stratum_equals_direct_replays_at_its_places_with_fees_and_recomputed_weights(self):
+        joint = self.joint()
+        for name in ("AAA", "pool:Sports", "pool:Economics"):
+            per_hour = self.direct([item for item in self.replayed() if item["stratum"] == name])
+            line = self.result["reading"]["strata"][name]
+            self.assertAlmostEqual(line["value"], 100 * sum(top for top, _ in per_hour.values()) / sum(bottom for _, bottom in per_hour.values()),
+                                   places=9)
+            if name == "pool:Economics":                       # context: point values only
+                self.assertEqual((line["low"], line["high"], line["p"], line["read"]), (None, None, None, False))
+                continue
+            ratios = sorted(value for value in joint.ratios(sums_of(per_hour)) if value is not None)
+            self.assertAlmostEqual(line["low"], ratios[round(0.0125 * (len(ratios) - 1))], places=9)
+            self.assertAlmostEqual(line["high"], ratios[round(0.9875 * (len(ratios) - 1))], places=9)
+            self.assertAlmostEqual(line["p"], (1 + sum(value <= 0 for value in ratios)) / (len(ratios) + 1))
+        # One step back and fees rounded to the cent are the same reading of other cells.
+        for label, which, quantum in (("one_step_back", "back", 0.0001), ("cent_fees", "place", 0.01)):
+            per_hour = self.direct([item for item in self.replayed() if item["stratum"] == "pool:Sports"], which=which, quantum=quantum)
+            self.assertAlmostEqual(self.result["sensitivities"][label]["strata"]["pool:Sports"]["value"],
+                                   100 * sum(top for top, _ in per_hour.values()) / sum(bottom for _, bottom in per_hour.values()), places=9)
+        self.assertLess(self.result["sensitivities"]["cent_fees"]["strata"]["pool:Sports"]["value"],
+                        self.result["reading"]["strata"]["pool:Sports"]["value"])
+        self.assertEqual(self.result["sensitivities"]["cent_fees"]["strata"]["pool:Economics"]["value"],
+                         self.result["reading"]["strata"]["pool:Economics"]["value"])          # no maker fee there
+
+    def test_statuses_lost_draws_and_incomplete_strata(self):
+        self.assertEqual(self.result["markets"], {"drawn": 16, "lost": 1, "not attempted": 1, "not finished": 1, "replayed": 13,
+                                                  "lost_by_reason": {"failed twice": 1},
+                                                  "lost_markets": [{"ticker": "AAA-LOST", "stratum": "AAA", "reason": "failed twice"}],
+                                                  "placed_through_without_a_frozen_place": {}})
+        aaa, economics = self.result["reading"]["strata"]["AAA"], self.result["reading"]["strata"]["pool:Economics"]
+        sports = self.result["reading"]["strata"]["pool:Sports"]
+        self.assertEqual((aaa["hits"], aaa["hits_replayed"], aaa["hits_lost"], aaa["hits_open"]), (8, 7, 1, 0))
+        self.assertEqual((sports["hits"], sports["hits_replayed"], sports["hits_lost"], sports["hits_open"]), (7, 6, 0, 1))
+        self.assertEqual(aaa["gate"]["lost_share"], 1 / 8)
+        self.assertTrue(aaa["gate"]["fetch_complete"])
+        self.assertFalse(sports["gate"]["fetch_complete"])                # a market that failed once is tried again: not finished
+        self.assertFalse(economics["gate"]["fetch_complete"])
+        self.assertTrue(self.result["places_made_for_this_sample"])
+        self.assertIsNone(self.result["series_listed_at"])                 # no scan log in this universe
+        self.assertFalse(any(line["read"] for line in self.result["reading"]["strata"].values()))      # nine hours at most: none is read
+        self.assertEqual(self.result["reading"]["strata"]["pool:Sports"]["places"], {THROUGH: 5, TOUCH: 1})       # drawn markets, replayed or not
+        self.assertEqual(self.result["fee_rates"], [{"source": "event", "rate": 0.0175, "markets": 1},
+                                                    {"source": "series", "rate": 0.0, "markets": 8},
+                                                    {"source": "series", "rate": 0.0175, "markets": 4}])
+
+    def test_pooled_rows_add_every_stratum_and_categories_are_description(self):
+        per_hour = self.direct(self.replayed())
+        self.assertAlmostEqual(self.result["pooled"]["value"],
+                               100 * sum(top for top, _ in per_hour.values()) / sum(bottom for _, bottom in per_hour.values()), places=9)
+        self.assertEqual(self.result["pooled"]["name"], "all non-15-minute series")
+        self.assertGreater(self.result["pooled"]["kish_markets"], 1.0)
+        self.assertIsNone(self.result["pooled"]["equal_weight_over_read_strata"])        # no stratum is read
+        rows = [row for row in self.result["rows"] if row["group"] == "category" and row["name"] == "Sports" and row["threshold"] == 0.02
+                and row["rule"] == TOUCH and row["band"] == MIDDLE]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["description_only"])
+        sports = self.direct([item for item in self.replayed() if item["category"] == "Sports"], threshold=0.02, rule=TOUCH)
+        self.assertAlmostEqual(rows[0]["result_at_settlement"]["value"],
+                               100 * sum(top for top, _ in sports.values()) / sum(bottom for _, bottom in sports.values()), places=9)
+
+    def test_the_report_needs_frozen_places_and_every_drawn_series_placed(self):
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            (copy / "places.json").unlink()
+            with self.assertRaises(TripError):
+                report(copy, resamples=10)
+            (copy / "places.json").write_text(json.dumps({"series": {"AAA": {"place": TOUCH, "back": queue_rule(10)}}}))
+            with self.assertRaises(TripError):
+                report(copy, resamples=10)
+            frozen = {name: {"place": place, "back": back} for name, (place, back) in self.places.items()}
+            (copy / "places.json").write_text(json.dumps({"series": {**frozen, "CCC": {"place": queue_rule(7), "back": queue_rule(10)}}}))
+            with self.assertRaisesRegex(TripError, "not among the replayed queues"):
+                report(copy, resamples=10)
+            (copy / "places.json").write_text(json.dumps({"series": frozen}))
+            (copy / "fee_changes.jsonl").unlink()
+            with self.assertRaisesRegex(TripError, "fee history was never saved"):
+                report(copy, resamples=10)
+
+    def test_the_settings_the_report_ran_with_are_recorded(self):
+        settings = self.result["settings"]
+        self.assertEqual((settings["fee_histories_saved"], settings["the_frozen_settings"]), (1, False))
+        self.assertEqual(settings["thresholds"], [0.01, 0.02])
+
+    def test_a_relative_universe_not_found_here_is_read_under_the_repository(self):
+        kept = all_markets.REPOSITORY
+        all_markets.REPOSITORY = Path("/elsewhere")
+        try:
+            self.assertEqual(all_markets._universe_of({"universe": "no-such-universe-here/u"}), Path("/elsewhere/no-such-universe-here/u"))
+            self.assertEqual(all_markets._universe_of({"universe": "."}), Path("."))                  # found here
+            self.assertEqual(all_markets._universe_of({"universe": "/abs/u"}), Path("/abs/u"))
+        finally:
+            all_markets.REPOSITORY = kept
+
+    def test_another_samples_places_place_its_missing_series_through(self):
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            frozen = json.loads((copy / "places.json").read_text())
+            del frozen["series"]["BBB"]
+            (copy / "places.json").write_text(json.dumps({**frozen, "sample_sha256": "the period's sample"}))
+            result = report(copy, thresholds=(0.01, 0.02), resamples=300)
+            self.assertFalse(result["places_made_for_this_sample"])
+            self.assertEqual(result["markets"]["placed_through_without_a_frozen_place"], {"BBB": 4})
+            self.assertEqual(result["reading"]["strata"]["pool:Sports"]["value"], self.result["reading"]["strata"]["pool:Sports"]["value"])
+            (copy / "places.json").write_text(json.dumps({**frozen, "sample_sha256": all_markets._digest([copy / "sample.json"])}))
+            with self.assertRaises(TripError):                              # this sample's own places must place every series
+                report(copy, resamples=10)
+
+    def test_sensitivities_are_exploratory_and_blocks_keep_the_primary_read_set(self):
+        for label in ("one_step_back", "cent_fees"):
+            line = self.result["sensitivities"][label]
+            self.assertTrue(line["exploratory"])
+            self.assertNotIn("leads", line)
+            self.assertIn("would_pass_lead_tests", line)
+            self.assertTrue(all("would_lead" in item and "lead" not in item for item in line["strata"].values()))
+        for label in ("6-hour blocks", "UTC days"):
+            line = self.result["sensitivities"][label]
+            self.assertEqual((line["strata_read_in_the_primary_reading"], line["strata"], line["low_above_zero_and_bh_rejected"]), (0, {}, []))
+
+
+class ReadingTests(TestCase):
+    """The frozen gate, leads, Benjamini-Hochberg and the null count on hand-made sums."""
+
+    def stratum(self, hours=24, top=40.0, bottom=100.0, losing=3, loss=-10.0, big=None):
+        sums = {}
+        for hour in range(hours):
+            sums[hour] = (loss if hour < losing else top, bottom)
+        if big is not None:
+            sums[hours - 1] = (top * big, bottom * big)
+        return sums
+
+    def test_the_gate_reads_only_well_spread_complete_strata(self):
+        sums = {"GOOD": self.stratum(), "FEW": self.stratum(hours=15), "BIG": self.stratum(hours=60, big=21.82), "NOLOSS": self.stratum(losing=0),
+                "CTX": self.stratum(), "OPEN": self.stratum(), "LOST": self.stratum(), "BAD": self.stratum(top=-40.0, loss=10.0, losing=4),
+                "THIN": {hour: (5.0, 22.0) for hour in range(4)} | {hour: (-0.1 if hour < 7 else 0.1, 0.6) for hour in range(4, 24)}}
+        kinds = {name: ("context" if name == "CTX" else "series") for name in sums}
+        complete = {name: name != "OPEN" for name in sums}
+        joint = all_markets._Joint(range(60), 400, "0:joint")
+        result = all_markets.read_strata(sums, kinds, {"LOST": 0.2}, complete, joint)
+        strata = result["strata"]
+        self.assertEqual({name for name, line in strata.items() if line["read"]}, {"GOOD", "BAD"})
+        self.assertEqual(strata["FEW"]["gate"]["hours_with_entries"], 15)
+        self.assertGreater(strata["BIG"]["gate"]["largest_hour_share"], 0.25)
+        self.assertGreaterEqual(strata["BIG"]["gate"]["kish_hours"], 10)              # only its largest hour keeps it out
+        self.assertLess(strata["THIN"]["gate"]["kish_hours"], 10)                     # four hours hold 88%, none more than 25%
+        self.assertLessEqual(strata["THIN"]["gate"]["largest_hour_share"], 0.25)
+        self.assertEqual((strata["THIN"]["gate"]["hours_with_entries"], strata["THIN"]["gate"]["losing_hours"]), (24, 3))
+        self.assertEqual(strata["NOLOSS"]["gate"]["losing_hours"], 0)
+        self.assertEqual(result["leads"], ["GOOD"])
+        self.assertEqual(result["clear_losses"], ["BAD"])
+        self.assertTrue(strata["GOOD"]["bh_rejected"] and not strata["BAD"]["bh_rejected"])
+        self.assertEqual((strata["GOOD"]["best_hour"], strata["GOOD"]["worst_hour"]), (3, 0))
+        self.assertEqual(result["count"]["observed"], 1)
+        self.assertEqual(result["count"]["strata"], 2)
+        self.assertAlmostEqual(strata["GOOD"]["value"], 100 * (21 * 40 - 3 * 10) / 2400)
+        # The robustness bounds are the same reading without the best hour and with the worst counted twice.
+        good = sums["GOOD"]
+        without = {hour: value for hour, value in good.items() if hour != 3}
+        twice = {hour: ((2 * value[0], 2 * value[1]) if hour == 0 else value) for hour, value in good.items()}
+        self.assertEqual(strata["GOOD"]["low_without_best"], all_markets._interval(without, joint)[0]["low"])
+        self.assertEqual(strata["GOOD"]["low_with_worst_twice"], all_markets._interval(twice, joint)[0]["low"])
+
+    def test_a_gain_that_rests_on_one_hour_is_not_a_lead(self):
+        sums = {hour: (-2.0, 100.0) for hour in range(24)}
+        sums[5], sums[9] = (900.0, 100.0), (700.0, 100.0)
+        joint = all_markets._Joint(range(24), 400, "0:joint")
+        line = all_markets.read_strata({"ONE": sums}, {"ONE": "series"}, {}, {"ONE": True}, joint)["strata"]["ONE"]
+        self.assertTrue(line["read"])
+        self.assertGreater(line["value"], 0)
+        self.assertFalse(line["lead"])
+
+    def test_a_lead_needs_benjamini_hochberg_and_both_robustness_bounds(self):
+        joint = _FixedDraws([-1.0] * 5 + [step / 100 for step in range(395)])      # low = value; p = 6 / 401 for a value in (0, 1)
+        sole = {hour: (-1.0 if hour < 3 else 1.0, 100.0) for hour in range(24)}
+        best = {hour: (-2.0 if hour < 3 else 0.05, 100.0) for hour in range(23)} | {23: (10.0, 100.0)}     # nothing without its best hour
+        worst = {hour: (-0.1 if hour < 3 else 0.5, 100.0) for hour in range(39)} | {39: (-15.0, 100.0)}   # nothing with its worst twice
+        for name, sums, lead in (("SOLE", sole, True), ("BEST", best, False), ("WORST", worst, False)):
+            line = all_markets.read_strata({name: sums}, {name: "series"}, {}, {name: True}, joint)["strata"][name]
+            self.assertTrue(line["read"] and line["low"] > 0 and line["bh_rejected"], name)
+            self.assertAlmostEqual(line["p"], 6 / 401)
+            self.assertEqual(line["lead"], lead, name)
+        self.assertLess(all_markets.read_strata({"B": best}, {"B": "series"}, {}, {"B": True}, joint)["strata"]["B"]["low_without_best"], 0)
+        self.assertLess(all_markets.read_strata({"W": worst}, {"W": "series"}, {}, {"W": True}, joint)["strata"]["W"]["low_with_worst_twice"], 0)
+        # Beside eleven read strata that lose, the same gain is no longer rejected at q = 0.10 (6 / 401 > 0.1 / 12).
+        losers = {f"L{number}": {hour: (-1.0, 100.0) for hour in range(24)} for number in range(11)}
+        names = ["SOLE", *losers]
+        result = all_markets.read_strata({"SOLE": sole, **losers}, dict.fromkeys(names, "series"), {}, dict.fromkeys(names, True), joint)
+        self.assertEqual(result["read"], 12)
+        self.assertFalse(result["strata"]["SOLE"]["bh_rejected"])
+        self.assertEqual(result["leads"], [])
+        self.assertEqual(result["clear_losses"], [])          # they lose, but their upper quantiles (2.89) are above zero
+        self.assertEqual(result["strata"]["L0"]["high"], -1.0 + 3.89)
+
+    def test_the_equal_weight_mean_counts_each_read_stratum_once(self):
+        joint = _FixedDraws([-1.0] * 5 + [step / 100 for step in range(395)])
+        small = {hour: (1.0, 100.0) for hour in range(30)}                    # 1 cent on far more contracts
+        large = {hour: (5.0, 1.0) for hour in range(30)}                      # 500 cents
+        equal = all_markets._equal_weight({"S": small, "L": large}, joint)
+        self.assertEqual((equal["strata"], equal["value"]), (2, 250.5))
+        self.assertAlmostEqual(equal["low"], 250.5)
+        self.assertAlmostEqual(equal["high"], 250.5 + 3.89)
+        self.assertIsNone(all_markets._equal_weight({}, joint))
+
+    def test_an_interval_with_no_draw_holding_entries_is_empty_and_context_has_none(self):
+        joint = all_markets._Joint(range(200), 2, "s14")                           # these two draws never take hour 0
+        self.assertTrue(all(times[0] == 0 for times in joint.counts))
+        line, draws = all_markets._interval({0: (1.0, 2.0)}, joint)
+        self.assertEqual((line["value"], line["low"], line["high"], line["p"], line["draws_without_entries"]), (50.0, None, None, None, 2))
+        self.assertEqual(draws, [None, None])
+        context = all_markets.read_strata({"C": self.stratum()}, {"C": "context"}, {}, {"C": True}, all_markets._Joint(range(24), 50, "j"))
+        line = context["strata"]["C"]
+        self.assertEqual((line["read"], line["low"], line["high"], line["p"]), (False, None, None, None))
+        self.assertAlmostEqual(line["value"], 100 * (21 * 40 - 3 * 10) / 2400)
+
+    def test_wider_clusters_reread_only_the_primary_read_set(self):
+        joint = all_markets._Joint(range(60), 400, "0:joint")
+        sums = {"GOOD": self.stratum(), "FEW": self.stratum(hours=15)}
+        primary = all_markets.read_strata(sums, dict.fromkeys(sums, "series"), {}, dict.fromkeys(sums, True), joint)
+        blocks = {name: {} for name in sums}
+        for name, table in sums.items():
+            for hour, (top, bottom) in table.items():
+                total = blocks[name].setdefault(hour // 6, [0.0, 0.0])
+                total[0] += top
+                total[1] += bottom
+        blocked = {name: {key: tuple(value) for key, value in table.items()} for name, table in blocks.items()}
+        block_joint = all_markets._Joint(range(10), 400, "0:6-hour blocks")
+        result = all_markets._reblocked(primary, blocked, block_joint)
+        self.assertEqual(list(result["strata"]), ["GOOD"])                  # four blocks: no gate is applied again
+        self.assertEqual(result["strata"]["GOOD"]["low"], all_markets._interval(blocked["GOOD"], block_joint)[0]["low"])
+        self.assertEqual(result["low_above_zero_and_bh_rejected"], ["GOOD"] if result["strata"]["GOOD"]["low"] > 0 else [])
+        renamed = all_markets._as_exploratory(primary)
+        self.assertEqual((renamed["would_pass_lead_tests"], renamed["exploratory"]), (primary.get("leads", ["GOOD"]), True))
+        self.assertNotIn("leads", renamed)
+
+    def test_counted_sessions_are_on_later_utc_days_and_three_hours_apart(self):
+        day = 20 * 86_400
+        sessions = [day + 3_600, day + 5 * 3_600, day + 86_400 + 1_800, day + 86_400 + 2 * 3_600, day + 3 * 86_400 - 1_800,
+                    day + 3 * 86_400 + 1_800]
+        self.assertEqual(all_markets._valid_sessions(sessions), [day + 3_600, day + 86_400 + 1_800, day + 3 * 86_400 - 1_800])
+
+    def test_multiplicity(self):
+        bh = all_markets.benjamini_hochberg
+        self.assertEqual(bh({"a": 0.001, "b": 0.01, "c": 0.03, "d": 0.04, "e": 0.5}), {"a", "b", "c", "d"})
+        self.assertEqual(bh({"a": 0.07, "b": 0.08}), {"a", "b"})            # step-up: the second rank carries the first
+        self.assertEqual(bh({"a": 0.06, "b": 0.5}), set())
+        self.assertEqual(bh({}), set())
+        holm = all_markets.holm
+        self.assertEqual(holm({"a": 0.001, "b": 0.02, "c": 0.04}, 0.05), {"a", "b", "c"})
+        self.assertEqual(holm({"a": 0.02, "b": 0.03}, 0.025), set())
+        self.assertEqual(holm({"a": 0.01, "b": 0.03}, 0.025), {"a"})
+
+    def test_joint_draws_are_shared_and_ratios_equal_brute_force(self):
+        joint = all_markets._Joint([7, 3, 5, 3], 50, "s")
+        self.assertEqual(joint.order, [3, 5, 7])
+        self.assertTrue(all(sum(times) == 3 for times in joint.counts))
+        self.assertEqual(joint.counts, all_markets._Joint([3, 5, 7], 50, "s").counts)
+        sums = {3: (1.0, 2.0), 7: (-1.0, 4.0)}
+        for times, ratio in zip(joint.counts, joint.ratios(sums)):
+            bottom = times[0] * 2.0 + times[2] * 4.0
+            self.assertEqual(ratio, None if bottom == 0 else 100 * (times[0] * 1.0 - times[2] * 1.0) / bottom)
+        self.assertEqual(all_markets._Joint([], 50, "s").counts, [])
+
+    def test_the_null_count_centres_each_stratum_on_the_shared_draws(self):
+        draws = [float(value) for value in range(-50, 51)]
+        count = all_markets._count_null({"A": (0.0, draws, -49.0)})
+        self.assertEqual((count["observed"], count["strata"]), (0, 1))
+        self.assertAlmostEqual(count["null_mean"], 1 / 101)                 # only the draw at 50 lies above 49
+        both = all_markets._count_null({"A": (0.0, draws, -49.0), "B": (10.0, [value + 10 for value in draws], 1.0)})
+        self.assertEqual(both["observed"], 1)
+        self.assertAlmostEqual(both["null_mean"], 2 / 101)
+        self.assertEqual(both["share_of_null_at_or_above_observed"], 1 / 101)      # the two strata gain together, on one draw
+
+
+class _FixedDraws:
+    """Draws that are the value of the sums plus fixed offsets, so that quantiles and p-values are known."""
+
+    def __init__(self, offsets):
+        self.offsets = list(offsets)
+        self.counts = [None] * len(self.offsets)
+
+    def ratios(self, sums):
+        value = 100 * fsum(top for top, _ in sums.values()) / fsum(bottom for _, bottom in sums.values())
+        return [value + offset for offset in self.offsets]
+
+
+class NullCheckTests(TestCase):
+    MARKETS = [{"ticker": f"{stratum}-{hour}", "stratum": stratum, "anchor_hour": 1000 + hour, "volume": 50.0 + hour, "weight": 1.0 + hour % 3}
+               for stratum, count in (("S1", 22), ("S2", 22), ("C", 3)) for hour in range(count)]
+    STRATA = {name: {"kind": kind, "hits": 22} for name, kind in (("S1", "series"), ("S2", "series"), ("C", "context"))}
+
+    def write(self, folder):
+        (folder / "sample.json").write_text(json.dumps({"strata": self.STRATA, "markets": self.MARKETS}))
+
+    def test_each_run_lays_weighted_results_of_mean_zero_on_the_sample(self):
+        seen, original = [], all_markets.read_strata
+
+        def spy(sums, *rest):
+            seen.append(sums)
+            return original(sums, *rest)
+
+        with tempfile.TemporaryDirectory() as name:
+            self.write(Path(name))
+            all_markets.read_strata = spy
+            try:
+                all_markets.null_check(Path(name), runs=1, resamples=10)
+            finally:
+                all_markets.read_strata = original
+        rng = random.Random("0:null:normal:0")
+        shock = {hour: rng.gauss(0.0, 0.01) for hour in sorted({item["anchor_hour"] for item in self.MARKETS})}
+        want = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
+        for item in self.MARKETS:
+            contracts = item["volume"] * rng.lognormvariate(0.0, 1.0) * 0.3
+            result = contracts * (shock[item["anchor_hour"]] + rng.gauss(0.0, 0.02))
+            want[item["stratum"]][item["anchor_hour"]][0] += item["weight"] * result
+            want[item["stratum"]][item["anchor_hour"]][1] += item["weight"] * contracts
+        self.assertEqual(len(seen), 2)                                       # one run of each shape
+        self.assertEqual(seen[0], {name: {hour: tuple(value) for hour, value in table.items()} for name, table in want.items()})
+
+    def test_the_reading_runs_on_synthetic_results_with_no_edge(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.write(folder)
+            result = all_markets.null_check(folder, runs=4, resamples=60)
+            saved = json.loads((folder / "null_check.json").read_text())
+        self.assertEqual(saved, result)
+        self.assertEqual(set(result["shapes"]), {"normal", "rare loss"})
+        for shape in result["shapes"].values():
+            self.assertEqual(len(shape["leads_by_run"]), 4)
+            self.assertEqual(len(shape["smallest_read_p_by_run"]), 4)
+            self.assertAlmostEqual(sum(shape["leads_by_run"]) / 4, shape["mean_leads"])
+            self.assertEqual(sum(count > 0 for count in shape["leads_by_run"]) / 4, shape["share_of_runs_with_a_lead"])
+            self.assertTrue(0.0 <= shape["share_of_runs_with_count_above_null_95th"] <= 1.0)
+        for shape in result["shapes"].values():
+            self.assertEqual(shape["runs"], 4)
+            self.assertTrue(0.0 <= shape["share_of_runs_with_a_lead"] <= 1.0)
+            self.assertLessEqual(shape["mean_strata_read"], 2.0)
+
+
+class ConfirmTests(TestCase):
+    """The confirmation reads the period's leads in the preceding week with Holm at 0.025 (the frozen rule)."""
+
+    def reports(self, folder, there):
+        period = {"sample": {"first_ts": 10, "last_ts": 20}, "sample_sha256": "a", "places_sha256": "p",
+                  "reading": {"leads": ["S1", "S2", "POOL"], "strata": {"S1": {"kind": "series"}, "S2": {"kind": "series"},
+                                                                       "POOL": {"kind": "pooled"}}}}
+        confirmation = {"sample": {"first_ts": 0, "last_ts": 9}, "sample_sha256": "b", "places_sha256": "p", "reading": {"strata": there}}
+        (folder / "period.json").write_text(json.dumps(period))
+        (folder / "there.json").write_text(json.dumps(confirmation))
+        return folder / "period.json", folder / "there.json"
+
+    def test_holm_over_every_lead_with_those_not_read_at_one(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.5, "p": 0.004},
+                 "S2": {"kind": "series", "read": True, "value": 1.0, "low": 0.1, "p": 0.013},
+                 "POOL": {"kind": "series", "read": True, "value": 3.0, "low": 1.0, "p": 0.0001}}      # not the same kind of stratum
+        with tempfile.TemporaryDirectory() as name:
+            result = all_markets.confirm(*self.reports(Path(name), there))
+        lines = result["strata"]
+        self.assertEqual((lines["POOL"]["drawn_there_as_its_own_stratum"], lines["POOL"]["p_there"]), (False, 1.0))
+        self.assertEqual(result["confirmed"], ["S1"])               # 0.004 <= 0.025 / 3; then 0.013 > 0.025 / 2 stops the steps
+        self.assertFalse(lines["S2"]["holm_rejected"])
+        self.assertEqual(result["period"], [10, 20])
+
+    def test_a_lead_needs_a_lower_quantile_above_zero_there_and_the_same_places(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": -0.1, "p": 0.001},
+                 "S2": {"kind": "series", "read": False, "value": 1.0, "low": 0.3, "p": 0.001}}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            result = all_markets.confirm(*self.reports(folder, there))
+            self.assertEqual(result["confirmed"], [])
+            self.assertTrue(result["strata"]["S1"]["holm_rejected"])
+            self.assertEqual(result["strata"]["S2"]["p_there"], 1.0)
+            period, other = self.reports(folder, there)
+            changed = json.loads(other.read_text())
+            other.write_text(json.dumps({**changed, "places_sha256": "q"}))
+            with self.assertRaises(TripError):
+                all_markets.confirm(period, other)
+
+
+class CommandTests(TestCase):
+    def test_errors_are_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as name:
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["draw", str(Path(name) / "nothing"), str(Path(name) / "out")])
+            self.assertEqual(code, 1)
+            self.assertTrue(error.getvalue().startswith("error: "))

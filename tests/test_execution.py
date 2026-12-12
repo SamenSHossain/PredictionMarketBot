@@ -162,6 +162,14 @@ class ExecutionTests(TestCase):
         self.assertEqual(second['orders'][0]['filled'], '0.50')
         self.assertEqual(second['orders'][0]['state'], 'canceled')
 
+    def test_confirmed_terminal_order_with_complete_fills_needs_no_more_history_reads(self):
+        self.executor.place('TEST', 'yes', 1, D('.40'))
+        self.executor.cancel('order-1')
+        self.executor.reconcile()
+        with patch.object(self.exchange, 'order', side_effect=ExecutionError('archived')) as read:
+            self.executor.reconcile()
+        read.assert_not_called()
+
     def test_stop_blocks_new_orders_but_allows_cancel_despite_read_failure(self):
         self.executor.place('TEST', 'yes', 1, D('.40'))
         stop_execution(self.state_dir)
