@@ -313,3 +313,4 @@ Current code slices and suggested commit messages:
 - Recorder fixes: `Journal skipped windows and stop the recorder cleanly`
 - Comparison limits: `Run the exit comparison with limits that cannot bind`
 - Floor wording: `Qualify what the exit floor guarantees`
+- Passed windows: `Account for passed windows and cut rounds in the recorder`

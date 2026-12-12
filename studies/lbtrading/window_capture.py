@@ -36,15 +36,16 @@ past which ``backtest_maker`` counts the time between two frames as a data gap.
 ``record`` appends one line per window to ``windows.jsonl``. ``--windows`` counts every
 window it attempts, recorded or skipped, so the end of a run is fixed by its start. A
 window in which no series has a market to record still gets a line, with its close,
-``"captures": []``, ``"skipped": true`` and the reasons in ``series_missing``; lines
-written by earlier versions have no ``skipped`` key, which reads as false. The
-``requests`` of a line count that window's lookups as well as its rounds, and its
-``lowest_remaining`` is the lowest remaining budget seen during them. A capture's
-``path`` is stored as written, starting with the directory as typed on the command line,
-so a reader should find the file by its name in ``<directory>/production``. Ctrl-C or
-SIGTERM ends a run with exit status 130; inside a window, the captures' footers and the
-window's line are written first. ``outcomes`` reads each recorded market once, after it
-has settled, and writes ``outcomes.json``.
+``"captures": []``, ``"skipped": true`` and the reasons in ``series_missing``, and so
+does a window that went by while the previous window's lookups or rounds ran (its
+requests are zero); lines written by earlier versions have no ``skipped`` key, which
+reads as false. The ``requests`` of a line count that window's lookups as well as its
+rounds, and its ``lowest_remaining`` is the lowest remaining budget seen during them. A
+capture's ``path`` is stored as written, starting with the directory as typed on the
+command line, so a reader should find the file by its name in
+``<directory>/production``. Ctrl-C or SIGTERM ends a run with exit status 130; inside a
+window, the captures' footers and the window's line are written first. ``outcomes``
+reads each recorded market once, after it has settled, and writes ``outcomes.json``.
 """
 
 from __future__ import annotations
@@ -79,6 +80,11 @@ STATS = ("requests", "refused", "transient", "retries", "failures", "cost", "wai
 # backtest_maker counts the time between two frames past its gap limit as a data gap; 0.8 of
 # the limit leaves room for a round that starts late. It bounds --period and the stretch.
 MAX_PERIOD = 0.8 * SimulationPolicy().max_observation_gap_seconds
+# A lookup comes at least three seconds after a close and may retry for 15 more: a market
+# then has under 882 seconds left, so --min-left must stay below that, with room for a slow listing.
+MAX_MIN_LEFT = 870.0
+WINDOW = timedelta(minutes=15)
+PASSED = "went by while the previous window's lookups or rounds ran"
 
 
 class WindowCaptureError(ValueError):
@@ -305,11 +311,13 @@ def record_window(client: MarketDataClient, markets: list, directory: Path, *, p
     result = collect_markets([ticker for ticker, _ in markets], directory, samples=rounds, interval=period,
                              client=client, wait=wait)
     ended = now()
-    # After a planned stop or a Ctrl-C in the schedule sleep, wait() has already counted the last round.
+    # After a planned stop or a Ctrl-C in the schedule sleep, wait() has already counted the last
+    # round. A Ctrl-C inside a request cuts a round short, which is neither counted nor busy time.
     counted = clock["planned_stop"] or clock["idle"]
-    if not counted:
+    cut_short = bool(result["interrupted"]) and not counted
+    if not counted and not cut_short:
         clock["busy"] += (ended - clock["started"]).total_seconds()
-    done = clock["round"] + (0 if counted else 1)
+    done = clock["round"] + (0 if counted or cut_short else 1)
     return {"close_time": close.isoformat(), "stop_time": deadline.isoformat(), "began": begun.isoformat(),
             "ended": ended.isoformat(), "period_seconds": period, "rounds_requested": rounds,
             "rounds_done": done, "busy_seconds_per_round": clock["busy"] / done if done else None,
@@ -363,8 +371,9 @@ def _same_window(markets: list, close: datetime, current: datetime, margin: floa
     ``close`` ends the window looked for. find_markets keeps what its first attempts found, so
     after slow lookups a market can be near its stop time or in another window than the
     others, and lookups that run past the close find the next window's markets. Those are
-    left out, so the window looked for gets a skipped line and the next one is attempted in
-    its turn. Returns the markets kept and, for each one left out, its series and the reason.
+    left out, so the window looked for gets a skipped line, and so does any window that goes
+    by before the next lookup. Returns the markets kept and, for each one left out, its
+    series and the reason.
     """
     count = Counter(moment for _, moment in markets if moment <= close)
     chosen = min(count, key=lambda moment: (-count[moment], moment)) if count else None
@@ -396,8 +405,9 @@ def _check_options(windows, series, period, stop_before, min_left) -> None:
         raise WindowCaptureError(f"the period must be 1 to {MAX_PERIOD:g} seconds, inside the backtester's gap limit")
     if stop_before < 0:
         raise WindowCaptureError("stop_before must not be negative")
-    if not stop_before + period < min_left < 900:
-        raise WindowCaptureError("min_left must exceed stop_before plus the period and stay under 900 seconds")
+    if not stop_before + period < min_left < MAX_MIN_LEFT:
+        raise WindowCaptureError(f"min_left must exceed stop_before plus the period and stay under {MAX_MIN_LEFT:g} "
+                                 "seconds, so that a lookup made just after a close can find the new window's markets")
 
 
 def record(directory: Path, *, series: tuple = SERIES, windows: int = 7, period: float = 5.0,
@@ -406,17 +416,26 @@ def record(directory: Path, *, series: tuple = SERIES, windows: int = 7, period:
            report: Callable[[dict], None] | None = None) -> dict:
     """Attempt ``windows`` consecutive windows of each series; append one journal line per window.
 
-    A window with no market to record counts too and gets a skipped line, so a run ends at a
-    time fixed by its start. The request counts of a line cover the window's lookups and
-    rounds; its lowest remaining budget is the window's own, since the client's is reset
-    before each window.
+    A window with no market to record counts too and gets a skipped line, as does a window
+    that went by while the previous window's lookups or rounds ran, so a run ends at a time
+    fixed by its start. The request counts of a line cover the window's lookups and rounds;
+    its lowest remaining budget is the window's own, since the client's is reset before each
+    window.
     """
     _check_options(windows, series, period, stop_before, min_left)
     client = client or PacedClient()
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     journal = directory / "windows.jsonl"
-    effective, misses, lines = period, 0, []
+    effective, misses, lines, looked_for = period, 0, [], None
+
+    def write(window):
+        with open(journal, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(window, separators=(",", ":")) + "\n")
+        lines.append(window)
+        if report:
+            report(window)
+
     while len(lines) < windows:
         current = now()
         left = (_next_boundary(current) - current).total_seconds()
@@ -425,6 +444,18 @@ def record(directory: Path, *, series: tuple = SERIES, windows: int = 7, period:
             # yet: looking now would spend the lookups before there is anything to find.
             sleep(left + 3)
         close = _next_boundary(now())       # the window looked for, which a skipped line names
+        # A window that went by while the previous window's lookups or rounds ran is journaled and counted.
+        while looked_for is not None and close - looked_for > WINDOW and len(lines) < windows:
+            looked_for += WINDOW
+            write({"close_time": looked_for.isoformat(), "captures": [], "planned_stop": False, "user_interrupt": False,
+                   "skipped": True, "series_missing": [{"series": name, "reason": PASSED} for name in series],
+                   "requests": dict.fromkeys(STATS, 0), "lowest_remaining": None})
+            misses += 1
+            if misses >= 8:
+                raise WindowCaptureError("no market to record in any series in eight consecutive windows")
+        if len(lines) >= windows:
+            break
+        looked_for = close
         before = {name: client.stats[name] for name in STATS}
         client.stats["lowest_remaining"] = None
         found, missing = find_markets(client, series, min_left, now=now, sleep=sleep)
@@ -439,11 +470,7 @@ def record(directory: Path, *, series: tuple = SERIES, windows: int = 7, period:
         window.update(skipped=not markets, series_missing=missing,
                       requests={name: client.stats[name] - before[name] for name in STATS},
                       lowest_remaining=client.stats["lowest_remaining"])
-        with open(journal, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(window, separators=(",", ":")) + "\n")
-        lines.append(window)
-        if report:
-            report(window)
+        write(window)
         if window["user_interrupt"]:
             break
         misses = 0 if markets else misses + 1
@@ -510,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="the last round starts no later than this many seconds before the close")
     run.add_argument("--min-left", type=float, default=60.0,
                      help="seconds a market must have left when it is looked up, more than --stop-before plus "
-                          "--period and under 900; a run started later in a window waits for the next")
+                          f"--period and under {MAX_MIN_LEFT:g}; a run started later in a window waits for the next")
     settle = commands.add_parser("outcomes", help="read the result of each recorded market")
     settle.add_argument("directory", type=Path)
     args = parser.parse_args(argv)

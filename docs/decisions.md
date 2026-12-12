@@ -567,3 +567,17 @@ the backtester's 30-second gap limit; options are checked before any wait or loo
 a rate header that is not a finite number is ignored; and SIGTERM, which `timeout`
 sends, takes the Ctrl-C path, so open captures get their footers, and the run exits
 with status 130.
+
+A second pass of that review, made while the last windows were being recorded, found
+three more faults in the recorder; they were fixed in the working copy while the
+frozen copy at commit 8554768 went on recording. A window that went by while the
+previous window's lookups or rounds ran got no line, so a run could end later than its
+start fixed; such a window now gets a line marked `skipped`, with zero requests, that
+counts toward `--windows` and toward the eight empty windows that end a run.
+`--min-left` was accepted up to 900 seconds, though a lookup made just after a close
+finds the new window's markets with under 882 seconds left; it must now stay under
+870. A Ctrl-C inside a request counted the round it cut short as done and its time as
+busy; such a round is now neither. In the experiment's recording no window went by
+without a line, `--min-left` kept its default of 60 seconds, and no line was ended by
+a Ctrl-C. The abandoned first run at 22:00 UTC, kept in its own folder, was stopped
+inside its fifth round and reports five rounds done where four were complete.

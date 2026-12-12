@@ -314,6 +314,28 @@ class WindowTest(TestCase):
         self.assertEqual(window["rounds_done"], 3)
         self.assertAlmostEqual(window["busy_seconds_per_round"], 0.6)
 
+    def test_a_ctrl_c_inside_a_request_does_not_count_the_round_it_cut_short(self):
+        clock = Clock()
+        asked = []
+
+        def hook(kind, query):
+            if kind == "market":
+                asked.append(clock())
+                if len(asked) == 5:         # the first market of the third round
+                    return KeyboardInterrupt()
+            return None
+
+        client, _ = client_for(Venue(clock, step=0.1, hook=hook), clock)
+        markets = [("KXBTC15M-A", T0 + timedelta(seconds=300)), ("KXETH15M-A", T0 + timedelta(seconds=300))]
+        with tempfile.TemporaryDirectory() as directory:
+            window = record_window(client, markets, Path(directory), period=5, stop_before=20, now=clock,
+                                   sleep=clock.sleep)
+        self.assertTrue(window["user_interrupt"])
+        self.assertEqual([(c["succeeded"], c["failed"]) for c in window["captures"]], [(2, 0), (2, 0)])
+        # Two whole rounds of six requests of 0.1 s each; the round cut short is neither a round nor busy time.
+        self.assertEqual(window["rounds_done"], 2)
+        self.assertAlmostEqual(window["busy_seconds_per_round"], 0.6)
+
     def test_window_arguments_are_checked(self):
         client, clock = client_for(Venue())
         with tempfile.TemporaryDirectory() as directory:
@@ -494,6 +516,55 @@ class RecordTest(TestCase):
                          [name + "-NEW" for name in window_capture.SERIES])
         self.assertEqual((result["recorded"], result["skipped"]), (1, 1))
 
+    def test_a_window_that_goes_by_during_slow_lookups_is_journaled_as_skipped_and_counted(self):
+        boundary = T0 + timedelta(minutes=15)
+        clock = Clock()
+        stalled = []
+
+        def hook(kind, query):
+            # The first lookup after the 12:15 close hangs until 12:44:03, when the market listed
+            # closes too soon to record.
+            if kind == "listing" and clock() > boundary and not stalled:
+                stalled.append(clock())
+                clock.now = boundary + timedelta(minutes=29, seconds=3)
+            return None
+
+        venue = Venue(clock, step=0.1, listing=every_boundary, hook=hook)
+        client, _ = client_for(venue, clock)
+        with tempfile.TemporaryDirectory() as directory:
+            result = record(Path(directory), series=("KXBTC15M",), windows=3, period=10, client=client, now=clock,
+                            sleep=clock.sleep)
+            journal = journal_of(directory)
+        closes = [boundary + timedelta(minutes=15 * k) for k in range(3)]
+        self.assertEqual([(window["close_time"], window["skipped"]) for window in journal],
+                         [(closes[0].isoformat(), False), (closes[1].isoformat(), True), (closes[2].isoformat(), True)])
+        # 12:45 went by while the 12:30 lookups ran: its line says so and made no request.
+        passed = journal[2]
+        self.assertEqual(passed["series_missing"], [{"series": "KXBTC15M", "reason": window_capture.PASSED}])
+        self.assertEqual((passed["requests"]["requests"], passed["lowest_remaining"]), (0, None))
+        self.assertEqual((result["recorded"], result["skipped"]), (1, 2))
+        # The three windows fix the end of the run: it does not go on to record the 13:00 window.
+        self.assertLess(clock(), closes[2] + timedelta(minutes=1))
+        self.assertEqual(venue.paths.count("/markets/KXBTC15M-1300"), 0)
+
+    def test_eight_windows_without_a_market_end_the_run_even_when_lookups_hang(self):
+        clock = Clock()
+
+        def hook(kind, query):
+            if kind == "listing":
+                clock.now += timedelta(minutes=10)      # every listing hangs for ten minutes and finds nothing
+            return None
+
+        client, _ = client_for(Venue(clock, hook=hook), clock)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(WindowCaptureError, "eight consecutive windows"):
+                record(Path(directory), series=("KXBTC15M",), windows=20, client=client, now=clock, sleep=clock.sleep)
+            journal = journal_of(directory)
+        # Every window gets a line, one after another, and the eighth ends the run.
+        self.assertEqual([window["close_time"] for window in journal],
+                         [(T0 + timedelta(minutes=15 * k)).isoformat() for k in range(1, 9)])
+        self.assertTrue(all(window["skipped"] for window in journal))
+
     def test_options_are_checked_before_any_wait_or_lookup(self):
         clock = Clock()
         venue = Venue(clock, listing=every_boundary)
@@ -502,7 +573,8 @@ class RecordTest(TestCase):
         bad = [({"period": nan}, "finite"), ({"period": 0.5}, "1 to 24 seconds"), ({"period": 25}, "1 to 24 seconds"),
                ({"stop_before": nan}, "finite"), ({"stop_before": inf}, "finite"), ({"stop_before": -1}, "negative"),
                ({"stop_before": 1000}, "exceed stop_before plus the period"), ({"min_left": inf}, "finite"),
-               ({"min_left": 25}, "exceed stop_before plus the period"), ({"min_left": 900}, "under 900"),
+               ({"min_left": 25}, "exceed stop_before plus the period"), ({"min_left": 870}, "under 870"),
+               ({"min_left": 898}, "under 870"),
                ({"windows": 0}, "1 to 200 windows"), ({"series": ()}, "one to four series"),
                ({"series": ("KXBTC15M", "KXBTC15M")}, "each series once")]
         with tempfile.TemporaryDirectory() as directory:

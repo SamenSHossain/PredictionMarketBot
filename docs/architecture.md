@@ -285,18 +285,21 @@ python3 studies/lbtrading/round_trips.py report data/exp5/tapes --lot 1 > data/e
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
-every window the run attempts: a window in which no series has a market to record
-gets a line marked `skipped`, so a run ends at a time fixed by its start. Rounds are
+every window the run attempts: a window in which no series has a market to record gets
+a line marked `skipped`, as does a window that went by while the previous window's
+lookups or rounds ran, so a run ends at a time fixed by its start. Rounds are
 scheduled a period apart from a window's first, the last starting no later than 20
 seconds before the close, and a stop forced by slow rounds is an interrupted capture
 marked as planned. The period, five seconds unless set, stretches for the next window
 to 1.1 times the time a round took when that is longer, and is held to 24 seconds,
 inside the 30-second gap past which `backtest_maker` counts a data gap. A run started
-less than a minute before a close waits for the next window. Ctrl-C or SIGTERM ends
-the run with status 130; inside a window, the open captures' footers and the window's
-line are written first. Its client waits when the budget the rate headers report is
-short and asks again after a refusal; a snapshot is asked again whole so that its
-timestamps keep their meaning.
+less than a minute before a close waits for the next window; `--min-left`, which sets
+that minute, stays under 870 seconds, so that a lookup made just after a close can
+find the new window's markets. Ctrl-C or SIGTERM ends the run with status 130; inside
+a window, the open captures' footers and the window's line are written first, and a
+round the stop cut short is not counted as done. Its client waits when the budget the
+rate headers report is short and asks again after a refusal; a snapshot is asked again
+whole so that its timestamps keep their meaning.
 `exit_compare.py compare` runs every case and queue condition on one finished capture
 per market, the one with the most frames if it spans at least 300 seconds, with
 simulation limits that cannot bind, and writes `summary.json`, `rows.csv` and
