@@ -317,3 +317,4 @@ Current code slices and suggested commit messages:
 - Comparison errors: `Name failing comparison runs and twin the paired difference`
 - Recorder provenance: `Say which recorder code wrote each window and name the spill sample`
 - Experiment 5 results: `Report the exit floor comparison on recorded books`
+- Experiment 5 blind exit: `Set the exit floor against the blind exit and correct section 7`

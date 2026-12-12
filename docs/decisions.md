@@ -559,8 +559,12 @@ recordings it reported queue medians at fill, exit rounds by basis, planned stop
 how often the floor priced or released an exit. Before that, a check run at 22:24 UTC
 on the three markets closing 22:15, under the old limits and before any had settled,
 had printed fill counts and exit rounds by basis for every case and, for two cases,
-contract counts, open entries and trips by basis, from which their completion follows,
-but no profit figure. The cases, queue conditions and pairs are unchanged. The
+contract counts, open entries and trips by basis, from which their completion follows;
+its profit fields read zero or n/a. Its saved rows also hold each run's midpoint mark
+and trip total in dollars, and the first two rows were read at 00:30 UTC: under the
+one-second queues the skew case had closed three trips in the Bitcoin market closing
+22:15 for 5 cents in all, as in the comparison. The first wording of this entry, "but no
+profit figure", missed that read. The cases, queue conditions and pairs are unchanged. The
 300-second span screen was likewise added after a first run on the three one-minute
 captures of the 22:00 UTC window, which gave no fill in any case. The comparison's
 outputs changed with these fixes: its queue figures are the displayed size
@@ -581,7 +585,7 @@ closing 22:00 to 00:00 had started. Those windows came from the uncommitted work
 copy as it stood at 21:58 (closing 22:00 and 22:15) and, with more retries in its
 client and transient errors counted apart, from 22:08 (22:30 to 00:00). Neither state
 waited, as 10cbc7d does, for a close less than `--min-left` away before looking for
-markets, so the run started at 22:14:40 began the 22:30 window with Solana alone. The
+markets, so the run started at 22:14:41 began the 22:30 window with Solana alone. The
 windows closing 00:15 to 02:00 came from a frozen copy of 8554768, whose recorder is
 that of 10cbc7d. `capture.py`, which writes the captures, has been unchanged since
 2026-12-09. The corrected recorder's journal now has a line for every window a run
@@ -624,4 +628,6 @@ Result, 2026-12-12: section 7 of the note reports the first comparison, on the 4
 markets of the 16 windows closing 22:15 to 02:00 UTC. The floor could not be told from
 the inventory-skew exit under any queue condition; with quotes at the best bid and ask
 it lost about half a dollar a market less than the same quotes without it, and neither
-case made money. The option stays off by default.
+case made money. Replayed on the same markets, the blind exit of section 6 lost too at
+the places in the queue where the maker's exits stood, and no case of the maker beat it
+by a margin these markets can show. The option stays off by default.

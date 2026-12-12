@@ -205,4 +205,5 @@ fills into open buys. Its comparison with the inventory-skew exit on recorded bo
 experiment 5, is section 7 of the [2026-12-10 research note](research-2026-12-10.md): on
 48 markets of one evening the floor could not be told from the skew exit, and with
 quotes at the best bid and ask it lost about half a dollar a market less than without
-it; neither made money.
+it; neither made money, and no case beat section 6's blind exit, replayed on the same
+markets, by a margin the data can show.
