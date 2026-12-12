@@ -188,18 +188,19 @@ consumes known better-price queue at the exact observed trade price, without fil
 our order until its own limit is reached. Neither model credits cancellations.
 Every fill records the contracts the book displayed at or better than its order's
 price when the order was placed (`displayed_ahead_at_placement`; the modelled queue,
-`queue_ahead_at_placement`, multiplies it by `queue_multiplier` and rounds it up) and
-how long the order rested after it became live; `queue_at_fill` summarises the
-displayed size for opening and closing fills. Each fill closes open buys of the other
-outcome, and `round_trips` reports the closed trips with their profit after both
-fees, completion and the buys still open. The optional exit floor (`exit_floor`,
-`exit_release`; off by default, ADR-035) sells an open buy at b + θ or beyond while
-fair value is no more than the release distance below b, a test repeated every round:
-the exit leg closes only the buys its price clears and no more than they hold. Any
-other fill closes the oldest buys first, and a close the floor never priced is
-reported as `unchecked`. With the floor off every earlier figure is unchanged. Only
-the offline maker applies it: the demo runner does not pair its fills into open buys
-and refuses a floor.
+`queue_ahead_at_placement`, multiplies it by `queue_multiplier` and rounds it up,
+level by level under the price-level model) and how long the order rested after it
+became live; `queue_at_fill` summarises the displayed size for opening and closing
+fills. Each fill closes open buys of the other outcome, and `round_trips` reports the
+closed trips with their profit after both fees, completion and the buys still open.
+The optional exit floor (`exit_floor`, `exit_release`; off by default, ADR-035) prices
+the exit of an open buy at b + θ or beyond, rounded down to the cent, while fair value
+is no more than the release distance below b, a test repeated every round: the exit
+leg closes only the buys its price clears and no more than they hold. Any other fill
+closes the oldest buys first, and a close by an order the floor never priced is
+reported as `unchecked` and can lock less. With the floor off every earlier figure is
+unchanged. Only the offline maker applies it: the demo runner does not pair its fills
+into open buys and refuses a floor.
 Ten-second markouts require a valid read within five further seconds and no intervening
 recorded gap. Missed, gap-affected and still-pending checks stay null and are counted
 separately, preventing stale observations from looking like timely measurements.

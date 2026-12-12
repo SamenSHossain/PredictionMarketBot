@@ -312,3 +312,4 @@ Current code slices and suggested commit messages:
 - Floor pairing: `Close only the buys a floor exit's price clears`
 - Recorder fixes: `Journal skipped windows and stop the recorder cleanly`
 - Comparison limits: `Run the exit comparison with limits that cannot bind`
+- Floor wording: `Qualify what the exit floor guarantees`

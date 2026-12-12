@@ -24,9 +24,12 @@ The cases and conditions were written down before any recording was run through 
 maker. ``skew`` is the package's maker as it is: quotes around a smoothed microprice
 with inventory skew, whose ask after a buy is its exit. The ``floor`` cases add the
 exit floor of ADR-035 at one cent, the blind exit's threshold, never released or
-released two or five cents underwater. ``join`` quotes the best bid and ask, which in a
-one-cent book is a quote on both sides one threshold apart, the way rule 2 of section 6
-runs the reported mechanism; its floor cases hold the exit when the touch moves away.
+released two or five cents underwater; its price is rounded down to the cent, so for a
+join entry at a sub-penny price, which the recorded books show only below 10 and above
+90 cents, the exit stands 1 to 1.9 cents away. ``join`` quotes the best bid and ask,
+which in a one-cent book is a quote on both sides one threshold apart, the way rule 2
+of section 6 runs the reported mechanism; its floor cases hold the exit when the touch
+moves away.
 The 15-minute crypto series have fee type ``quadratic``, which charges makers nothing,
 so the maker fee is zero (read from the series on 2026-12-11; ``tapes`` records it again).
 
@@ -47,7 +50,8 @@ cents: as there, an entry's band is set by the YES price of its own fill (a NO b
 q is a YES sale at 1 - q), and a trip belongs to the band of its entry. The
 ``displayed_ahead`` figures are the contracts the book displayed at or better than an
 order's price when it was placed, not the modelled queue (that size times the queue
-multiplier, rounded up), which ``fills.csv`` gives as ``modelled_ahead``;
+multiplier, rounded up, level by level under the price-level model), which
+``fills.csv`` gives as ``modelled_ahead``;
 ``seconds_resting`` runs from the order's activation (placement plus latency) to the
 fill. ``exit_rounds`` count planning rounds in which the exit leg had each basis, not
 orders, and ``exit_rounds_capped`` the rounds in which its quantity was cut. A trip

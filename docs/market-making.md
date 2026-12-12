@@ -194,11 +194,13 @@ rule, so they say nothing about this maker's own quotes.
 The offline maker now offers that threshold as an optional floor on risk-reducing
 quotes, off by default (`exit_floor`, `exit_release`; ADR-035). It is the opposite of
 `inventory_edge_relief`: the relief accepts a worse exit to shorten the time at risk,
-the floor waits for a better one. An open simulated buy at b is sold only at b + θ or
-beyond while fair value is no more than the release distance below b; past that the
-exit follows the planner, and the test is repeated every round, so the floor returns
-if fair value recovers. The exit leg closes only the buys its price clears and no
-more than they hold. The demo runner refuses a floor because it does not pair its
+the floor waits for a better one. The exit of an open simulated buy at b is priced at
+b + θ or beyond while fair value is no more than the release distance below b; past
+that the exit follows the planner, and the test is repeated every round, so the floor
+returns if fair value recovers. The exit leg closes only the buys its price clears and
+no more than they hold; a close by an order the floor never priced, such as a buy
+opened and closed between two planning rounds, is reported as `unchecked` and can lock
+less. The demo runner refuses a floor because it does not pair its
 fills into open buys. Its comparison with the inventory-skew exit on recorded books is
 experiment 5 (item 5 of section 5 of the
 [2026-12-10 research note](research-2026-12-10.md)).

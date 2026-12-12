@@ -30,10 +30,11 @@ class QuotePolicy:
     fee_multiplier: Decimal = Decimal("1")
     fee_rounding: Decimal = Decimal("0.01")
     min_seconds_to_close: int = 60
-    # F rule 3 of the 2026-12-10 note (ADR-035): an open buy at b is sold at b + exit_floor
+    # F rule 3 of the 2026-12-10 note (ADR-035): the exit leg sells an open buy at b + exit_floor
     # or beyond while fair value is no more than exit_release below b. Zero turns the floor
     # off; a release of one never gives it up. Only the offline maker, which pairs its
-    # simulated fills into open buys, applies it.
+    # simulated fills into open buys, applies it; a close by an order the floor never priced
+    # is reported as unchecked and can lock less.
     exit_floor: Decimal = Decimal("0")
     exit_release: Decimal = Decimal("1")
 
@@ -217,7 +218,9 @@ def exit_floor(plan: dict, entries: list[tuple[Decimal, Decimal]], entry_side: s
     or is dropped, holding the buys, when no price above zero is left. The leg closes
     only the buys its price clears: released buys oldest first, then the others
     cheapest first (ties to the oldest). Its quantity is cut to their open quantity, so
-    no buy is sold inside its floor; the estimated fee and edge stay the planner's.
+    no buy it closes is sold inside its floor. Its estimated fee and edge are for the
+    planner's quantity, not the cut one; a leg moved to the floor gets those of its new
+    price.
 
     Returns the plan and the indices in ``entries`` of the buys the exit closes, in
     closing order: empty when no exit leg was planned or it was dropped. The leg records

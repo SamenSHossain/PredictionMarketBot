@@ -34,14 +34,18 @@ and ignored by Git. Reports contain the exact capture hash and policies. Analysi
 works without network or valid API configuration. Adjust `--maker-fee-rate` and
 `--fee-multiplier` for the series; defaults are assumptions, not verified billing.
 
-`--exit-floor 0.01` sells each simulated buy at the buy price plus one cent or
-beyond, and `--exit-release 0.05` gives a buy's floor up while fair value is more
-than five cents below it (ADR-035). The release is tested again every round, so the
-floor returns if fair value recovers. A released buy lets the exit keep the
-planner's price; otherwise the exit is priced for the cheapest open buy. It closes
-only the buys its price clears, released ones first, and its quantity is cut to what
-they hold. The floor is off at 0 and never
-released at 1, the defaults; `research-compare` profiles can set `exit_floor` and
+`--exit-floor 0.01` prices the exit of each simulated buy at the buy price plus one
+cent or beyond, and `--exit-release 0.05` gives a buy's floor up while fair value is
+more than five cents below it (ADR-035). The release is tested again every round, so
+the floor returns if fair value recovers. A released buy lets the exit keep the
+planner's price; otherwise the exit is priced for the cheapest open buy. The floor
+price is rounded down to the cent, so a buy off the cent grid (sub-penny prices, which
+the recorded 15-minute crypto books showed only below 10¢ and above 90¢) gets an exit
+up to 0.9¢ further away. The exit closes only the buys its price clears, released ones
+first, and its quantity is cut to what they hold. A close by an order the floor never
+priced, such as a buy opened and closed between two planning rounds, is reported as
+`unchecked` and can lock less than the floor. The floor is off at 0 and never released
+at 1, the defaults; `research-compare` profiles can set `exit_floor` and
 `exit_release` in their `quotes`. The demo runner refuses a floor.
 
 ## How a hypothetical fill happens
@@ -95,7 +99,8 @@ The example demonstrates bookkeeping; it is not a result obtained in a real mark
   own outcome's axis: a YES bought at 0.47 and closed by a NO at 0.52 is a YES sale
   at 0.48 (`exit_side` names the exit's outcome). `exit_basis` is the exit leg's basis
   below, or `unchecked` for a close by an order the floor never priced (the floor is
-  off, or no buy of the other outcome was open when the order was placed).
+  off, or no buy of the other outcome was open in the latest planning round before the
+  fill); such a close can lock less than the floor.
   `completion` is the closed entry contracts over all entry contracts, closed plus
   still open; each closed trip also bought an exit contract, so `contracts_filled` is
   twice the closed contracts plus the open ones. `open_entries` are still held. Trips
@@ -103,8 +108,9 @@ The example demonstrates bookkeeping; it is not a result obtained in a real mark
 - `queue_at_fill`, from each fill's `displayed_ahead_at_placement`: the contracts the
   book displayed at or better than the order's price when it was placed, which its
   fills had to wait behind, for opening and closing fills. `queue_ahead_at_placement`
-  is the modelled queue, that size times `--queue-multiplier` rounded up, and
-  `seconds_resting` runs from the moment the order became live to the fill.
+  is the modelled queue, that size times `--queue-multiplier` rounded up (level by
+  level under the price-level model), and `seconds_resting` runs from the moment the
+  order became live to the fill.
 - `exit_floor`: the settings, and the number of planning rounds in which the exit
   leg kept the planner's price (`quote`), was moved to the floor (`floor`), followed
   the planner after a release (`released`) or was dropped because no price above

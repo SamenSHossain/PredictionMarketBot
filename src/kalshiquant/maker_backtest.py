@@ -261,7 +261,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
                 trade_filters["fills"] += 1
                 order["remaining"] -= quantity
                 # An order the floor never priced (the floor is off, or no buy of the other
-                # outcome was open when it was placed) closes buys unchecked.
+                # outcome was open in the latest planning round) closes buys unchecked.
                 closed = pair_fill(side, order["price"], quantity, fee, executed, trade["trade_id"],
                                    order.get("closes"), order.get("exit_basis", "unchecked"))
                 fills.append({"trade_id": trade["trade_id"], "side": side, "quantity": quantity,
@@ -379,7 +379,7 @@ def backtest_maker(path: Path, quotes: QuotePolicy | None = None,
             levels = snapshot["orderbook_response"]["orderbook_fp"][side + "_dollars"]
             queue = FillQueue.from_book(levels, leg["price"], policy.queue_multiplier, policy.queue_model)
             # What the book showed at or better than the order's price; the modelled queue
-            # multiplies it by queue_multiplier and rounds it up.
+            # multiplies it by queue_multiplier and rounds it up (level by level under price_levels).
             displayed = sum((Decimal(quantity) for price, quantity in levels if Decimal(price) >= leg["price"]), ZERO)
             expires_at = now + timedelta(seconds=policy.quote_ttl_seconds)
             if forecast:

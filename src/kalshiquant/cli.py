@@ -116,7 +116,8 @@ def main() -> int:
         command.add_argument("--inventory-edge-relief", default="0",
                              help="Research allowance for reducing existing inventory, in dollars per contract.")
     backtest.add_argument("--exit-floor", default="0",
-                          help="Sell each simulated buy at b plus this many dollars or beyond (0: off; ADR-035).")
+                          help="Price each simulated buy's exit at b plus this many dollars or beyond, rounded "
+                               "to the cent (0: off; closes by orders it never priced are unchecked; ADR-035).")
     backtest.add_argument("--exit-release", default="1",
                           help="Give a buy's floor up while fair value is more than this far below b (1: never).")
     args = parser.parse_args()

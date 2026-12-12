@@ -491,30 +491,34 @@ release distance below its price is released, a test repeated every round; with 
 released buy the leg keeps the planner's price. Otherwise the leg keeps the planner's
 price when it already lies θ beyond the cheapest open buy, moves to that floor in its
 place among the legs, or is dropped, the buys held, when no price above zero is
-left. The leg then closes only the buys its price clears, released ones oldest first
-and the others cheapest first, and its quantity is cut to what they hold, so no buy
-is sold inside its floor. Any other fill closes the oldest buys of the other outcome
-first. The backtester reports the closed trips with their profit per contract after
-both fees (a YES and NO pair locks it whatever the result), completion (closed entry
-contracts over all entry contracts), the buys still open, and the number of planning
-rounds in which the exit leg kept the planner's price, moved to the floor, was
-released or was dropped, and in which its quantity was cut. A close by an order the
-floor never priced is reported as `unchecked`. Every fill also records the contracts
-the book displayed at or better than its order's price when the order was placed
-(and the modelled queue, that size times the queue multiplier rounded up) and how
-long the order rested after it became live; `queue_at_fill` summarises the displayed
-size: the place in the queue that the Bitcoin result of section 6 turns on. With the
-floor off, every figure that existed before is unchanged, so the simulation keeps the
-label `maker_rest_trade_queue_v2`; tests pin those figures against the code before
-the floor. The demo runner refuses a floor because it does not pair its fills into
-open buys. The experiment's two study files import the package, the only studies
-that do (an exception to the standard-library rule of ADR-033; the package still
-imports no study): `window_capture.py` records consecutive windows of the 15-minute
-crypto series with `collect_markets`, the code behind `collect-live`, through a
-client that paces by the venue's rate headers, and `exit_compare.py` runs the
-comparison and saves the same markets' complete tapes for `round_trips.py report`.
-Costs: one more option whose default must stay off, per-fill bookkeeping in every
-report, and a recording client that only the study uses.
+left. The floor price is rounded down to the cent, so a buy off the cent grid gets an
+exit up to 0.9¢ further away; the recorded 15-minute crypto books showed sub-penny
+prices only below 10¢ and above 90¢. The leg then closes only the buys its price
+clears, released ones oldest first and the others cheapest first, and its quantity is
+cut to what they hold, so no exit the floor priced sells a buy inside its floor. Any
+other fill closes the oldest buys of the other outcome first. The backtester reports the
+closed trips with their profit per contract after both fees (a YES and NO pair locks it
+whatever the result), completion (closed entry contracts over all entry contracts), the
+buys still open, and the number of planning rounds in which the exit leg kept the
+planner's price, moved to the floor, was released or was dropped, and in which its
+quantity was cut. A close by an order the floor never priced, such as a buy opened and
+closed between two planning rounds, is reported as `unchecked` and can lock less than
+the floor. Every fill also records the contracts the book displayed at or better than
+its order's price when the order was placed (and the modelled queue, that size times the
+queue multiplier rounded up, level by level under the price-level model) and how long
+the order rested after it became live; `queue_at_fill` summarises the displayed size:
+the place in the queue that the Bitcoin result of section 6 turns on. With the floor
+off, every figure that existed before is unchanged, so the simulation keeps the label
+`maker_rest_trade_queue_v2`; tests pin those figures against the code before the floor.
+The demo runner refuses a floor because it does not pair its fills into open buys. The
+experiment's two study files import the package, the only studies that do (an exception
+to the standard-library rule of ADR-033; the package still imports no study):
+`window_capture.py` records consecutive windows of the 15-minute crypto series with
+`collect_markets`, the code behind `collect-live`, through a client that paces by the
+venue's rate headers, and `exit_compare.py` runs the comparison and saves the same
+markets' complete tapes for `round_trips.py report`. Costs: one more option whose
+default must stay off, per-fill bookkeeping in every report, and a recording client that
+only the study uses.
 
 Amended 2026-12-12 after an adversarial review of the first version. That version
 priced the exit for the cheapest open buy but left the leg at the planner's quantity,
