@@ -201,6 +201,8 @@ returns if fair value recovers. The exit leg closes only the buys its price clea
 no more than they hold; a close by an order the floor never priced, such as a buy
 opened and closed between two planning rounds, is reported as `unchecked` and can lock
 less. The demo runner refuses a floor because it does not pair its
-fills into open buys. Its comparison with the inventory-skew exit on recorded books is
-experiment 5 (item 5 of section 5 of the
-[2026-12-10 research note](research-2026-12-10.md)).
+fills into open buys. Its comparison with the inventory-skew exit on recorded books,
+experiment 5, is section 7 of the [2026-12-10 research note](research-2026-12-10.md): on
+48 markets of one evening the floor could not be told from the skew exit, and with
+quotes at the best bid and ask it lost about half a dollar a market less than without
+it; neither made money.

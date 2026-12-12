@@ -315,3 +315,5 @@ Current code slices and suggested commit messages:
 - Floor wording: `Qualify what the exit floor guarantees`
 - Passed windows: `Account for passed windows and cut rounds in the recorder`
 - Comparison errors: `Name failing comparison runs and twin the paired difference`
+- Recorder provenance: `Say which recorder code wrote each window and name the spill sample`
+- Experiment 5 results: `Report the exit floor comparison on recorded books`

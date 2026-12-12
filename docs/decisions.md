@@ -533,7 +533,11 @@ found none under the default cap of 10 gross contracts; with the cap lifted, 8 t
 closed inside the floor this way and 20 more by closes the floor never priced. The leg
 is now cut and paired as above,
 and the backtester raises an error if a floor exit ever fills beyond its buys. Closes
-the floor never priced were reported as `quote` and are now `unchecked`. The report
+the floor never priced were reported as `quote` and are now `unchecked`. In the
+comparison on 48 recorded markets (section 7 of the note) 55 trips, of one contract
+each, all in the two join cases with a floor and counted over the four queue
+conditions, were closed this way for less than the floor, at prices off the cent grid,
+in 13 markets; one of them lies between 10 and 90 cents. The report
 key `exit_legs_by_basis` became `exit_rounds_by_basis`, with `exit_rounds_capped`
 beside it; fills gained `displayed_ahead_at_placement`, because
 `queue_ahead_at_placement` already includes the queue multiplier; and
@@ -615,3 +619,9 @@ counts both; and the paired differences gained their twin for entries between 10
 was seen before the limits changed was corrected too: it had named the first three
 windows, where the nine markets close 22:15 to 22:45, and had left out everything
 after the settlement figures.
+
+Result, 2026-12-12: section 7 of the note reports the first comparison, on the 48
+markets of the 16 windows closing 22:15 to 02:00 UTC. The floor could not be told from
+the inventory-skew exit under any queue condition; with quotes at the best bid and ask
+it lost about half a dollar a market less than the same quotes without it, and neither
+case made money. The option stays off by default.
