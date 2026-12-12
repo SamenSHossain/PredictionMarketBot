@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-11. Working implementation, not a production trading system.
+Last updated: 2026-12-12. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -277,7 +277,8 @@ PYTHONPATH=src python3 studies/lbtrading/window_capture.py record data/exp5/rec 
 PYTHONPATH=src python3 studies/lbtrading/window_capture.py outcomes data/exp5/rec
 PYTHONPATH=src python3 studies/lbtrading/exit_compare.py compare data/exp5/rec data/exp5/compare
 PYTHONPATH=src python3 studies/lbtrading/exit_compare.py tapes data/exp5/rec data/exp5/tapes
-python3 studies/lbtrading/round_trips.py report data/exp5/tapes
+python3 studies/lbtrading/round_trips.py report data/exp5/tapes > data/exp5/blind_lot100.json
+python3 studies/lbtrading/round_trips.py report data/exp5/tapes --lot 1 > data/exp5/blind_lot1.json
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
@@ -295,6 +296,13 @@ the run with status 130; inside a window, the open captures' footers and the win
 line are written first. Its client waits when the budget the rate headers report is
 short and asks again after a refusal; a snapshot is asked again whole so that its
 timestamps keep their meaning.
+`exit_compare.py compare` runs every case and queue condition on one finished capture
+per market, the one with the most frames if it spans at least 300 seconds, with
+simulation limits that cannot bind, and writes `summary.json`, `rows.csv` and
+`fills.csv`; it refuses an existing output folder and creates it only once every run
+is done. `tapes` saves every print of each settled market that `compare` keeps, in
+the files `round_trips.py report` reads, and lists in `fetch_meta.json` what it left
+out.
 `window_tape.py` reads the `trades.csv` that `taker_flow.py fetch` wrote.
 `round_trips.py fetch` saves every print of each sampled settled market
 (`trades.csv`, `windows.csv`, `fetch_meta.json`). It skips a market whose answers

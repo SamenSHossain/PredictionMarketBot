@@ -529,7 +529,26 @@ report key `exit_legs_by_basis` became `exit_rounds_by_basis`, with
 `exit_rounds_capped` beside it; fills gained `displayed_ahead_at_placement`, because
 `queue_ahead_at_placement` already includes the queue multiplier; and
 `seconds_resting` now starts when the order becomes live rather than when it was
-placed.
+placed. In `exit_compare.py` every condition now runs with simulation limits that
+cannot bind, 10,000 gross contracts and a $10,000 bankroll, and each row reports how
+often a gross or cash limit refused a quote. The default cap of 10 gross contracts
+counts both legs of a closed trip, so it stopped the join cases within minutes and
+the comparison would have measured when each case reached the cap rather than the
+exit rule. This change came after the cases and queue conditions were fixed and after
+a reviewer's run on the first recordings, with made-up market results, had reported
+contract counts and completion for the nine markets of the first three windows and
+settlement figures under both outcomes for two markets (Solana closing 22:30 and
+Bitcoin closing 23:00); the cases, queue conditions and pairs are unchanged. The
+300-second span screen was likewise added after a first run on the three one-minute
+captures of the 22:00 UTC window, which gave no fill in any case. The comparison's
+outputs changed with these fixes: its queue figures are the displayed size
+(`displayed_ahead_opening` and `_closing`, with the modelled queue beside the
+displayed one in `fills.csv`); every figure has a twin for entries between 10 and 90
+cents, the band of section 6's headline table; captures are found by name in the
+recording's own folder, and those that cannot be read are listed instead of dropped;
+intervals share their draws per window count, as `round_trips.py` does; and `tapes`
+writes temporary files, fails when it saves no market, and lists the markets it did
+not save.
 
 The same review corrected `window_capture.py`, after the experiment's windows had
 begun to be recorded; all of them were recorded by the earlier version. Its journal
