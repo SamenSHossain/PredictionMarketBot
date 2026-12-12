@@ -553,7 +553,7 @@ class RecordTest(TestCase):
         stalled = []
 
         def hook(kind, query):
-            # The first lookup after the 12:15 close hangs until 13:10, past two more closes.
+            # The first lookup after the 12:15 close, for the 12:30 window, hangs until 13:10, past that close and two more.
             if kind == "listing" and clock() > boundary and not stalled:
                 stalled.append(clock())
                 clock.now = boundary + timedelta(minutes=55)

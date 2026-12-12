@@ -564,29 +564,31 @@ filled exactly as the skew case; the median depth at the best prices in each ser
 and that none of the 362 trips of the `floor`, `join_floor` and `floor_release_5c`
 cases under three of the queue conditions, in the 18 captures finished by then, closed
 a buy inside its floor. Before that, a check run at 22:24 UTC on the three markets
-closing 22:15, under the old limits and before any had settled, printed fill counts
-and exit rounds by basis for every case, and at 22:25 a report of its summary printed,
-for two cases, contract counts, open entries and trips by basis, from which their
-completion follows; its profit fields read zero or n/a. The check run's saved rows
-also hold, for each market, case and condition, the midpoint mark and the trip total
-in dollars, and the first two rows were read at 00:30 UTC: under the one-second queues
-the skew case had closed three trips in the Bitcoin market closing 22:15 for 5 cents in
-all, with no contract left open, so the 5 cents was already its settlement result
-there whichever way the market settled (the midpoint mark read the same), as in the
-comparison. The first wording of this entry, "but no profit figure", missed that
-read. The cases, queue conditions and pairs are unchanged. The
-300-second span screen was likewise added after a first run on the three one-minute
-captures of the 22:00 UTC window, which gave no fill in any case. The comparison's
-outputs changed with these fixes: its queue figures are the displayed size
-(`displayed_ahead_opening` and `_closing`, with the modelled queue beside the
-displayed one in `fills.csv`); the four figures of each row (the settlement result per
-contract and per entry contract, the trips' cents per closed contract and completion)
-and, since the second pass below, each paired difference have a twin for entries
-between 10 and 90 cents, the band of section 6's headline table; captures are found by
-name in the recording's own folder, and those that cannot be read are listed instead
-of dropped; intervals share their draws per window count, as `round_trips.py` does;
-and `tapes` writes temporary files, fails when it saves no market, and lists the
-markets it did not save.
+closing 22:15, under the old limits and before any had settled, printed fill counts and
+exit rounds by basis for every case, its data-quality counts and the depth at the best
+prices in each series (median and quartiles). At 22:25 a report of its summary, its
+lines cut at 250 characters, printed the contract counts and open entries of `floor`
+under all four conditions and of `floor_release_2c` under the two price-level ones, from
+which their completion follows, and of their trips by basis only the number of contracts
+closed on the `quote` basis, without the dollars; its profit fields read zero or n/a.
+The check run's saved rows also hold, for each market, case and condition, the midpoint
+mark and the trip total in dollars, and the first two rows were read at 00:30 UTC: under
+the one-second queues the skew case had closed three trips in the Bitcoin market closing
+22:15 for 5 cents in all, with no contract left open, so the 5 cents was already its
+settlement result there whichever way the market settled (the midpoint mark read the
+same), as in the comparison. The first wording of this entry, "but no profit figure",
+missed that read. The cases, queue conditions and pairs are unchanged. The 300-second
+span screen was likewise added after a first run on the three one-minute captures of the
+22:00 UTC window, which gave no fill in any case. The comparison's outputs changed with
+these fixes: its queue figures are the displayed size (`displayed_ahead_opening` and
+`_closing`, with the modelled queue beside the displayed one in `fills.csv`); the four
+figures of each row (the settlement result per contract and per entry contract, the
+trips' cents per closed contract and completion) and, since the second pass below, each
+paired difference have a twin for entries between 10 and 90 cents, the band of section
+6's headline table; captures are found by name in the recording's own folder, and those
+that cannot be read are listed instead of dropped; intervals share their draws per
+window count, as `round_trips.py` does; and `tapes` writes temporary files, fails when
+it saves no market, and lists the markets it did not save.
 
 The same review corrected `window_capture.py`, after the experiment's windows had
 begun to be recorded; none of them was recorded with these corrections. The file was
@@ -638,8 +640,11 @@ ones; and the paired differences gained their twin for entries between 10 and 90
 cents, before any comparison was run on the full recording. The list above of what was
 seen before the limits changed was corrected too: it had named the first three
 windows, where the nine markets close 22:15 to 22:45, and had left out everything
-after the settlement figures. A last review of the write-up found more that it had
-left out, none of it a profit figure, now listed as well.
+after the settlement figures. The last reviews of the write-up found more that this list
+had left out, none of it a profit figure, and found that it had overstated what the
+22:25 report showed; both are now corrected. They also found that the rows read at 00:30
+had shown no contract left open, so that the 5 cents was already that run's settlement
+result, as now stated above.
 
 Result, 2026-12-12: section 7 of the note reports the first comparison, on the 48
 markets of the 16 windows closing 22:15 to 02:00 UTC. The floor could not be told from

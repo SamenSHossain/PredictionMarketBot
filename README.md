@@ -319,3 +319,4 @@ Current code slices and suggested commit messages:
 - Experiment 5 results: `Report the exit floor comparison on recorded books`
 - Experiment 5 blind exit: `Set the exit floor against the blind exit and correct section 7`
 - Experiment 5 final review: `Apply the final review of section 7 and cover two untested guards`
+- Experiment 5 wording review: `Correct what section 7 says was seen early and how the methods differ`
