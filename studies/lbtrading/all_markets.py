@@ -181,7 +181,8 @@ def scan(reader, directory: Path, first: int, last: int, size: int = CHUNK, prog
     A chunk is written to ``chunks/<first>-<last>.jsonl`` once all its pages are read, and a
     chunk already written is not read again; one that keeps failing is listed in the run's
     line of ``scan_log.jsonl`` and in ``scan_meta.json``, and the next run tries it again.
-    The venue's list of series is saved once, to ``series.json``.
+    The venue's list of series is saved once, to ``series.json``, with the time it was read
+    (``read_at``).
     """
     directory = Path(directory)
     chunks = directory / "chunks"
@@ -191,7 +192,7 @@ def scan(reader, directory: Path, first: int, last: int, size: int = CHUNK, prog
         payload = reader.get("/series", {})
         requests += 1
         _require(isinstance(payload.get("series"), list) and len(payload["series"]) > 0, "the venue listed no series")
-        _write(directory / "series.json", json.dumps(payload))
+        _write(directory / "series.json", json.dumps({**payload, "read_at": time.time()}))
     bounds = chunk_bounds(first, last, size)
     for low, high in bounds:
         path = chunks / f"{low}-{high}.jsonl"
@@ -518,8 +519,9 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
     request the venue refused, requests that kept failing) is not saved; the next run tries it
     again, and one that failed for a fixed reason in two runs is left (``_settled_failures``).
     The venue's history of series fee changes is appended to ``fee_changes.jsonl`` when a run
-    starts and when it ends. Until ``audit_events`` events have been read, each new drawn
-    event is read once, to record whether it names a fee override (``events.json``). Every
+    starts and when it ends. Until ``audit_events`` events have been read, each drawn event
+    not yet read, or whose read failed, is read to record whether it names a fee override
+    (``events.json``). Every
     attempt is a line of ``fetch_log.jsonl``.
     """
     _require(max_pages >= 1 and audit_events >= 0, "max_pages must be positive and audit_events not negative")
@@ -683,7 +685,7 @@ def books(reader, directory: Path, reads: int = BOOK_READS, gap: float = BOOK_GA
     directory = Path(directory)
     sample = json.loads((directory / "sample.json").read_text(encoding="utf-8"))
     names = sorted({market["series"] for market in sample["markets"]})
-    session, counts, failures, chosen = round(clock(), 3), Counter(), [], {}
+    session, counts, failures, chosen, statuses = round(clock(), 3), Counter(), [], {}, {}
     for name in names:
         now = clock()
         try:
@@ -704,6 +706,7 @@ def books(reader, directory: Path, reads: int = BOOK_READS, gap: float = BOOK_GA
         chosen[name] = [market["ticker"] for market in fit[:per_series]]
         for market in fit[:per_series]:
             counts[f"chosen markets with status {market.get('status')}"] += 1
+            statuses[market["ticker"]] = market.get("status")
         counts["series listed"] += 1
         counts["series with a book chosen"] += bool(chosen[name])
     asked = [(ticker, name) for name in sorted(chosen) for ticker in chosen[name]]
@@ -749,12 +752,12 @@ def books(reader, directory: Path, reads: int = BOOK_READS, gap: float = BOOK_GA
                 sleep(max(0.0, started + gap - clock()))
     record = {"session": session, "utc_day": datetime.fromtimestamp(session, timezone.utc).date().isoformat(),
               "finished": round(clock(), 3), "series_drawn": len(names), "reads": reads, "rows": rows, "counts": dict(counts),
-              "failures": failures, "chosen": chosen}
+              "failures": failures, "chosen": chosen, "statuses": statuses}
     meta_path = directory / "books_meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {"sessions": []}
     meta["sessions"].append(record)
     _write(meta_path, json.dumps(meta, indent=1))
-    return {key: value for key, value in record.items() if key != "chosen"}
+    return {key: value for key, value in record.items() if key not in ("chosen", "statuses")}
 
 
 def _valid_sessions(sessions: Sequence[float]) -> list[float]:
@@ -772,7 +775,7 @@ def places(directory: Path, queues: Sequence[float] = QUEUES) -> dict:
 
     Every row of a session that ``books_meta.json`` records as finished with ``BOOK_READS``
     reads enters; a stopped session appended rows but left no record, and its rows are left
-    out, as is a row that cannot be read (counted). Of the finished sessions, those that
+    out and counted, as is a row that cannot be read. Of the finished sessions, those that
     ``_valid_sessions`` keeps count. A series with at least ``LEAST_BOOK_ROWS`` rows between
     10 and 90 cents, from at least ``LEAST_BOOK_MARKETS`` distinct markets, with such rows in
     at least ``LEAST_SESSIONS`` counted sessions, is placed by ``place_in_queue`` over all its
@@ -788,7 +791,7 @@ def places(directory: Path, queues: Sequence[float] = QUEUES) -> dict:
     recorded = json.loads(meta_path.read_text(encoding="utf-8"))["sessions"] if meta_path.exists() else []
     finished = {float(item["session"]) for item in recorded if item.get("reads") == BOOK_READS}
     valid = set(_valid_sessions(finished))
-    all_sessions, unreadable = set(), 0
+    all_sessions, unreadable, unfinished = set(), 0, 0
     if path.exists():
         with open(path, newline="", encoding="utf-8") as handle:
             raw = list(csv.DictReader(handle))
@@ -802,6 +805,7 @@ def places(directory: Path, queues: Sequence[float] = QUEUES) -> dict:
                 continue
             all_sessions.add(session)
             if session not in finished:
+                unfinished += 1
                 continue
             rows[row["series"]].append(item)
             if session in valid and item[4] >= 0.1 - 1e-9 and item[6] <= 0.9 + 1e-9:
@@ -815,7 +819,8 @@ def places(directory: Path, queues: Sequence[float] = QUEUES) -> dict:
         placed[name] = {"place": rule, "back": one_step_back(rule, queues), "enough_books": enough, "middle_rows": len(middle),
                         "markets": markets, "sessions": len(sessions_of[name]), "detail": detail}
     result = {"sample_sha256": _digest([directory / "sample.json"]), "sessions_read": sorted(all_sessions),
-              "sessions_finished": sorted(finished), "sessions_counted": sorted(valid), "rows_unreadable": unreadable, "queues": list(queues),
+              "sessions_finished": sorted(finished), "sessions_counted": sorted(valid), "rows_unreadable": unreadable,
+              "rows_of_unfinished_sessions": unfinished, "queues": list(queues),
               "series": placed, "places": dict(sorted(Counter(item["place"] for item in placed.values()).items()))}
     _write(directory / "places.json", json.dumps(result, indent=1))
     return {key: value for key, value in result.items() if key != "series"} | {"series_drawn": len(names),
@@ -1174,7 +1179,21 @@ def _universe_of(sample: dict) -> Path:
 
 
 def _listed_at(universe: Path) -> float | None:
-    """When the series listing was read: the start of the scan's first logged run (``series.json`` is read at the start of a run)."""
+    """When the series listing was read: the ``read_at`` that ``scan`` saved with it, else the start of the scan's first logged run.
+
+    ``series.json`` is read by the first run that finds none, and a run stopped before its log
+    line leaves no start. A listing saved before ``read_at`` was recorded has none: experiment
+    6's listing was read by a probe at 18:52:35 UTC and copied in before any scan run, and the
+    first logged run started at 19:35:09 UTC.
+    """
+    listing = Path(universe) / "series.json"
+    if listing.exists():
+        try:
+            read_at = json.loads(listing.read_text(encoding="utf-8")).get("read_at")
+        except (ValueError, AttributeError):
+            read_at = None
+        if isinstance(read_at, (int, float)) and not isinstance(read_at, bool) and math.isfinite(read_at):
+            return float(read_at)
     log = Path(universe) / "scan_log.jsonl"
     if not log.exists():
         return None
@@ -1194,13 +1213,17 @@ def _kish(values: Iterable[float]) -> float:
 
 
 def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, workers: int = 1, thresholds: Sequence[float] = THRESHOLDS,
-           lot: float = LOT, delay: float = DELAY, queues: Sequence[float] = QUEUES, marks: str = MARK_LAST, progress=None) -> dict:
+           lot: float = LOT, delay: float = DELAY, queues: Sequence[float] = QUEUES, marks: str = MARK_LAST, still_failing_lost: bool = False,
+           progress=None) -> dict:
     """Replay every saved market at its maker fee and read the sample by the frozen rule (ADR-036).
 
     The places must have been frozen (``places.json``). Each market's weight is recomputed
     from its stratum's draws whose markets were replayed: ``n * V / (m * v)``. A drawn market
-    whose tape was not saved, or whose maker fee is refused, is lost; one not yet attempted
-    leaves its stratum incomplete. The confirmatory cell of each market is the one-cent exit
+    whose tape is over the page cap, that failed for a fixed reason in two runs, or whose
+    maker fee is refused, is lost; one that ``fetch`` would still try leaves its stratum
+    incomplete. Once fetching has stopped, ``still_failing_lost`` counts a market whose
+    requests still fail as lost, as the rule's "could not be saved" does. The confirmatory
+    cell of each market is the one-cent exit
     at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
     rounded up to $0.0001 a fill; ``read_strata`` reads the strata on joint draws of anchored
     hours. Sensitivities (exploratory): the place one step back, fees rounded to the cent,
@@ -1231,7 +1254,11 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     changes, histories = _fee_history(directory)
     _require(histories > 0, "the fee history was never saved: run fetch")
     attempted = {entry["ticker"] for entry in _log_entries(directory) if "ticker" in entry}
-    settled = _settled_failures(directory, 0)
+    settled = _settled_failures(directory, MAX_PAGES)
+    if still_failing_lost:          # fetching has stopped: a market whose requests still fail could not be saved (the rule's "lost")
+        last = {entry["ticker"]: entry.get("reason") for entry in _log_entries(directory) if entry.get("status") == "failed" and "ticker" in entry}
+        settled = settled | {ticker: "requests kept failing when fetching stopped" for ticker, reason in last.items()
+                             if reason == RETRYABLE and ticker not in settled}
     jobs, used, lost_markets, lost_list, status, defaulted = [], [], Counter(), [], {}, Counter()
     quanta = (FEE_QUANTUM, STRESS_QUANTUM)
     for market in sample["markets"]:
@@ -1399,7 +1426,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
                          "fee_keys_seen": sorted({key for value in audited for key in value.get("fee_keys", [])})},
         "settings": {"thresholds": list(thresholds), "lot": lot, "delay_seconds": delay, "queues": list(queues), "marks": marks,
                      "resamples": resamples, "seed": seed, "fee_quantum": FEE_QUANTUM, "stress_quantum": STRESS_QUANTUM,
-                     "hours_drawn_from": len(joint.order), "fee_histories_saved": histories,
+                     "hours_drawn_from": len(joint.order), "fee_histories_saved": histories, "still_failing_lost": still_failing_lost,
                      "the_frozen_settings": (tuple(thresholds) == THRESHOLDS and lot == LOT and delay == DELAY and tuple(queues) == QUEUES
                                              and marks == MARK_LAST and resamples == READ_DRAWS and seed == SEED)},
         "reading": primary, "pooled": pooled_row, "sensitivities": sensitivities, "rows": explore, "maker_account": account_rows,
@@ -1552,6 +1579,8 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--resamples", type=int, default=READ_DRAWS)
     show.add_argument("--marks", choices=(MARK_LAST, MARK_SIDES), default=MARK_LAST)
     show.add_argument("--workers", type=int, default=1)
+    show.add_argument("--still-failing-lost", action="store_true",
+                      help="fetching has stopped: count markets whose requests still fail as lost (the rule's reading)")
     confirming = commands.add_parser("confirm", help="confirm the period's leads from the two weeks' report outputs (Holm)")
     confirming.add_argument("period_report", type=Path)
     confirming.add_argument("confirmation_report", type=Path)
@@ -1580,7 +1609,8 @@ def main(argv: list[str] | None = None) -> int:
             result = null_check(args.directory, runs=args.runs, resamples=args.resamples, progress=say)
         else:
             result = report(args.directory, thresholds=args.thresholds, lot=args.lot, delay=args.delay, queues=args.queues,
-                            resamples=args.resamples, marks=args.marks, workers=args.workers, progress=say)
+                            resamples=args.resamples, marks=args.marks, workers=args.workers, still_failing_lost=args.still_failing_lost,
+                            progress=say)
     except (TripError, FlowError, OSError, ValueError, KeyError) as exc:
         print(f"error: {_reason(exc) if not isinstance(exc, (OSError, KeyError)) else exc}", file=sys.stderr)
         return 1

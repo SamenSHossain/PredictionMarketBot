@@ -13,6 +13,7 @@ import random
 import shutil
 import sys
 import tempfile
+import time
 from unittest import TestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
@@ -129,19 +130,20 @@ class FrozenRuleTests(TestCase):
     def test_keyword_and_command_line_defaults_are_the_constants(self):
         def defaults(function):
             return {name: value.default for name, value in inspect.signature(function).parameters.items() if value.default is not inspect.Parameter.empty}
-        frozen = {"report": {"thresholds": all_markets.THRESHOLDS, "lot": all_markets.LOT, "delay": all_markets.DELAY, "queues": all_markets.QUEUES,
+        frozen = {"scan": {"size": all_markets.CHUNK},
+                  "report": {"thresholds": all_markets.THRESHOLDS, "lot": all_markets.LOT, "delay": all_markets.DELAY, "queues": all_markets.QUEUES,
                              "resamples": all_markets.READ_DRAWS, "marks": round_trips.MARK_LAST, "seed": all_markets.SEED},
                   "fetch": {"max_pages": all_markets.MAX_PAGES, "audit_events": all_markets.AUDIT_EVENTS},
                   "books": {"reads": all_markets.BOOK_READS, "gap": all_markets.BOOK_GAP, "per_series": all_markets.BOOK_MARKETS},
                   "null_check": {"runs": all_markets.NULL_RUNS, "resamples": all_markets.READ_DRAWS, "seed": all_markets.SEED},
                   "confirm": {"alpha": all_markets.CONFIRM_ALPHA},
                   "draw": {"min_hours": all_markets.MIN_HOURS, "hits": all_markets.HITS, "context_hits": all_markets.CONTEXT_HITS, "seed": all_markets.SEED,
-                           "skip_frequencies": all_markets.SKIP_FREQUENCIES}}
+                           "skip_frequencies": all_markets.SKIP_FREQUENCIES, "grids": all_markets.GRIDS}}
         for name, want in frozen.items():
             got = defaults(getattr(all_markets, name))
             self.assertEqual({key: got[key] for key in want}, want, name)
         seen, kept = {}, {}
-        commands = {"report": ["report", "x"], "fetch": ["fetch", "x"], "books": ["books", "x"], "null_check": ["null-check", "x"],
+        commands = {"scan": ["scan", "x", "--first", "1", "--last", "2"], "report": ["report", "x"], "fetch": ["fetch", "x"], "books": ["books", "x"], "null_check": ["null-check", "x"],
                     "confirm": ["confirm", "a", "b"], "draw": ["draw", "u", "x"]}
         for name in commands:
             kept[name] = getattr(all_markets, name)
@@ -150,6 +152,10 @@ class FrozenRuleTests(TestCase):
             for argv in commands.values():
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(main(argv), 0)
+            unflagged = seen.pop("report")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["report", "x", "--still-failing-lost"]), 0)
+            flagged, seen["report"] = seen.pop("report"), unflagged
         finally:
             for name, function in kept.items():
                 setattr(all_markets, name, function)
@@ -157,7 +163,10 @@ class FrozenRuleTests(TestCase):
             self.assertEqual({key: seen[name][key] for key in want if key in seen[name]},
                              {key: value for key, value in want.items() if key in seen[name]}, name)
         self.assertEqual((seen["report"]["workers"], seen["draw"]["only"]), (1, ()))
-        self.assertEqual(set(seen["report"]) - {"progress", "workers"}, {"thresholds", "lot", "delay", "queues", "resamples", "marks"})
+        self.assertEqual(set(seen["report"]) - {"progress", "workers", "still_failing_lost"},
+                         {"thresholds", "lot", "delay", "queues", "resamples", "marks"})
+        self.assertEqual((seen["scan"]["size"], seen["report"]["still_failing_lost"]), (all_markets.CHUNK, False))
+        self.assertIs(flagged["still_failing_lost"], True)
 
 
 class ScanTests(TestCase):
@@ -168,6 +177,30 @@ class ScanTests(TestCase):
         for first, last, size in ((10, 9, 5), (0, 10, 0)):
             with self.assertRaises(TripError):
                 chunk_bounds(first, last, size)
+
+    def test_the_listing_records_when_it_was_read(self):
+        markets = [market(f"AAA-{index}", f"AAA-E{index}", FIRST + 600 * index) for index in range(4)]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.assertIsNone(all_markets._listed_at(folder))                          # nothing scanned yet
+            before = time.time()
+            scan(FakeReader(listing_handler(markets)), folder, FIRST, LAST)
+            read_at = json.loads((folder / "series.json").read_text())["read_at"]
+            self.assertTrue(before <= read_at <= time.time())
+            with open(folder / "scan_log.jsonl", "a") as handle:                       # an earlier logged start does not override it
+                handle.write(json.dumps({"started": 5}) + "\n")
+            self.assertEqual(all_markets._listed_at(folder), read_at)
+            listing = json.loads((folder / "series.json").read_text())
+            del listing["read_at"]                                                     # a listing saved before read_at was recorded
+            (folder / "series.json").write_text(json.dumps(listing))
+            self.assertEqual(all_markets._listed_at(folder), 5.0)                      # the first logged run's start
+            for bad in (True, "soon", float("nan"), None):                             # not a time: the log's start again
+                (folder / "series.json").write_text(json.dumps({**listing, "read_at": bad}))
+                self.assertEqual(all_markets._listed_at(folder), 5.0, bad)
+            (folder / "series.json").write_text("[]")
+            self.assertEqual(all_markets._listed_at(folder), 5.0)
+            (folder / "series.json").write_text(json.dumps(listing))
+            self.assertEqual(sorted(read_universe(folder)[1]), sorted(BY_TICKER))
 
     def test_a_failed_chunk_is_listed_again_by_the_next_run_and_only_it(self):
         markets = [market(f"AAA-{index}", f"AAA-E{index // 2}", FIRST + 600 * index) for index in range(30)]
@@ -754,6 +787,9 @@ class BookTests(TestCase):
                               meta["counts"]["listed markets unreadable"], meta["series_drawn"]), (6, 3, 6, 1, 3))
             self.assertEqual(meta["failures"], [{"series": "BBB", "step": "listing", "reason": "request kept failing"}])
             self.assertEqual((meta["counts"]["chosen markets with status active"], meta["counts"]["chosen markets with status initialized"]), (2, 1))
+            self.assertEqual(json.loads((folder / "books_meta.json").read_text())["sessions"][0]["statuses"],
+                             {"AAA-4": "active", "AAA-5": "initialized", "AAA-1": "active"})
+            self.assertNotIn("statuses", meta)
             # The second session appended to the same files.
             self.assertEqual(len(json.loads((folder / "books_meta.json").read_text())["sessions"]), 2)
 
@@ -832,6 +868,7 @@ class PlacesTests(TestCase):
             self.assertEqual(placed["sessions_read"], [first, stopped, short, later])
             self.assertEqual((placed["sessions_finished"], placed["sessions_counted"]), ([first, later], [first, later]))
             self.assertEqual(placed["rows_unreadable"], 1)
+            self.assertEqual(placed["rows_of_unfinished_sessions"], 12)                 # the stopped and the short sessions' rows
             self.assertEqual((placed["series"]["AAA"]["middle_rows"], placed["series"]["AAA"]["sessions"]), (12, 2))
 
     def test_a_series_with_exactly_ten_middle_rows_from_three_markets_and_two_sessions_has_enough_books(self):
@@ -944,6 +981,44 @@ class ReportTests(TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.folder.cleanup()
+
+    def test_once_fetching_has_stopped_a_market_whose_requests_still_fail_can_be_counted_lost(self):
+        self.assertFalse(self.result["settings"]["still_failing_lost"])
+        self.assertEqual(self.result["markets"]["not finished"], 1)                     # BBB-RETRY: fetch would try it again
+        stopped = report(self.sample, thresholds=(0.01, 0.02), resamples=300, still_failing_lost=True)
+        self.assertTrue(stopped["settings"]["still_failing_lost"])
+        self.assertNotIn("not finished", stopped["markets"])
+        self.assertEqual(stopped["markets"]["lost_by_reason"]["requests kept failing when fetching stopped"], 1)
+        self.assertIn({"ticker": "BBB-RETRY", "stratum": "pool:Sports", "reason": "requests kept failing when fetching stopped"},
+                      stopped["markets"]["lost_markets"])
+        self.assertEqual(stopped["markets"]["lost_by_reason"]["failed twice"], 1)       # AAA-LOST stays lost for its own reason
+
+    def test_only_a_market_whose_last_failure_was_requests_that_kept_failing_counts_lost_at_the_stop(self):
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            with open(copy / "fetch_log.jsonl", "a") as handle:      # one refusal each, after BBB-RETRY's two that kept failing
+                handle.write("\n" + json.dumps({"ticker": "CCC-OPEN", "status": "failed", "reason": "request refused with status 404"}) + "\n")
+                handle.write(json.dumps({"ticker": "BBB-RETRY", "status": "failed", "reason": "request refused with status 404"}) + "\n")
+            stopped = report(copy, thresholds=(0.01, 0.02), resamples=60, still_failing_lost=True)
+        self.assertEqual(stopped["markets"]["not finished"], 2)                         # fetch would try each once more
+        self.assertNotIn("requests kept failing when fetching stopped", stopped["markets"]["lost_by_reason"])
+
+    def test_a_tape_over_a_smaller_page_cap_than_the_rules_is_not_lost(self):
+        over = {"ticker": "CCC-OPEN", "status": "over the page cap", "pages": 4, "volume_fp": "9.00"}
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            with open(copy / "fetch_log.jsonl", "a") as handle:
+                handle.write("\n" + json.dumps({**over, "max_pages": 4}) + "\n")
+            small = report(copy, thresholds=(0.01, 0.02), resamples=60)
+            with open(copy / "fetch_log.jsonl", "a") as handle:
+                handle.write(json.dumps({**over, "max_pages": all_markets.MAX_PAGES}) + "\n")
+            capped = report(copy, thresholds=(0.01, 0.02), resamples=60)
+        self.assertEqual(small["markets"]["not finished"], 2)            # BBB-RETRY and CCC-OPEN: fetch at the rule's cap would try it
+        self.assertNotIn("over the page cap", small["markets"]["lost_by_reason"])
+        self.assertEqual(capped["markets"]["lost_by_reason"]["over the page cap"], 1)
+        self.assertEqual(capped["markets"]["not finished"], 1)
 
     def replayed(self):
         return [item for item in self.drawn if item["ticker"] not in self.UNSAVED]
@@ -1558,6 +1633,7 @@ class NullCheckTests(TestCase):
             self.assertEqual(kinds, {"S1": "series", "S2": "series", "C": "context"})
             self.assertEqual((lost, complete), ({}, {"S1": True, "S2": True, "C": True}))
             self.assertEqual(joint.order, sorted({item["anchor_hour"] for item in self.MARKETS}))
+            self.assertEqual(joint.counts, all_markets._Joint({item["anchor_hour"] for item in self.MARKETS}, 10, "0:null-joint").counts)
         rng = random.Random("0:null:rare loss:0")                          # the rare-loss shape: +0.5 cents 95% of the time, -9.5 otherwise
         shock = {hour: 0.005 if rng.random() < 0.95 else -0.095 for hour in sorted({item["anchor_hour"] for item in self.MARKETS})}
         rare = defaultdict(lambda: defaultdict(lambda: [0.0, 0.0]))
@@ -1571,7 +1647,8 @@ class NullCheckTests(TestCase):
 
     def test_clear_losses_null_shares_and_null_95ths_are_counted_per_run(self):
         def reading(read, observed, null_95th, share, losses):
-            lines = {name: {"read": name in read, "p": 0.3 if name in read else None} for name in ("S1", "S2", "C")}
+            lines = {name: {"read": name in read, "p": {"S1": 0.3, "S2": 0.05, "C": 0.7}[name] if name in read else None}
+                     for name in ("S1", "S2", "C")}
             count = {"observed": observed, "strata": len(read)}
             if read:
                 count.update(null_mean=0.1, null_95th=null_95th, share_of_null_at_or_above_observed=share)
@@ -1600,6 +1677,11 @@ class NullCheckTests(TestCase):
         self.assertEqual((rare["null_95th_by_run"], rare["mean_null_95th"]), ([1.0, 0.0], 0.5))
         self.assertEqual((rare["share_of_runs_with_count_above_null_95th"],
                           rare["share_of_runs_with_count_at_or_above_null_95th_and_above_zero"]), (0.5, 0.5))
+        self.assertEqual((normal["smallest_read_p_by_run"], rare["smallest_read_p_by_run"]), ([0.05, None], [0.05, 0.05]))
+        self.assertEqual((normal["mean_strata_read"], normal["mean_strata_with_lower_quantile_above_zero"],
+                          normal["share_of_read_strata_with_lower_quantile_above_zero"]), (1.0, 0.5, 0.5))     # counts, not leads (none)
+        self.assertEqual((rare["mean_strata_read"], rare["mean_strata_with_lower_quantile_above_zero"],
+                          rare["share_of_read_strata_with_lower_quantile_above_zero"]), (2.0, 1.0, 0.5))
 
     def test_the_reading_runs_on_synthetic_results_with_no_edge(self):
         with tempfile.TemporaryDirectory() as name:
@@ -1628,7 +1710,7 @@ class ConfirmWeekTests(TestCase):
         base = {"sample_sha256": "a", "places_sha256": "p", "reading": {"leads": [], "strata": {}}}
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            for label, before in (("gap", (0, 8)), ("short", (1, 9)), ("after", (20, 29))):
+            for label, before in (("gap", (0, 8)), ("short", (1, 9)), ("after", (20, 29)), ("early", (-1, 8)), ("long", (-1, 9))):
                 with self.subTest(label=label):
                     (folder / "p.json").write_text(json.dumps({**base, "sample": {"first_ts": 10, "last_ts": 19}}))
                     (folder / "c.json").write_text(json.dumps({**base, "sample": {"first_ts": before[0], "last_ts": before[1]}}))
@@ -1661,6 +1743,13 @@ class ConfirmTests(TestCase):
         self.assertEqual(result["confirmed"], ["S1"])               # 0.004 <= 0.025 / 3; then 0.013 > 0.025 / 2 stops the steps
         self.assertFalse(lines["S2"]["holm_rejected"])
         self.assertEqual(result["period"], [10, 19])
+
+    def test_a_lower_quantile_of_exactly_zero_there_confirms_nothing(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.0, "p": 0.001}}
+        with tempfile.TemporaryDirectory() as name:
+            result = all_markets.confirm(*self.reports(Path(name), there))
+        self.assertTrue(result["strata"]["S1"]["holm_rejected"])                         # 0.001 <= 0.025 / 3
+        self.assertEqual(result["confirmed"], [])
 
     def test_a_lead_needs_a_lower_quantile_above_zero_there_and_the_same_places(self):
         there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": -0.1, "p": 0.001},

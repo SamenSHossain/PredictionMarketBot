@@ -325,3 +325,4 @@ Current code slices and suggested commit messages:
 - Experiment 6 code: `Add experiment 6's sample, fetch, book sessions and frozen reading`
 - Experiment 6 review fixes: `Apply experiment 6's code review before any replay`
 - Experiment 6 tests and last review fixes: `Finish experiment 6's review fixes and pin its rule in tests`
+- Experiment 6 records before places freeze: `Record the listing's read time, session rows and book statuses before places freeze`
