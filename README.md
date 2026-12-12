@@ -314,3 +314,4 @@ Current code slices and suggested commit messages:
 - Comparison limits: `Run the exit comparison with limits that cannot bind`
 - Floor wording: `Qualify what the exit floor guarantees`
 - Passed windows: `Account for passed windows and cut rounds in the recorder`
+- Comparison errors: `Name failing comparison runs and twin the paired difference`

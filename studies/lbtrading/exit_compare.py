@@ -35,29 +35,32 @@ so the maker fee is zero (read from the series on 2026-12-11; ``tapes`` records 
 
 ``BASE_SIMULATION`` gives every condition a gross cap and a bankroll that cannot bind.
 It was changed after the cases and conditions were fixed: a reviewer's run on the
-recordings showed that the default cap of 10 gross contracts (both legs of a closed
-trip count) stopped the join cases within minutes, so the comparison would have
-measured when each case hit the cap, not the exit rule. That run reported contract,
-completion and settlement figures for some of the first markets; ADR-035 says which.
-Each row counts the quotes a gross or cash limit refused and ``data_quality`` sums
+recordings showed that the default cap of 10 gross contracts (both legs of a closed trip
+count) stopped the join cases within minutes, so the comparison would have measured when
+each case hit the cap, not the exit rule. That run, and an earlier check run under the
+old limits, reported counts and results for some of the first markets; ADR-035 lists
+them. Each row counts the quotes a gross or cash limit refused and ``data_quality`` sums
 them, so a limit that binds would show.
 
-``summary.json`` gives per case, condition and series the settlement result per
-contract traded and per entry contract (a closed trip fills an entry and an exit;
-section 6 counts entries), the trips' cents per closed contract and completion. Each
-has a twin ending ``_10_to_90c`` for the entries in round_trips' middle band, 10 to 90
-cents: as there, an entry's band is set by the YES price of its own fill (a NO bought at
-q is a YES sale at 1 - q), and a trip belongs to the band of its entry. The
+``summary.json`` gives per case, condition and series the settlement result per contract
+traded and per entry contract (a closed trip fills an entry and an exit; section 6
+counts entries), the trips' cents per closed contract and completion. Each has a twin
+ending ``_10_to_90c`` for the entries in round_trips' middle band, 10 to 90 cents: as
+there, an entry's band is set by the YES price of its own fill (a NO bought at q is a
+YES sale at 1 - q), and a trip belongs to the band of its entry. ``paired`` gives, for
+each case with the floor against the case without it, the difference in settlement
+result per market, summed per window over the markets both settled, and its twin: the
+same difference for what the entries between 10 and 90 cents settled for. The
 ``displayed_ahead`` figures are the contracts the book displayed at or better than an
 order's price when it was placed, not the modelled queue (that size times the queue
-multiplier, rounded up, level by level under the price-level model), which
-``fills.csv`` gives as ``modelled_ahead``;
-``seconds_resting`` runs from the order's activation (placement plus latency) to the
-fill. ``exit_rounds`` count planning rounds in which the exit leg had each basis, not
-orders, and ``exit_rounds_capped`` the rounds in which its quantity was cut. A trip
-closed by an order the floor never priced, every trip of a case without the floor, is
-``unchecked``. ``data_quality`` lists the captures left out (missing, unreadable,
-duplicate or short) and counts the journal's windows without a market.
+multiplier, rounded up, level by level under the price-level model), which ``fills.csv``
+gives as ``modelled_ahead``; ``seconds_resting`` runs from the order's activation
+(placement plus latency) to the fill. ``exit_rounds`` count planning rounds in which the
+exit leg had each basis, not orders, and ``exit_rounds_capped`` the rounds in which its
+quantity was cut. A trip closed by an order the floor never priced, every trip of a case
+without the floor, is ``unchecked``. ``data_quality`` lists the captures left out
+(missing, unreadable, duplicate or short) and counts the journal's windows without a
+market.
 
 Each capture is one market's window. Markets that close together move together, so
 intervals resample clock windows, as ``round_trips.py`` does, on the same draws for
@@ -112,8 +115,8 @@ BASE_QUOTES = {"maker_fee_rate": "0"}
 # after the cases and conditions were fixed: a reviewer's run on the recordings showed that the
 # default cap of 10 gross contracts (both legs of a closed trip count) stopped the join cases
 # within minutes, so the comparison would have measured when each case hit the cap, not the
-# exit rule. That run reported contract, completion and settlement figures for some of the
-# first markets (ADR-035).
+# exit rule. That run, and an earlier check run under the old limits, reported counts and
+# results for some of the first markets; ADR-035 lists them.
 BASE_SIMULATION = {"max_gross_contracts": "10000", "bankroll": "10000"}
 PAIRS = (("floor", "skew"), ("floor_release_5c", "skew"), ("floor_release_2c", "skew"),
          ("join_floor", "join"), ("join_floor_release_5c", "join"))
@@ -215,8 +218,12 @@ def _settlement(report: dict, result: str | None):
 def run_one(job: tuple) -> dict:
     """One capture under one case and condition: the figures the comparison keeps."""
     capture, case, condition, result = job
-    report = backtest_maker(Path(capture["path"]), quote_policy(case), simulation_policy(condition),
-                            strategy=CASES[case][0])
+    try:
+        report = backtest_maker(Path(capture["path"]), quote_policy(case), simulation_policy(condition),
+                                strategy=CASES[case][0])
+    except (CaptureError, ModelError) as exc:
+        # The backtester's messages name no market: say which run failed.
+        raise CompareError(f"{capture['ticker']} ({Path(capture['path']).name}), {case} under {condition}: {exc}") from exc
     trips = report["round_trips"]
     settled = _settlement(report, result)
     # (in the middle band, contracts, dollars) of each closed trip and, once the result is known, each open buy.
@@ -382,7 +389,7 @@ def summarise(rows: list[dict], resamples: int = 2000, seed: int = 0) -> dict:
     for treated, control in PAIRS:
         for condition in CONDITIONS:
             for series in ("all", *sorted({row["series"] for row in rows})):
-                windows = defaultdict(lambda: [0.0, 0.0])
+                windows = defaultdict(lambda: [0.0, 0.0, 0.0])
                 for (case, cond, ticker), row in index.items():
                     if case != treated or cond != condition or row["settlement_pnl"] is None:
                         continue
@@ -393,12 +400,19 @@ def summarise(rows: list[dict], resamples: int = 2000, seed: int = 0) -> dict:
                         continue
                     windows[row["close_time"]][0] += row["settlement_pnl"] - base["settlement_pnl"]
                     windows[row["close_time"]][1] += 1
+                    windows[row["close_time"]][2] += _band_settlement(row) - _band_settlement(base)
                 cells = [windows[close] for close in sorted(windows)]
-                difference = sampler.interval([(c[0], c[1]) for c in cells])
                 paired.append({"treated": treated, "control": control, "condition": condition, "series": series,
                                "markets": int(fsum(c[1] for c in cells)),
-                               "dollars_per_market": difference})
+                               "dollars_per_market": sampler.interval([(c[0], c[1]) for c in cells]),
+                               # What the entries between 10 and 90 cents settled for, per market of the pair.
+                               "dollars_per_market" + BAND: sampler.interval([(c[2], c[1]) for c in cells])})
     return {"rows": table, "paired": paired}
+
+
+def _band_settlement(row: dict) -> float:
+    """What a settled row's entries in the middle band settled for: their closed trips and open buys."""
+    return row["trip_total" + BAND] + row["open_total" + BAND]
 
 
 def _scaled(interval: dict) -> dict:
@@ -508,7 +522,8 @@ def save_tapes(reader, directory: Path, recording: Path) -> dict:
     once every market has been tried, so an interrupted run leaves nothing that ``report``
     would take for a complete download, and a run that saves no market is an error.
     ``fetch_meta.json`` lists the kept markets that were not saved and the markets none of
-    whose captures could be read (``skipped``), and the captures the screen left out.
+    whose captures could be read (``skipped``), and the captures left out (``excluded``):
+    those the screen left out and unreadable captures of markets with a readable one.
     """
     directory = Path(directory)
     names = ("trades.csv", "windows.csv")
@@ -517,10 +532,11 @@ def save_tapes(reader, directory: Path, recording: Path) -> dict:
     found, failed, _ = finished_captures(recording)
     kept, excluded = screen(found)
     tickers = sorted(capture["ticker"] for capture in kept)
-    covered = set(tickers)
-    # A market without a readable capture is skipped; an unreadable capture of a kept market is left out like a duplicate.
-    skipped = [capture for capture in failed if capture["ticker"] not in covered]
-    excluded = [capture for capture in failed if capture["ticker"] in covered] + excluded
+    readable = {capture["ticker"] for capture in found}
+    # A market without a readable capture is skipped; an unreadable capture of a market with a readable one is left
+    # out like a duplicate, whether the screen kept that market or not.
+    skipped = [capture for capture in failed if capture["ticker"] not in readable]
+    excluded = [capture for capture in failed if capture["ticker"] in readable] + excluded
     directory.mkdir(parents=True, exist_ok=True)
     parts = [directory / f"{name}.part" for name in names]
     saved, fees = 0, {}
@@ -548,7 +564,7 @@ def save_tapes(reader, directory: Path, recording: Path) -> dict:
         for part in parts:
             part.unlink()
         first = f", the first because: {skipped[0]['reason']}" if skipped else ""
-        raise CompareError(f"no market could be saved ({len(skipped)} skipped{first})")
+        raise CompareError(f"no market could be saved ({len(skipped)} skipped, {len(excluded)} excluded{first})")
     for part in parts:
         part.replace(part.with_suffix(""))
     meta = {"markets_saved": saved, "skipped": skipped, "excluded": excluded, "fees": fees, "recording": str(recording)}

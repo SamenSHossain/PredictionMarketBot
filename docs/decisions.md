@@ -523,36 +523,47 @@ only the study uses.
 Amended 2026-12-12 after an adversarial review of the first version. That version
 priced the exit for the cheapest open buy but left the leg at the planner's quantity,
 so a fill larger than that buy, such as one closing a fractional remnant, also closed
-older and dearer buys at the same price, inside their floors, and was still counted
-as a floor or quote exit. On synthetic markets with fractional prints, 87 of the
-study's 653 join-case trips closed inside the floor this way; the reviewer found none
-in the first 15 recordings under the study's cases. The leg is now cut and paired as
-above, and the backtester raises an error if a floor exit ever fills beyond its buys.
-Closes the floor never priced were reported as `quote` and are now `unchecked`. The
-report key `exit_legs_by_basis` became `exit_rounds_by_basis`, with
-`exit_rounds_capped` beside it; fills gained `displayed_ahead_at_placement`, because
+older and dearer buys at the same price, inside their floors, and was still counted as
+a floor or quote exit. On synthetic markets with fractional prints, 87 of the study's
+653 join-case trips closed inside the floor this way; the reviewer found none in the
+first 15 recordings under the study's cases. The leg is now cut and paired as above,
+and the backtester raises an error if a floor exit ever fills beyond its buys. Closes
+the floor never priced were reported as `quote` and are now `unchecked`. The report
+key `exit_legs_by_basis` became `exit_rounds_by_basis`, with `exit_rounds_capped`
+beside it; fills gained `displayed_ahead_at_placement`, because
 `queue_ahead_at_placement` already includes the queue multiplier; and
 `seconds_resting` now starts when the order becomes live rather than when it was
 placed. In `exit_compare.py` every condition now runs with simulation limits that
 cannot bind, 10,000 gross contracts and a $10,000 bankroll, and each row reports how
 often a gross or cash limit refused a quote. The default cap of 10 gross contracts
-counts both legs of a closed trip, so it stopped the join cases within minutes and
-the comparison would have measured when each case reached the cap rather than the
-exit rule. This change came after the cases and queue conditions were fixed and after
-a reviewer's run on the first recordings, with made-up market results, had reported
-contract counts and completion for the nine markets of the first three windows and
+counts both legs of a closed trip, so it stopped the join cases within minutes and the
+comparison would have measured when each case reached the cap rather than the exit
+rule. This change came after the cases and queue conditions were fixed and after a
+reviewer's run on the first recordings, with made-up market results, had reported
+contract counts and completion for the nine markets closing 22:15 to 22:45 UTC;
 settlement figures under both outcomes for two markets (Solana closing 22:30 and
-Bitcoin closing 23:00); the cases, queue conditions and pairs are unchanged. The
+Bitcoin closing 23:00); for Bitcoin closing 23:00, the skew and floor cases' contract
+counts and refused quotes with the cap and without it, and the cash the join case had
+left with the cap lifted, which is why the bankroll was raised as well; and the profit
+of each trip of a three-contract join run on Ether closing 22:30. From the same
+recordings it reported queue medians at fill, exit rounds by basis, planned stops, and
+how often the floor priced or released an exit. Before that, a check run at 22:24 UTC
+on the three markets closing 22:15, under the old limits and before any had settled,
+had printed fill counts and exit rounds by basis for every case and, for two cases,
+contract counts, open entries and trips by basis, from which their completion follows,
+but no profit figure. The cases, queue conditions and pairs are unchanged. The
 300-second span screen was likewise added after a first run on the three one-minute
 captures of the 22:00 UTC window, which gave no fill in any case. The comparison's
 outputs changed with these fixes: its queue figures are the displayed size
 (`displayed_ahead_opening` and `_closing`, with the modelled queue beside the
-displayed one in `fills.csv`); every figure has a twin for entries between 10 and 90
-cents, the band of section 6's headline table; captures are found by name in the
-recording's own folder, and those that cannot be read are listed instead of dropped;
-intervals share their draws per window count, as `round_trips.py` does; and `tapes`
-writes temporary files, fails when it saves no market, and lists the markets it did
-not save.
+displayed one in `fills.csv`); the four figures of each row (the settlement result per
+contract and per entry contract, the trips' cents per closed contract and completion)
+and, since the second pass below, each paired difference have a twin for entries
+between 10 and 90 cents, the band of section 6's headline table; captures are found by
+name in the recording's own folder, and those that cannot be read are listed instead
+of dropped; intervals share their draws per window count, as `round_trips.py` does;
+and `tapes` writes temporary files, fails when it saves no market, and lists the
+markets it did not save.
 
 The same review corrected `window_capture.py`, after the experiment's windows had
 begun to be recorded; all of them were recorded by the earlier version. Its journal
@@ -581,3 +592,12 @@ busy; such a round is now neither. In the experiment's recording no window went 
 without a line, `--min-left` kept its default of 60 seconds, and no line was ended by
 a Ctrl-C. The abandoned first run at 22:00 UTC, kept in its own folder, was stopped
 inside its fifth round and reports five rounds done where four were complete.
+
+The same pass corrected `exit_compare.py`. A run the backtester stops with an error
+now names its market, capture, case and condition; `tapes` lists an unreadable capture
+of a market that has a readable one as excluded rather than skipped, and its error
+counts both; and the paired differences gained their twin for entries between 10 and
+90 cents, before any comparison was run on the full recording. The list above of what
+was seen before the limits changed was corrected too: it had named the first three
+windows, where the nine markets close 22:15 to 22:45, and had left out everything
+after the settlement figures.

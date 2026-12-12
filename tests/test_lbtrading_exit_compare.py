@@ -310,12 +310,24 @@ class CompareTest(TestCase):
 
     def test_a_failed_run_leaves_no_output_folder(self):
         folder = write_recording(self.root / "outside", [(900, {"KXBTC15M-W1": FRAMES}, {})], {"KXBTC15M-W1": "yes"})
-        # A print outside its frame's trade window passes read_capture but not the maker.
+        # A print outside its frame's trade window passes read_capture but not the maker, and the
+        # error names the run that failed.
         rewrite(folder / "production" / "capture-KXBTC15M-W1.jsonl",
                 lambda events: events[2]["trades"][0].update(created_time=stamp(500)))
-        with self.assertRaisesRegex(CaptureError, "outside"):
+        with self.assertRaisesRegex(CompareError, r"^KXBTC15M-W1 \(capture-KXBTC15M-W1\.jsonl\), \w+ under \w+: .*outside"):
             compare(folder, self.root / "out", workers=1, min_span=0)
         self.assertFalse((self.root / "out").exists())
+        # The command says the same, with one worker or several, on a capture long enough for its screen.
+        late = write_recording(self.root / "late", [(900, {"KXBTC15M-W1": LONG[:1] + [(400, "0.45", "0.55", [
+            ("sell", 300, "0.45", "3", "no")])]}, {})], {"KXBTC15M-W1": "yes"})
+        rewrite(late / "production" / "capture-KXBTC15M-W1.jsonl",
+                lambda events: events[2]["trades"][0].update(created_time=stamp(500)))
+        for workers in (1, 2):
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                self.assertEqual(main(["compare", str(late), str(self.root / "out"), "--workers", str(workers)]), 2)
+            self.assertRegex(error.getvalue(), r"^error: KXBTC15M-W1 \(capture-KXBTC15M-W1\.jsonl\), \w+ under \w+: .*outside")
+            self.assertFalse((self.root / "out").exists())
         # A close time that names no zone stops the maker with a ModelError, which the command reports.
         naive = write_recording(self.root / "naive", [(900, {"KXBTC15M-W1": LONG}, {})], {"KXBTC15M-W1": "yes"})
         rewrite(naive / "production" / "capture-KXBTC15M-W1.jsonl",
@@ -360,6 +372,20 @@ class CompareTest(TestCase):
         self.assertIsNotNone(lines["skew"]["cents_per_entry_contract"]["low"])
         for name in FIGURES:
             self.assertEqual(lines["skew"][name], lines["floor"][name])
+
+    def test_the_paired_difference_has_a_twin_for_the_middle_band(self):
+        rows = []
+        for number in range(1, 4):
+            floor = summary_row("floor", 900 * number, 0.30)
+            # Of the floor's 0.30 per market, 0.25 came from a trip outside the band.
+            floor["trip_total" + BAND] = 0.05
+            rows += [summary_row("skew", 900 * number, 0.10), floor]
+        paired = next(row for row in summarise(rows, resamples=0)["paired"]
+                      if (row["treated"], row["condition"], row["series"]) == ("floor", "strict", "all"))
+        self.assertEqual(paired["markets"], 3)
+        self.assertAlmostEqual(paired["dollars_per_market"]["value"], 0.20)
+        self.assertAlmostEqual(paired["dollars_per_market" + BAND]["value"], -0.05)
+        self.assertEqual(paired["dollars_per_market" + BAND]["windows"], 3)
 
     def test_no_interval_without_resamples_or_a_usable_draw(self):
         rows = [summary_row("skew", 900 * number, 0.1 * (number % 4) - 0.15) for number in range(1, 13)]
@@ -489,9 +515,26 @@ class SaveTapesTest(TestCase):
 
     def test_a_run_that_saves_no_market_is_an_error_and_leaves_no_tape(self):
         venue = FakeVenue({ticker: market(ticker, "", None) for ticker in self.markets}, self.trades)
-        with self.assertRaisesRegex(CompareError, "no market could be saved"):
+        # The missing capture and the four unsettled markets are skipped; the short capture was excluded.
+        with self.assertRaisesRegex(CompareError, r"no market could be saved \(5 skipped, 1 excluded, the first because: missing"):
             save_tapes(venue, self.root / "tapes", self.recording)
         self.assertEqual(list((self.root / "tapes").iterdir()), [])
+        # A screen that keeps nothing says what it left out.
+        short = write_recording(self.root / "short", [(900, {"KXBTC15M-A": FRAMES, "KXETH15M-A": FRAMES}, {})])
+        with self.assertRaisesRegex(CompareError, r"\(0 skipped, 2 excluded\)"):
+            save_tapes(FakeVenue(self.markets, self.trades), self.root / "none", short)
+
+    def test_an_unreadable_capture_of_a_market_with_a_readable_one_is_excluded_not_skipped(self):
+        # The market's readable capture is too short for the screen; its other capture lost its footer.
+        broken = self.recording / "production" / "capture-KXETH15M-S-2.jsonl"
+        broken.write_text(capture_text("KXETH15M-S", LONG).rsplit("\n", 2)[0] + "\n")
+        journal = self.recording / "windows.jsonl"
+        journal.write_text(journal.read_text() + json.dumps({"close_time": stamp(2700), "captures": [
+            {"ticker": "KXETH15M-S", "path": f"{STORED}/{broken.name}", "complete": False}]}) + "\n")
+        meta = save_tapes(FakeVenue(self.markets, self.trades), self.root / "tapes", self.recording)
+        self.assertNotIn("KXETH15M-S", [row["ticker"] for row in meta["skipped"]])
+        self.assertEqual(sorted((row["ticker"], row["reason"]) for row in meta["excluded"]),
+                         [("KXETH15M-S", "short"), ("KXETH15M-S", "unreadable")])
 
     def test_an_interrupted_run_leaves_nothing_round_trips_would_read(self):
         class Dropped(FakeVenue):
