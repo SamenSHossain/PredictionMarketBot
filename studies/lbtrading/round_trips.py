@@ -115,6 +115,17 @@ def maker_fee(price: float, rate: float) -> float:
     return rate * price * (1 - price)
 
 
+def charged_fee(raw: float, quantum: float = 0.0) -> float:
+    """A fill's fee rounded up to a whole number of ``quantum`` dollars (0 leaves it unrounded).
+
+    The package bills each fill's maker fee rounded up to $0.0001 (ADR-025); a cent quantum
+    is the conservative stress. A tolerance of a billionth of a quantum keeps a fee that is
+    a whole number of quanta from being raised one quantum by binary rounding.
+    """
+    _require(isfinite(raw) and raw >= 0 and isfinite(quantum) and quantum >= 0, "a fee and its quantum must not be negative")
+    return ceil(raw / quantum - 1e-9) * quantum if quantum and raw else raw
+
+
 def pair_net(buy: float, sell: float, rate: float = 0.0) -> float:
     """What one completed round trip keeps per contract: the price gap minus both maker fees."""
     return sell - buy - maker_fee(buy, rate) - maker_fee(sell, rate)
@@ -287,7 +298,8 @@ def tapes(prints: Iterable[Print]) -> dict[str, list[Print]]:
 
 # ---------------------------------------------------------------- measurements
 
-def maker_account(tape: Sequence[Print], settlement: float, oldest_first: bool = False) -> dict:
+def maker_account(tape: Sequence[Print], settlement: float, oldest_first: bool = False, fee_rate: float = 0.0,
+                  fee_quantum: float = 0.0) -> dict:
     """All maker fills of one market as a single account, each fill offset against open contracts.
 
     A print in which the taker bought NO is a maker buying YES at the print's price; a
@@ -297,17 +309,25 @@ def maker_account(tape: Sequence[Print], settlement: float, oldest_first: bool =
     Contracts still open at the end settle. ``margin + open_result`` is the making side's
     result before fees, which is minus the takers', whatever the pairing order. The order
     only moves result between the two parts: newest-first keeps quick pairs in the margin
-    and leaves stale inventory to settle.
+    and leaves stale inventory to settle. ``fees`` is what the maker fills paid at
+    ``fee_rate * p * (1 - p)`` a contract (``maker_fee``), each print's fee rounded up to
+    ``fee_quantum`` dollars (``charged_fee``; 0 leaves it unrounded); it is not taken from
+    ``margin`` or ``open_result``.
     """
+    _require(isfinite(fee_rate) and fee_rate >= 0, "the fee rate must not be negative")
+    _require(isfinite(fee_quantum) and fee_quantum >= 0, "the fee quantum must not be negative")
+    cube = SIZE_UNITS * PRICE_UNITS * PRICE_UNITS
     settle = _units(settlement, PRICE_UNITS, "settlement")
     lots: deque[list] = deque()             # [price, size, seconds] of open contracts, all bought or all sold
     long = True
     traded = paired = margin = 0
+    fees = 0.0
     held = [0, 0, 0]                        # paired contracts closed within 1, 10 and 60 seconds
     for item in tape:
         price, size = _units(item.price, PRICE_UNITS, "price"), _units(item.contracts, SIZE_UNITS, "size")
         buys = not item.yes
         traded += size
+        fees += charged_fee(size * fee_rate * price * (PRICE_UNITS - price) / cube, fee_quantum) * cube if fee_quantum else size * fee_rate * price * (PRICE_UNITS - price)
         if lots and long != buys:
             while size and lots:
                 lot = lots[0] if oldest_first else lots[-1]
@@ -328,7 +348,7 @@ def maker_account(tape: Sequence[Print], settlement: float, oldest_first: bool =
     open_result = sum(lot[1] * (settle - lot[0] if long else lot[0] - settle) for lot in lots)
     scale = SIZE_UNITS * PRICE_UNITS
     return {"contracts": traded / SIZE_UNITS, "paired": paired / SIZE_UNITS, "margin": margin / scale,
-            "open": open_size / SIZE_UNITS, "open_result": open_result / scale,
+            "open": open_size / SIZE_UNITS, "open_result": open_result / scale, "fees": fees / (SIZE_UNITS * PRICE_UNITS * PRICE_UNITS),
             "paired_within": {"1s": held[0] / SIZE_UNITS, "10s": held[1] / SIZE_UNITS, "60s": held[2] / SIZE_UNITS}}
 
 
@@ -338,7 +358,8 @@ def queue_rule(ahead: float) -> str:
 
 
 def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], lot: float = 100.0, delay: float = 0.25,
-           horizons: Sequence[float] = HORIZONS, queues: Sequence[float] = (), marks: str = MARK_LAST) -> dict[tuple, list[float]]:
+           horizons: Sequence[float] = HORIZONS, queues: Sequence[float] = (), marks: str = MARK_LAST,
+           fee_rate: float = 0.0, fee_quantum: float = 0.0) -> dict[tuple, list[float]]:
     """Every maker fill as an entry, valued with no exit and with a resting exit at each threshold.
 
     An entry is ``min(print size, lot)`` contracts at the print's price. After a maker buy
@@ -360,6 +381,11 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
     marked halfway between the last print in which takers bought and the last in which
     they sold, once both have been seen: the last print alone sits on one side of the
     spread, and a contract whose exit just filled was last traded on the exit's side.
+    With ``fee_rate`` each entry contract pays the maker fee ``fee_rate * p * (1 - p)`` at
+    its price (``maker_fee``), in every column including those with no exit, and each exit
+    contract that fills pays it at the exit price. With ``fee_quantum`` the entry's fee and,
+    at each valuation time, the fee of the contracts its exit has filled are each rounded up
+    to that many dollars (``charged_fee``), as one fill each; 0 leaves fees unrounded.
 
     Returns sums per ``(threshold, rule, maker side, band, seconds-left bucket)``:
     ``[entries, contracts, contracts a no-edge price would have completed, then filled
@@ -372,6 +398,8 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
     _require(all(isfinite(h) and h > 0 for h in horizons) and all(isfinite(q) and q > 0 for q in queues) and len(set(queues)) == len(queues),
              "horizons and queues must be positive, and no queue may be named twice")
     _require(marks in (MARK_LAST, MARK_SIDES), "open contracts are marked at the last print or between the two sides")
+    _require(isfinite(fee_rate) and fee_rate >= 0, "the fee rate must not be negative")
+    _require(isfinite(fee_quantum) and fee_quantum >= 0, "the fee quantum must not be negative")
     rules = [(THROUGH, None)] + [(queue_rule(ahead), _units(ahead, SIZE_UNITS, "queue")) for ahead in sorted(queues, reverse=True)] + [(TOUCH, 0)]
     levels = sorted(set(prices))
     ranks = [bisect_left(levels, price) for price in prices]
@@ -411,6 +439,9 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
         bought = not item.yes
         side, sign = (BOUGHT, 1) if bought else (SOLD, -1)
         band, bucket = _group(price, window.close - item.seconds)
+        entry_fee = size * fee_rate * price * (PRICE_UNITS - price) / PRICE_UNITS     # in size units times price units
+        if fee_quantum:
+            entry_fee = charged_fee(entry_fee / scale, fee_quantum) * scale
         # What an open contract is worth at each valuation time, per contract and relative to the entry.
         open_value = [sign * ((settle if times[index] + delay + horizon >= window.close else mark[index]) - price)
                       for horizon, (_, mark) in zip(horizons, later)] + [sign * (settle - price)]
@@ -418,14 +449,16 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
         cell[0] += 1
         cell[1] += size / SIZE_UNITS
         for position, value in enumerate(open_value):
-            cell[4 + 2 * position] += size * value / scale
-            cell[held + position] += size * value / scale
+            cell[4 + 2 * position] += size * value / scale - entry_fee / scale
+            cell[held + position] += size * value / scale - entry_fee / scale
         room = price if bought else PRICE_UNITS - price
         for number, (threshold, step) in enumerate(zip(thresholds, steps)):
             if not 0 < exits[index][number] < PRICE_UNITS:
                 continue
             base_through, base_at = placed[index][number]
             traded = [(rows[index][number][0] - base_through, rows[index][number][1] - base_at) for rows, _ in later]
+            level = exits[index][number]
+            exit_fee = fee_rate * level * (PRICE_UNITS - level) / PRICE_UNITS          # per filled size unit, in price units
             for name, ahead in rules:
                 cell = cells[(threshold, name, side, band, bucket)]
                 cell[0] += 1
@@ -434,8 +467,9 @@ def replay(tape: Sequence[Print], window: Window, thresholds: Sequence[float], l
                 for position, (through, at) in enumerate(traded):
                     filled = min(size, through if ahead is None else through + max(0, at - ahead))
                     cell[3 + 2 * position] += filled / SIZE_UNITS
-                    cell[4 + 2 * position] += (filled * step + (size - filled) * open_value[position]) / scale
-                    cell[held + position] += size * open_value[position] / scale
+                    paid = charged_fee(filled * exit_fee / scale, fee_quantum) * scale if fee_quantum else filled * exit_fee
+                    cell[4 + 2 * position] += (filled * step + (size - filled) * open_value[position]) / scale - (entry_fee + paid) / scale
+                    cell[held + position] += size * open_value[position] / scale - entry_fee / scale
     return dict(cells)
 
 

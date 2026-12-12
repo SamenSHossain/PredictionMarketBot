@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import inspect
 import io
 import json
+import math
 from pathlib import Path
 import random
 import sys
@@ -18,7 +19,7 @@ from taker_flow import FlowError, Print, read_prints  # noqa: E402
 import round_trips  # noqa: E402
 from round_trips import (  # noqa: E402
     BOUGHT, EARLY, HOLD, LAST, LATE, LEAST_WINDOWS, MARK_SIDES, MIDDLE, SOLD, TAIL, THROUGH, TOUCH, TripError, Window, book_top,
-    break_even_completion, choose_windows, crossings, depth_summary, event_ticker, exit_order, fetch_tapes, list_settled, listed_windows,
+    break_even_completion, charged_fee, choose_windows, crossings, depth_summary, event_ticker, exit_order, fetch_tapes, list_settled, listed_windows,
     main, maker_account, maker_fee, no_edge_completion, pair_net, queue_rule, read_depth, read_windows, replay, report, required_completion,
     sample_depth, smallest_threshold, tapes, terms, trip_value,
 )
@@ -204,6 +205,13 @@ class AccountTests(TestCase):
         self.assertEqual((account["contracts"], account["paired"], account["open"]), (35.0, 15.0, 5.0))
         self.assertAlmostEqual(account["open_result"], 5 * (0.47 - 1.0))
         self.assertEqual(account["paired_within"], {"1s": 5.0, "10s": 8.0, "60s": 15.0})
+
+    def test_fees_are_reported_apart_from_the_result(self):
+        free, charged = maker_account(self.TAPE, 1.0), maker_account(self.TAPE, 1.0, fee_rate=0.0175)
+        self.assertEqual(free["fees"], 0.0)
+        self.assertAlmostEqual(charged["fees"], sum(item.contracts * 0.0175 * item.price * (1 - item.price) for item in self.TAPE))
+        self.assertEqual({key: value for key, value in charged.items() if key != "fees"},
+                         {key: value for key, value in free.items() if key != "fees"})
 
     def test_oldest_first_moves_result_between_the_parts_only(self):
         first, last = maker_account(self.TAPE, 1.0, oldest_first=True), maker_account(self.TAPE, 1.0)
@@ -418,8 +426,93 @@ class ReplayTests(TestCase):
                     self.assertAlmostEqual(got, value, places=6, msg=key)
             self.assertGreater(len(expected), 40)
 
-    def recount(self, tape, window, thresholds, queues, lot, delay, horizons, marks):
+    def test_replay_with_a_maker_fee_equals_the_recount_and_none_changes_nothing(self):
+        # Same kind of tape, now with fractional cents; the fee is paid on every entry contract and on every filled exit contract.
+        rng = random.Random(11)
+        level, tape = 5000, []
+        for seconds in sorted(rng.randrange(0, 7200) / 8 for _ in range(300)):
+            level = min(9700, max(300, level + rng.choice((-150, -100, -10, 0, 0, 10, 100, 150))))
+            tape.append(pr(seconds, rng.random() < 0.5, rng.randrange(1, 30_000) / 100, level / 10_000))
+        window = Window("S", 900.0, float(rng.random() < 0.5))
+        thresholds, queues, lot, delay, horizons = (0.01, 0.03), (50.0, 500.0), 100.0, 0.25, (1.0, 5.0, 30.0)
+        expected = self.recount(tape, window, thresholds, queues, lot, delay, horizons, "last", fee_rate=0.0175)
+        cells = replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_rate=0.0175)
+        self.assertEqual(sorted(cells, key=repr), sorted(expected, key=repr))
+        for key, want in expected.items():
+            for got, value in zip(cells[key], want):
+                self.assertAlmostEqual(got, value, places=6, msg=key)
+        free = replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues)
+        self.assertEqual(replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_rate=0.0), free)
+        # The fee lowers every result column and leaves the counts and fills alone.
+        for key, cell in cells.items():
+            self.assertEqual([cell[index] for index in (0, 1, 2, *FILLED)], [free[key][index] for index in (0, 1, 2, *FILLED)])
+            for index in (*RESULT, *HELD):
+                self.assertLess(cell[index], free[key][index] + 1e-12)
+
+    def test_a_negative_or_unreadable_fee_rate_is_refused(self):
+        for bad in (-0.01, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                replay(self.TAPE, self.WINDOW, (0.01,), fee_rate=bad)
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                maker_account(self.TAPE, 1.0, fee_rate=bad)
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                replay(self.TAPE, self.WINDOW, (0.01,), fee_rate=0.0175, fee_quantum=bad)
+            with self.subTest(bad=bad), self.assertRaises(TripError):
+                maker_account(self.TAPE, 1.0, fee_rate=0.0175, fee_quantum=bad)
+
+    def test_a_fill_fee_is_rounded_up_to_its_quantum(self):
+        # 0.0175 * 0.5 * 0.5 = $0.004375 a contract: one contract pays $0.0044 at a centicent and $0.01 at a cent.
+        self.assertAlmostEqual(charged_fee(0.004375, 0.0001), 0.0044)
+        self.assertAlmostEqual(charged_fee(0.004375, 0.01), 0.01)
+        self.assertEqual(charged_fee(0.004375), 0.004375)
+        self.assertEqual(charged_fee(0.0, 0.01), 0.0)
+        # A fee that is already a whole number of quanta is not raised by binary rounding.
+        for whole in (0.0044, 0.0003, 0.07, 1.23):
+            with self.subTest(whole=whole):
+                self.assertAlmostEqual(charged_fee(whole, 0.0001), whole)
+        self.assertAlmostEqual(charged_fee(100 * 0.004375, 0.01), 0.44)
+
+    def test_replay_rounds_each_fill_fee_up_and_a_zero_quantum_changes_nothing(self):
+        rng = random.Random(23)
+        level, tape = 5000, []
+        for seconds in sorted(rng.randrange(0, 7200) / 8 for _ in range(250)):
+            level = min(9700, max(300, level + rng.choice((-150, -100, -10, 0, 0, 10, 100, 150))))
+            tape.append(pr(seconds, rng.random() < 0.5, rng.choice((1, 2, 3, 7, 50, 120)) + rng.randrange(0, 100) / 100, level / 10_000))
+        window = Window("S", 900.0, float(rng.random() < 0.5))
+        thresholds, queues, lot, delay, horizons = (0.01, 0.03), (50.0, 500.0), 100.0, 0.25, (1.0, 5.0, 30.0)
+        unrounded = replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_rate=0.0175)
+        self.assertEqual(replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_rate=0.0175,
+                                fee_quantum=0.0), unrounded)
+        for quantum in (0.0001, 0.01):
+            with self.subTest(quantum=quantum):
+                expected = self.recount(tape, window, thresholds, queues, lot, delay, horizons, "last", fee_rate=0.0175, quantum=quantum)
+                cells = replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_rate=0.0175,
+                               fee_quantum=quantum)
+                self.assertEqual(sorted(cells, key=repr), sorted(expected, key=repr))
+                for key, want in expected.items():
+                    for got, value in zip(cells[key], want):
+                        self.assertAlmostEqual(got, value, places=6, msg=key)
+                    # Rounding up only lowers results; counts and fills stay as they were.
+                    self.assertEqual([cells[key][index] for index in (0, 1, 2, *FILLED)], [unrounded[key][index] for index in (0, 1, 2, *FILLED)])
+                    for index in (*RESULT, *HELD):
+                        self.assertLess(cells[key][index], unrounded[key][index] + 1e-12)
+        # With no fee rate there is nothing to round.
+        free = replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues)
+        self.assertEqual(replay(tape, window, thresholds, lot=lot, delay=delay, horizons=horizons, queues=queues, fee_quantum=0.01), free)
+
+    def test_the_account_rounds_each_print_fee_up(self):
+        free = maker_account(self.TAPE, 1.0, fee_rate=0.0175)
+        self.assertEqual(maker_account(self.TAPE, 1.0, fee_rate=0.0175, fee_quantum=0.0), free)
+        cent = maker_account(self.TAPE, 1.0, fee_rate=0.0175, fee_quantum=0.01)
+        want = sum(charged_fee(item.contracts * 0.0175 * item.price * (1 - item.price), 0.01) for item in self.TAPE)
+        self.assertAlmostEqual(cent["fees"], want)
+        self.assertGreater(cent["fees"], free["fees"])
+        self.assertEqual({key: value for key, value in cent.items() if key != "fees"}, {key: value for key, value in free.items() if key != "fees"})
+
+    def recount(self, tape, window, thresholds, queues, lot, delay, horizons, marks, fee_rate=0.0, quantum=0.0):
         expected = {}
+        fee = lambda price: fee_rate * price * (1 - price)  # noqa: E731
+        bill = lambda raw: (math.ceil(raw / quantum - 1e-9) * quantum if quantum and raw else raw)  # noqa: E731
         for item in tape:
             bought, size = not item.yes, min(item.contracts, lot)
             sign = 1 if bought else -1
@@ -438,9 +531,10 @@ class ReplayTests(TestCase):
             hold = expected.setdefault((None, HOLD, *where), [0.0] * 15)
             hold[0] += 1
             hold[1] += size
+            entry_fee = bill(size * fee(item.price))
             for position, (value, _) in enumerate(states):
-                hold[RESULT[position]] += size * value
-                hold[HELD[position]] += size * value
+                hold[RESULT[position]] += size * value - entry_fee
+                hold[HELD[position]] += size * value - entry_fee
             for threshold in thresholds:
                 level = round(item.price + sign * threshold, 4)
                 if not 0 < level < 1:
@@ -457,8 +551,8 @@ class ReplayTests(TestCase):
                         at = sum(other.contracts for other in takers if abs(other.price - level) < 1e-9)
                         filled = min(size, through if ahead is None else through + max(0.0, at - ahead))
                         cell[FILLED[position]] += filled
-                        cell[RESULT[position]] += filled * threshold + (size - filled) * value
-                        cell[HELD[position]] += size * value
+                        cell[RESULT[position]] += filled * threshold - bill(filled * fee(level)) + (size - filled) * value - entry_fee
+                        cell[HELD[position]] += size * value - entry_fee
         return expected
 
     def test_first_print_at_or_beyond_each_exit(self):
