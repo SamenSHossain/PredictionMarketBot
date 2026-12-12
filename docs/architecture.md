@@ -288,6 +288,9 @@ python3 studies/lbtrading/all_markets.py books data/exp6/sample
 python3 studies/lbtrading/all_markets.py places data/exp6/sample
 python3 studies/lbtrading/all_markets.py null-check data/exp6/sample
 python3 studies/lbtrading/all_markets.py report data/exp6/sample --workers 4 > data/exp6/report.json
+python3 studies/lbtrading/all_markets.py scan data/exp6/confirm_universe --first 1795719173 --last 1796323972
+python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads>
+python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6/confirm_report.json
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
@@ -339,16 +342,31 @@ market in fetch order with its anchored hour, hits and weight. `fetch` adds
 `tapes/<ticker>.csv` (every print but block trades, oldest first, in the columns
 `round_trips.py` saves), `fee_changes.jsonl` (the venue's fee history at the start and
 end of each run), `events.json` (each audited event's fee override, or why it could not
-be read) and `fetch_log.jsonl` (one line per attempt: saved, failed with its reason, or
-over the page cap with the listed volume), and skips what is saved or settled, so a run
-that stops can be started again. `books` appends one session's rows to `depth.csv`
-(the columns of `round_trips.py depth` and the session's start) and the session's
-choices, counts and failures to `books_meta.json`. `places` writes `places.json` (each
-series' place, the place one step back, and the books behind it) from the sessions that
-count; its SHA-256 is committed before `report` runs. `null-check` writes
-`null_check.json`. `report` needs `places.json`, replays only tapes that the fetch log
-records as saved, and prints the reading, the pooled row, the sensitivities, the
-exploratory rows and the maker account.
+be read), `fetch_log.jsonl` (one line per attempt: saved, failed with its reason, or
+over the page cap with the listed volume) and `fetch_meta.json` (the run's counts, with
+the markets left and those still to try). It skips what is saved or settled (a tape over
+the page cap, or a market that failed in two runs), so a run that stops can be started
+again; a line cut off by a stopped run is skipped and the next run starts on a new line.
+`books` appends one session's rows to `depth.csv` (the columns of `round_trips.py depth`
+and the session's start) and the session's choices, counts (with each chosen market's
+status) and failures to `books_meta.json`. `places` writes `places.json`: each series'
+place, the place one step back and the books behind it, from every row of the sessions
+that `books_meta.json` records as finished, with the sessions that count deciding only
+whether a series has books from two of them; it also records the sample's SHA-256, the
+sessions read, finished and counted, and the rows that could not be read. Its SHA-256 is
+committed before `report` runs. `null-check` writes `null_check.json`: for each shape,
+how often the reading finds a lead or a count above its null, and the leads and smallest
+p-value of each run. `report` needs `places.json` and a saved fee history. It replays
+every tape on disk, counts a market lost when its tape is over the cap, it failed in two
+runs or its fee is refused, and not finished while `fetch` would still try it, and
+refuses frozen places it did not replay. With another sample's `places.json` (the
+confirmation week) a series that file does not place is placed last and counted. It
+prints the reading, the pooled row, the exploratory sensitivities (the block ones re-read
+only the primary read set), the exploratory rows, the maker account, and whether it ran
+at the frozen settings. `confirm` reads the period's leads in the confirmation week's
+report: drawn as the same kind of stratum, read with a lower quantile above zero, at the
+same `places.json`, and Holm over all of the period's leads at 0.025, a lead not read
+there entering with p = 1.
 Results, verification status and limits are in
 [the 2026-12-10 research note](research-2026-12-10.md).
 

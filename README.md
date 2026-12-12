@@ -323,3 +323,4 @@ Current code slices and suggested commit messages:
 - Round-trip fees: `Charge maker fees in the round-trip replay, rounded per fill`
 - Experiment 6 rule: `Freeze experiment 6's rule before fetching any tape (ADR-036)`
 - Experiment 6 code: `Add experiment 6's sample, fetch, book sessions and frozen reading`
+- Experiment 6 review fixes: `Apply experiment 6's code review before any replay`

@@ -755,3 +755,95 @@ Costs and limits:
 - A confirmed lead is a lead for demo-only testing, not a profitability claim.
 
 See section 8 of [the research note](research-2026-12-10.md).
+
+### Amendment, 2026-12-12, before any replay
+
+Recorded before any tape was replayed and before `places.json` was frozen. Nothing of the
+replay had been seen, only the fetch's progress and book session 1.
+
+**Null check.** First run 20:38 UTC; rerun 21:26 UTC with the added fields, the first run's
+fields identical. 200 runs of each shape, 4,000 draws, on the drawn strata, hours and
+weights (sample `382301f9…`):
+
+| No-edge shape | Runs with a lead | Mean leads | Strata read | Read strata with lower quantile above zero | Runs whose count beats the null's 95th |
+|---|---|---|---|---|---|
+| Normal shocks | 21.5% | 0.255 | 42.1 | 2.1% | 7.0% |
+| Rare loss: +0.5 cents 95% of the time, −9.5 cents otherwise | 58.0% | 0.97 | 42.2 | 5.7% | 56.0% |
+
+The reading is anti-conservative.
+- With no edge, a run shows a lead 21.5% to 58% of the time, against the 10% that
+  Benjamini-Hochberg aims at.
+- Under rare losses, the count is no evidence.
+- The smallest p-value the draws allow (1/4,001) is reached in 13 of 200 normal runs and
+  41 of 200 rare-loss runs, so no threshold on these draws is calibrated.
+
+The rule is not changed. A lead in the period is weak evidence on its own; only
+confirmation counts. In the confirmation week, a stratum with no edge has its lower
+quantile above zero about 2.1% (normal) to 5.7% (rare loss) of the time, so that is
+roughly the confirmation's error rate per lead, above the nominal 1.25%. A micro round
+trip earns small gains with rare large losses, the rare-loss shape, which one week of 30
+draws a stratum may not see.
+
+**Book session 1.** It ran 2026-12-12 20:19:29 to 20:35:05 UTC with 10 reads and no failed
+listing.
+- 145 drawn series were listed. 91 had books chosen: 43 of 57 series strata, 29 of 34
+  drawn pooled series and 19 of 54 context series.
+- The reads covered 391 markets and wrote 3,882 rows.
+- 28 market reads had a side empty or crossed.
+
+Session 2 runs on 2026-12-13 UTC, at least three hours after session 1.
+
+**Corrections from the code review.** Four reviewers covered rule fidelity, statistics,
+mechanics and tests. Each correction changes only what it says.
+- Fees. On the saved history no drawn market is refused, and none of the 60 events read
+  names a fee key.
+  - Only changes scheduled up to the series listing's read (2026-12-12 18:55:09 UTC)
+    count; a later change touched neither the market nor the listing.
+  - A change that repeats the fee in force is no change.
+  - A change strictly between a market's open and close refuses the market; one at the
+    close comes after it.
+  - A change without a readable time refuses the market.
+  - Empty event values are absent; an event naming only one of type and multiplier refuses
+    its market.
+- Fetch.
+  - A market that failed in two runs is left, whatever the failure; the rule named only a
+    volume mismatch.
+  - A complete tape that ends exactly at the page cap is saved.
+  - A line cut off by a stopped run is skipped, and the next run starts on a new line
+    (fetch log, fee history and depth file).
+  - Every drawn ticker is checked before any request; all 1,762 pass.
+  - `fetch_meta.json` counts the markets left and those still to try.
+- Report.
+  - A tape on disk counts as saved: it is written whole, after the volume check.
+  - A market with no tape that `fetch` would still try is not finished: its stratum is
+    incomplete, and the market is not counted lost. Lost means over the page cap, failed in
+    two runs, or a refused fee.
+  - Frozen places must be among the replayed queues, and a fee history must have been
+    saved. The report records whether it ran at the frozen settings.
+  - Context strata get point values only, as the rule says. An interval for which no draw
+    holds entries is empty.
+  - The sensitivities are labelled exploratory ("would pass lead tests"). The 6-hour and
+    UTC-day block sensitivities re-read only the primary read set, without the gate, which
+    no UTC day could pass.
+  - A relative universe path not found from the working directory is read under the
+    repository root.
+- Places, decided before `places.json` is frozen.
+  - Every row of a session that `books_meta.json` records as finished with ten reads enters
+    `place_in_queue`, as the rule's "all of a series' rows" says.
+  - Rows of a stopped session, and rows that cannot be read, are left out and counted.
+  - The two-session test counts only sessions on different UTC days at least three hours
+    apart.
+  - With the two planned sessions none of this changes anything.
+  - From session 2, each chosen market's status is recorded.
+- Confirmation (`confirm`).
+  - The confirmation week's sample is replayed at the period's `places.json` (the same
+    SHA-256). A drawn series that file does not place is placed last, and counted.
+  - A lead is confirmed when it is drawn there as the same kind of stratum and read with
+    its lower quantile above zero, and Holm over all of the period's leads rejects at
+    0.025. A lead not read enters Holm with p = 1.
+
+**Left as it is.** The exit is charged as one fill per valuation time, not one per print. In
+the reviewer's example (100 contracts filled at 0.51 by ten prints), at $0.0001 the
+confirmatory cell overstates the result by 0.0006 cents per entry contract; at the cent
+the overstatement is 0.06 cents. The cent stress therefore understates the fee and is not
+a conservative bound.
