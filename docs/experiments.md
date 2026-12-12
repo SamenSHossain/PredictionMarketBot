@@ -188,6 +188,11 @@ midpoint gains as withdrawable profit.
 
 ## Test a separate probability forecast
 
+The [window-contract forecast bridge](window-forecasts.md) generates this format
+from a timestamped underlying-index recording using Challenge 1's pricing model.
+It supports point and averaged fixings and checks input availability against every
+successful frame of a capture. The runnable example uses synthetic reference data.
+
 The maker backtest accepts the same timestamped forecast format as demo. It uses only
 the newest prediction available at each observation. Missing/stale predictions pause
 quoting without falling back to book estimates. An order expires no later than its

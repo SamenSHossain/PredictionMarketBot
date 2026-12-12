@@ -248,12 +248,14 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 
 `studies/lbtrading/` holds research that is deliberately not part of the package
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
-cannot place orders. Each file runs on the standard library alone, except the two of
-experiment 5 (ADR-035), which import the package to write and read its captures.
+cannot place orders. Each file runs on the standard library alone. The capture and
+comparison scripts of experiment 5 (ADR-035) and the reference-forecast bridge
+(ADR-038) also import the local package to read or write its research formats.
 
 | File | Purpose |
 | --- | --- |
 | `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
+| `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
 | `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |

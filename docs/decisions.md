@@ -863,3 +863,21 @@ the current-default mean under each stress. It improves the tighter policy under
 normal timing but reverses under slow execution. Retain the microprice default.
 The next pricing change needs new events/days recorded after its hypothesis and
 settings are fixed. See [the result and reproduction command](research-2026-12-12.md).
+
+## ADR-038 — Connect the window model through causal forecast files
+
+Accepted 2026-12-12. Reuse the study's `WindowContract` math in a standalone forecast
+exporter. Match one capture's ticker and closing time to explicit fixing schedules,
+require the exact already-due fixing observations and a fresh index tick available
+at every successful book observation, and require volatility to have been declared
+by that decision. Missing inputs fail export. Never fill missing fixings from later
+prices. Keep the model outside the installed package and use its existing forecast
+interface for offline replay. Record exact input and study-source hashes.
+
+Reference prices and independently estimated volatility can supply information
+beyond the contract's own book. Their real predictive value remains unmeasured.
+The current recordings lack aligned resolution-index observations. Source freshness,
+forecast lifetime and placement latency need separate assumptions. Tests cover
+future-data independence, delayed observations, point and averaged fixings, failure
+before export, exclusive output creation and a fill through the existing backtester.
+See [the schema, example and data requirements](window-forecasts.md).
