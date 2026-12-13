@@ -343,8 +343,8 @@ each drawn market in fetch order with its anchored hour, hits and weight. `fetch
 `tapes/<ticker>.csv` (every print but block trades, oldest first, in the columns
 `round_trips.py` saves; read from `GET /markets/trades` and, when those prints fall short
 of the listed volume, from the venue's archive of prints older than its cutoff,
-`GET /historical/trades`, a print both hold counted once and refused unless both copies
-agree), `fee_changes.jsonl` (the venue's fee history at the start and
+`GET /historical/trades`, a print both hold counted once, and the market not saved unless
+both copies agree), `fee_changes.jsonl` (the venue's fee history at the start and
 end of each run), `events.json` (each audited event's fee override, or why it could not
 be read; a failed read is tried again for the event's next drawn market and by later
 runs, until 60 events have been read), `fetch_log.jsonl` (one line per attempt: saved,

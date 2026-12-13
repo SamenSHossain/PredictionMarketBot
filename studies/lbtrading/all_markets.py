@@ -20,9 +20,9 @@ the rule frozen in ``all_markets_rule.json`` before any tape was fetched:
 3. ``fetch`` saves every print of each drawn market, block trades left out and counted, only
    when the prints add up to the listed volume, reading the venue's archive of old prints
    (``/historical/trades``) when the live endpoint's fall short (ADR-036's amendment of
-   2026-12-13); a print both hold must agree in both, and each attempt records what the live
-   endpoint alone added up to. A tape over 2,000 pages, both endpoints' counted, is recorded
-   and left.
+   2026-12-13); the two copies of a print both hold must agree, and each attempt that read the
+   live endpoint to its end records what its prints added up to. A tape over 2,000 pages, both
+   endpoints' counted, is recorded and left.
    The venue's history of series fee changes is saved when a run starts and ends, and the first
    60 drawn events are read for fee overrides. A run resumes where the last one stopped.
 4. ``books`` is one session of book reads: up to 5 open two-sided markets of each drawn series
@@ -503,8 +503,9 @@ def _settled_failures(directory: Path, max_pages: int, live_only: bool = False) 
     """Drawn markets not to read again, and why: a tape over a page cap of at least ``max_pages``, or one that failed for a fixed reason in two runs.
 
     A run tries a market at most once, so two failed lines are two runs. A tape whose prints did not
-    add up to the listed volume, one with a print ``report`` could not read, or one the venue refused
-    (a status below 500 other than 429) is tried twice, then left. Requests that kept failing (no answer
+    add up to the listed volume, one with a print ``report`` could not read, one whose copies of a
+    print both endpoints hold disagree, or one the venue refused (a status below 500 other than 429)
+    is tried twice, then left. Requests that kept failing (no answer
     after the reader's tries) are retried in every run, as the rule asks. A line cut off by a stopped
     run is skipped. Every volume mismatch logged by a run before the amendment of 2026-12-13 (its
     line has no ``historical_pages``; those runs read only ``/markets/trades``) does not count, short
@@ -536,16 +537,20 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
     is not read again. Prints are read from ``GET /markets/trades`` and, when those fall short
     of the listed volume, from ``GET /historical/trades``, the venue's archive of prints older
     than its cutoff (amendment of 2026-12-13). A print both endpoints hold (the same
-    ``trade_id``) counts once, and its two copies must agree on time, side, size, price, ticker
-    and whether it is a block trade, or the market fails. Each attempt's line records the
+    ``trade_id``) counts once, and its two copies must agree or the market fails: a print on
+    time, side, size, price and ticker, and a block trade, which no tape keeps, on its size and
+    on being a block trade. Each live copy is compared once. An archive copy that could not be
+    saved (another ticker, a time without a zone) fails the market with its own reason, and a
+    tape that reaches the page cap without adding up to the listed volume is over the cap,
+    whatever its copies. A disagreement is a fixed failure. Each attempt's line records the
     archive's pages (``historical_pages``) and, once ``/markets/trades`` has been read to its
     end, the contracts its prints add up to, block trades included (``live_contracts``); a
     saved tape's line also records the prints, block trades included, that only the archive
     held (``historical_prints``) and the prints both endpoints held (``prints_in_both``). The
     saved line is written before the tape is renamed into place, so a run stopped in between
     leaves a line without a tape, and the next run reads the market again. Block trades,
-    agreed off the book, neither come from resting
-    orders nor fill them: they are left out of the tape and counted. A tape longer than
+    agreed off the book, neither come from resting orders nor fill them: they are left out of
+    the tape and counted. A tape longer than
     ``max_pages`` pages of 1,000 prints, both endpoints' pages counted (unless its prints
     already add up to the listed volume), is recorded as over the cap and not read again
     unless ``max_pages`` grows. A market that fails in a run (prints short of or beyond the
@@ -616,13 +621,14 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
                             identifier = trade["trade_id"]
                             block = trade.get("is_block_trade") not in (False, None, "false")
                             if identifier in seen:      # repeated across pages, or held by both endpoints: counted once
-                                if archive and identifier in live_blocks:       # each live copy is compared once
+                                if archive and identifier in live_blocks:       # each live copy is compared once, then dropped
                                     in_both += 1
-                                    differing += not block or Decimal(str(trade["count_fp"])) != live_blocks.pop(identifier)
+                                    live_size = live_blocks.pop(identifier)
+                                    differing += not block or Decimal(str(trade["count_fp"])) != live_size
                                 elif archive and identifier in live_rows:
                                     in_both += 1
-                                    differing += block or (_print_key(round_trips._saved_print(close, ticker, trade))
-                                                           != _print_key(live_rows.pop(identifier)))
+                                    live_row = live_rows.pop(identifier)
+                                    differing += block or _print_key(round_trips._saved_print(close, ticker, trade)) != _print_key(live_row)
                                 continue
                             seen.add(identifier)
                             archive_prints += archive
@@ -691,14 +697,22 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
     return meta
 
 
+def _last_saved(directory: Path) -> dict[str, dict]:
+    """Each ticker's last saved line: the one whose tape is on disk, when there is one.
+
+    The saved line is written before its tape, so a run stopped in between leaves a line without a
+    tape, and the market's next save adds a second line.
+    """
+    return {entry["ticker"]: entry for entry in _log_entries(directory) if entry.get("status") == "saved" and "ticker" in entry}
+
+
 def _archived(directory: Path) -> set[str]:
-    """Tickers with a saved line counting prints, block trades included, that only ``/historical/trades`` served.
+    """Tickers whose last saved line counts prints, block trades included, that only ``/historical/trades`` served.
 
     For each, ``/markets/trades`` alone fell short of the listed volume. A block trade is left out of
     the tape, so such a tape may hold no archived print at all.
     """
-    return {entry["ticker"] for entry in _log_entries(directory)
-            if entry.get("status") == "saved" and "ticker" in entry and entry.get("historical_prints", 0) > 0}
+    return {ticker for ticker, entry in _last_saved(directory).items() if entry.get("historical_prints", 0) > 0}
 
 
 def _short_live(directory: Path, listed: dict[str, Decimal]) -> set[str]:

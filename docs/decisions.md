@@ -978,26 +978,35 @@ entry is the change.
   it, which the archive cannot mend.
 - The 2,000-page cap counts both endpoints' pages. A short tape whose live pages already
   reach the cap is over the cap.
-- A print both endpoints hold must agree in both: time, taker side, size, price, ticker
-  and whether it is a block trade, compared as values, so a time or number spelled
-  differently still agrees. If any differs, the market fails, and its line says how many
-  did. This checks, on every tape that used the archive, the premise that the two
-  endpoints serve the same prints.
+- The two copies of a print both endpoints hold must agree, compared as values, so a time
+  or number spelled differently still agrees: a print on time, taker side, size, price and
+  ticker; a block trade, which no tape keeps, on its size and on being a block trade. If
+  any differs, the market fails, its line says how many did, and the failure is a fixed
+  one: tried twice, then left. Each copy is compared once, however often the archive
+  repeats it. An archive copy that could not be saved (another ticker, a time without a
+  zone) fails the market with its own reason, and a tape that reaches the page cap without
+  adding up to the listed volume is recorded as over the cap, whatever its copies. This
+  checks the premise that the two
+  endpoints serve the same prints on the prints both hold (`prints_in_both` counts them);
+  a tape whose endpoints share no print is not checked.
 - Each attempt's line records the archive's pages (`historical_pages`) and, once
   `/markets/trades` has been read to its end, the contracts its prints add up to, block
   trades included (`live_contracts`). A saved tape's line also records the prints, block
   trades included, that only the archive held (`historical_prints`; a block trade is left
   out of the tape, so such a tape may hold no archived print), and the prints both
   endpoints held (`prints_in_both`). `fetch_meta.json` counts the saved tapes that needed
-  archived prints (`tapes_with_archived_prints`).
+  archived prints (`tapes_with_archived_prints`), each by its last saved line.
 - The saved line is written before the tape is renamed into place, so a run stopped in
-  between leaves a line without a tape, and the next run reads the market again. (Before,
+  between leaves a line without a tape, and the next run reads the market again and writes
+  a second saved line: a market's last saved line is the one whose tape is on disk. (Before,
   a stop there left a tape with no record of whether it needed the archive. None of the
   1,689 tapes saved before this change lacks its line.)
 - A tape with archived prints is saved sorted by parsed print time: the venue spells
   fractions of a second with 3 to 6 digits, so the text does not sort. Prints of one
-  instant keep the order a tape from the live endpoint alone would give them. A tape read
-  from the live endpoint alone is written exactly as before.
+  instant from one endpoint keep the order a tape from that endpoint alone would give
+  them; prints of one instant held by different endpoints are saved archive first, as if
+  the archive's list, newest first, followed the live one. A tape read from the live
+  endpoint alone is written exactly as before.
 - A volume mismatch logged by a run that read only `/markets/trades` (a line without
   `historical_pages`) no longer counts toward leaving a market, whether its prints fell
   short of the listed volume or went beyond it. The nine left markets, and the others that

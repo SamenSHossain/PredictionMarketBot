@@ -18,7 +18,7 @@ from unittest import TestCase, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
 
-from taker_flow import FlowError, Print  # noqa: E402
+from taker_flow import FlowError, Print, read_prints  # noqa: E402
 import all_markets  # noqa: E402
 from all_markets import (  # noqa: E402
     HOUR, KEEP_FIELDS, TRADE_FIELDS, books, chunk_bounds, draw, fee_changes, fetch, main, maker_rate, place_in_queue,
@@ -951,6 +951,157 @@ class FetchTests(TestCase):
             fetch(FakeReader(self.handler({"AAA-1": live, "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}, {"AAA-E": {"event_ticker": "AAA-E"}},
                                           archive={"AAA-1": older})), folder, progress=said.append)
         self.assertEqual(said, ["AAA-1: 2 prints in 2 pages, 1 of them archived", "AAA-2: 1 prints in 1 pages"])
+
+    def test_a_close_time_sample_json_holds_as_a_float_is_saved_as_whole_seconds_that_read_prints_reads(self):
+        # draw writes close_ts as _stamp's float; a tape whose slot_ts read '...0.0' would be refused by read_prints for good.
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [{**self.drawn("AAA-1", "1.00"), "close_ts": float(FIRST + 60)}])
+            fetch(FakeReader(self.handler({"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")]}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["slot_ts"] for row in csv.DictReader(handle)], [str(FIRST + 60)])
+            self.assertEqual([item.slot for item in read_prints(tape_path(folder, "AAA-1"))], [FIRST + 60])
+
+    def test_every_live_print_the_archive_also_holds_is_compared_the_newest_included(self):
+        live = [trade("AAA-1", FIRST - 10 * index, True, 1, 0.5, f"t{index}") for index in range(3)]     # t0, the newest, to t2
+        old = trade("AAA-1", FIRST - 100, True, 1, 0.5, "old")
+        cases = {"the same copies": (live + [old], ("saved", 3, 1)),
+                 "the newest differs": ([{**live[0], "yes_price_dollars": "0.5100"}] + live[1:] + [old], ("failed", f"1 {all_markets.DIFFERING}"))}
+        for label, (older, expected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "4.00")])
+                fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+                line = self.ticker_lines(folder)[0]
+                got = (line["status"], line["prints_in_both"], line["historical_prints"]) if line["status"] == "saved" else (line["status"], line["reason"])
+                self.assertEqual(got, expected)
+
+    def test_a_print_whose_block_flag_is_the_text_false_or_absent_is_not_a_block_trade(self):
+        spelled = {**trade("AAA-1", FIRST, True, 1, 0.5, "text"), "is_block_trade": "false"}
+        absent = trade("AAA-1", FIRST - 10, True, 1, 0.5, "absent")
+        del absent["is_block_trade"]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            fetch(FakeReader(self.handler({"AAA-1": [spelled, absent]}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["prints"], line["block_trades_left_out"]), ("saved", 2, 0))
+
+    def test_a_block_trade_the_live_endpoint_repeats_is_compared_with_the_archives_copy_and_only_there(self):
+        block = {**trade("AAA-1", FIRST - 20, False, 5, 0.4, "block"), "is_block_trade": True}
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), block, dict(block)]          # pages [t0, block], [block]
+        old = trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")
+        cases = {"not archived": ([old], ("saved", 0)), "the same copy archived": ([dict(block), old], ("saved", 1)),
+                 "archived with another size": ([{**block, "count_fp": "6.00"}, old], ("failed", f"1 {all_markets.DIFFERING}"))}
+        for label, (older, expected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "10.00")])                     # 1 + 5 + 4, each print once
+                fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+                line = self.ticker_lines(folder)[0]
+                self.assertEqual((line["status"], line.get("prints_in_both", line.get("reason"))), expected)
+
+    def test_a_block_trade_the_archive_repeats_across_its_pages_is_compared_and_counted_once(self):
+        shared = {**trade("AAA-1", FIRST - 20, False, 5, 0.4, "shared"), "is_block_trade": True}      # held by both endpoints
+        only = {**trade("AAA-1", FIRST - 60, False, 7, 0.4, "only"), "is_block_trade": True}           # held by the archive alone
+        old = trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "17.00")])                         # 1 + 5 + 7 + 4
+            archive = {"AAA-1": [shared, only, dict(shared), dict(only), old]}          # pages [shared, only], [shared, only], [old]
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive=archive)), folder)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["prints_in_both"], line["historical_prints"], line["block_trades_left_out"]),
+                             ("saved", 1, 2, 2))
+
+    def test_a_differing_print_fails_the_market_as_differing_even_when_the_volume_does_not_add_up(self):
+        shared = trade("AAA-1", FIRST - 10, True, 2, 0.5, "both")
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared]
+        older = [{**shared, "count_fp": "3.00"}, trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")]
+        for listed in ("8.00", "100.00"):                                              # 1 + 2 + 4 is 7: the volume misses too
+            with self.subTest(listed=listed), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", listed)])
+                fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+                line = self.ticker_lines(folder)[0]
+                self.assertEqual((line["status"], line["reason"]), ("failed", f"1 {all_markets.DIFFERING}"))
+
+    def test_each_differing_print_is_counted_once_however_often_the_archive_repeats_it(self):
+        shared = trade("AAA-1", FIRST - 10, True, 2, 0.5, "both")
+        other = trade("AAA-1", FIRST - 15, False, 3, 0.6, "other")
+        block = {**trade("AAA-1", FIRST - 20, False, 5, 0.4, "block"), "is_block_trade": True}
+        old = trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared, other, block]
+        cases = {"a print the archive calls a block trade, twice": ([{**shared, "is_block_trade": True}, old, {**shared, "is_block_trade": True}], 1),
+                 "a block trade the archive does not call one, twice": ([{**block, "is_block_trade": False}, old, {**block, "is_block_trade": False}], 1),
+                 "another size, twice": ([{**shared, "count_fp": "9.00"}, old, {**shared, "count_fp": "9.00"}], 1),
+                 "two prints that differ": ([{**shared, "count_fp": "9.00"}, {**other, "taker_outcome_side": "yes"}, old], 2)}
+        for label, (older, count) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "15.00")])                     # 1 + 2 + 3 + 5 + 4
+                fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+                self.assertEqual(self.ticker_lines(folder)[0]["reason"], f"{count} {all_markets.DIFFERING}")
+
+    def test_each_market_of_a_run_is_compared_on_its_own(self):
+        tapes, archive = {}, {}
+        for ticker, differ in (("AAA-1", True), ("AAA-2", False), ("AAA-3", False)):
+            shared = trade(ticker, FIRST - 10, True, 2, 0.5, f"{ticker}-both")
+            tapes[ticker] = [trade(ticker, FIRST, True, 1, 0.5, f"{ticker}-t0"), shared]
+            archive[ticker] = [{**shared, "count_fp": "3.00"} if differ else shared, trade(ticker, FIRST - 50, False, 4, 0.3, f"{ticker}-old")]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn(ticker, "7.00") for ticker in tapes])
+            fetch(FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive=archive)), folder)
+            got = [(line["ticker"], line["status"], line.get("prints_in_both"), line.get("reason")) for line in self.ticker_lines(folder)]
+            self.assertEqual(got, [("AAA-1", "failed", None, f"1 {all_markets.DIFFERING}"), ("AAA-2", "saved", 1, None),
+                                   ("AAA-3", "saved", 1, None)])
+
+    def test_a_tape_that_reaches_the_page_cap_in_the_archive_is_over_the_cap_whatever_its_copies(self):
+        shared = trade("AAA-1", FIRST - 10, True, 2, 0.5, "both")
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared]
+        older = [{**shared, "count_fp": "3.00"}] + [trade("AAA-1", FIRST - 50 - index, False, 1, 0.3, f"old{index}") for index in range(5)]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "9.00")])                          # 1 + 2 + 5 + 1 more than the archive gives
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder, max_pages=2)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["pages"], line["historical_pages"], line["live_contracts"], "reason" in line),
+                             ("over the page cap", 2, 1, "3.00", False))
+
+    def test_an_archive_only_and_a_live_only_print_of_one_instant_are_saved_archive_first(self):
+        live, older = [trade("AAA-1", FIRST, True, 1, 0.5, "L")], [trade("AAA-1", FIRST, True, 1, 0.5, "H")]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["H", "L"])
+
+    def test_an_archive_copy_that_could_not_be_saved_fails_the_market_with_its_own_reason(self):
+        shared = trade("AAA-1", FIRST - 10, True, 2, 0.5, "both")
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared]
+        old = trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")
+        for label, copy in {"another ticker": {**shared, "ticker": "AAA-9"}, "a time without a zone": {**shared, "created_time": "1970-01-12T17:59:50"}}.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "7.00")])
+                fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": [copy, old]})), folder)
+                line = self.ticker_lines(folder)[0]
+                self.assertEqual(line["status"], "failed")
+                self.assertNotIn(all_markets.DIFFERING, line["reason"])
+
+    def test_the_tape_on_disk_is_the_last_saved_lines(self):
+        lines = {"archived, then from the live endpoint alone": ([{"historical_prints": 3}, {"historical_prints": 0}], set()),
+                 "from the live endpoint alone, then archived": ([{"historical_prints": 0}, {"historical_prints": 3}], {"AAA-1"})}
+        for label, (saves, expected) in lines.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                log = [{"ticker": "AAA-1", "status": "saved", "pages": 1, "historical_pages": 1, **save} for save in saves]
+                (folder / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in log))
+                self.assertEqual(all_markets._archived(folder), expected)
+                self.assertEqual(all_markets._last_saved(folder)["AAA-1"]["historical_prints"], saves[-1]["historical_prints"])
 
 
 class FeeTests(TestCase):
