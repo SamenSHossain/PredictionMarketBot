@@ -1132,3 +1132,20 @@ connection. An independently retained manifest hash lets a teammate check
 a transferred copy. Skip generated Python bytecode caches. Keep old reports
 available with an explicit legacy status when there is no manifest. This
 adds a sequential read of the report and keeps backup policy separate.
+
+## ADR-054 — Checkpoint one research queue for portable recovery
+
+Accepted 2026-12-13. With the worker paused under its normal lock, read the
+job records and stream entries together in a Redis transaction. Copy
+referenced inputs and each recorded job's run files. Record a SHA-256 for
+every copied file and verify any existing completed report manifest.
+Preserve jobs with published results even when their original inputs have
+been removed. Require matching input bytes for jobs still awaiting work.
+
+Restore into a new directory and empty namespace. Check all copied bytes
+before making the queue visible. Preserve attempts and restore outstanding
+deliveries in order as queued work. The existing result marker handles an
+interruption after disk publication and before acknowledgment. Use the same
+implementation and configuration for unfinished work. This checkpoint
+covers one namespace and needs a separate copy outside the source disk
+for disk-loss recovery. Scheduling and retention stay separate.

@@ -38,6 +38,13 @@ class JobError(ValueError):
     """An operator-visible configuration or replay input problem."""
 
 
+def namespace_keys(namespace):
+    if not IDENTIFIER.fullmatch(namespace):
+        raise JobError('Invalid queue namespace')
+    stream = f'kq:{namespace}:jobs:v1'
+    return stream, f'{stream}:states', f'{stream}:root'
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -81,13 +88,9 @@ def read_configuration(path):
 
 class Queue:
     def __init__(self, redis, namespace, root, *, bind=True):
-        if not IDENTIFIER.fullmatch(namespace):
-            raise JobError('Invalid queue namespace')
         self.redis = redis
         self.root = root.resolve()
-        self.stream = f'kq:{namespace}:jobs:v1'
-        self.jobs = f'{self.stream}:states'
-        root_key = f'{self.stream}:root'
+        self.stream, self.jobs, root_key = namespace_keys(namespace)
         if bind:
             redis.set(root_key, str(self.root), nx=True)
         current_root = redis.get(root_key)

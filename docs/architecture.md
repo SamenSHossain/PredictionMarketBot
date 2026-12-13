@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-12. Working implementation, not a production trading system.
+Last updated: 2026-12-13. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -32,7 +32,7 @@ See [project status](status.md) for the current handoff.
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 | `apps/research/` | Loopback API and browser dashboard for paired replays and optional read-only Redis job inspection |
-| `apps/backend/` | Local Redis job submission and status, plus one offline comparison worker with crash recovery |
+| `apps/backend/` | Local Redis jobs, offline comparison worker, report integrity and portable queue checkpoints |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
@@ -101,6 +101,14 @@ terminal result. The manifest records SHA-256 hashes of the report files.
 The result stores the manifest hash both on disk and in Redis. Offline
 verification uses the disk result and can check a separately saved hash.
 Older jobs without a manifest remain identifiable as legacy.
+
+A [queue checkpoint](development.md#back-up-and-restore-a-queue) acquires the
+worker lock and snapshots Redis job records and stream entries in one read
+transaction. It copies referenced inputs and known jobs' run directories,
+then publishes a local manifest with per-file hashes. Restore verifies the
+copied bytes before publishing a fresh artifact directory and creating a new
+namespace. Outstanding deliveries re-enter the stream in order. Previously
+published result markers remain available for acknowledgement recovery.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.

@@ -197,8 +197,8 @@ unfinished attempt stays on disk and gets a new attempt directory.
 Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
 worker process interruptions and Redis restarts with persisted state.
-Host or disk-loss recovery and automatic cleanup of terminal job status
-and reports are open work.
+Use a [queue checkpoint](#back-up-and-restore-a-queue) for portable recovery.
+Automatic checkpoint scheduling and job retention are open work.
 
 ### Jobs in the dashboard
 
@@ -220,7 +220,7 @@ fields. The paired replay page still uses its own local run list.
 To run the Redis integration test against a dedicated test instance:
 
 ```bash
-KQ_TEST_REDIS_PORT=6379 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p test_backend_runtime.py -v
+KQ_TEST_REDIS_PORT=6379 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p 'test_backend*.py' -v
 ```
 
 ### Verify a saved report
@@ -240,6 +240,47 @@ pass it with `--expected-sha256` when checking a transferred report.
 Older jobs with no manifest return `legacy` and exit nonzero. A match
 establishes file integrity against the manifest. Keep the original capture
 and fee records separately when preserving a reproducible dataset.
+
+### Back up and restore a queue
+
+Stop the worker for this artifact root. Leave Redis up to create the
+checkpoint. Submissions made after the queue snapshot stay in the original
+queue. The destination must be a new directory outside the active runtime root.
+
+```bash
+export PYTHONPATH=src
+pm2 stop kq-research-worker
+.venv/bin/python -m apps.backend.checkpoint create data/checkpoints/research-20261213
+.venv/bin/python -m apps.backend.checkpoint verify data/checkpoints/research-20261213
+```
+
+The checkpoint contains job status, queued and pending deliveries, referenced
+inputs and run artifacts. It verifies existing completed report manifests,
+reports unavailable inputs for jobs with a published result, and requires
+original inputs for unfinished work. Keep the directory private because it
+contains capture data. Store a copy on independent storage when planning for
+disk loss. Save the returned `manifest_sha256` separately and use
+`--expected-sha256` when verifying or restoring a transferred checkpoint.
+
+Point to an available dedicated Redis instance when restoring. Use a new
+namespace and directory. This example uses the existing local Redis server
+to verify recovery in isolation:
+
+```bash
+.venv/bin/python -m apps.backend.checkpoint --namespace research-drill \
+  --root data/backend-drill restore data/checkpoints/research-20261213
+.venv/bin/python apps/backend/worker.py --namespace research-drill --root data/backend-drill health
+.venv/bin/python apps/backend/worker.py --namespace research-drill --root data/backend-drill worker --once
+```
+
+Restore requeues outstanding deliveries in saved order and preserves all
+attempt artifacts. A job with a published result can reuse that result.
+Use the same implementation and default experiment configuration as the
+snapshot before starting unfinished jobs. Historical report paths inside
+saved summaries remain as originally recorded. Report locations in job
+status stay relative to the new root. If Redis changes during publication,
+the command fails and leaves the copied tree for inspection. Checkpoint
+verification itself runs without Redis.
 
 ## Future infrastructure
 
