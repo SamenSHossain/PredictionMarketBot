@@ -19,8 +19,10 @@ the rule frozen in ``all_markets_rule.json`` before any tape was fetched:
    order in which ``fetch`` reads the markets.
 3. ``fetch`` saves every print of each drawn market, block trades left out and counted, only
    when the prints add up to the listed volume, reading the venue's archive of old prints
-   (``/historical/trades``) when the live endpoint's fall short; a tape over 2,000 pages is
-   recorded and left.
+   (``/historical/trades``) when the live endpoint's fall short (ADR-036's amendment of
+   2026-12-13); a print both hold must agree in both, and each attempt records what the live
+   endpoint alone added up to. A tape over 2,000 pages, both endpoints' counted, is recorded
+   and left.
    The venue's history of series fee changes is saved when a run starts and ends, and the first
    60 drawn events are read for fee overrides. A run resumes where the last one stopped.
 4. ``books`` is one session of book reads: up to 5 open two-sided markets of each drawn series
@@ -34,7 +36,10 @@ the rule frozen in ``all_markets_rule.json`` before any tape was fetched:
    cell (the one-cent exit at its series' place, entries between 10 and 90 cents, result at
    settlement, fees rounded up to $0.0001 a fill) on 4,000 joint draws of anchored hours: the
    gate, intervals, leads under Benjamini-Hochberg, and the count of gains against its null.
-   Every other cell, the pooled rows and the categories are exploratory or description.
+   Every other cell, the pooled rows and the categories are exploratory or description. Once
+   fetching has stopped, two readings decide leads: the primary one, ``--still-failing-lost``
+   (complete tapes), and the frozen rule's, ``--live-only --still-failing-lost`` (what
+   ``/markets/trades`` alone would give). ``settings.reading`` names a report's reading.
 
 The maker fee of a market is ``rate * multiplier * p * (1 - p)`` a contract, rounded up a fill,
 with the rate of its fee type (``round_trips.MAKER_RATES``) and the type and multiplier that the
@@ -47,7 +52,8 @@ Keyless GETs only; nothing here places an order. Standard library only, like the
     python3 studies/lbtrading/all_markets.py books data/exp6/sample          # twice, on different UTC days
     python3 studies/lbtrading/all_markets.py places data/exp6/sample
     python3 studies/lbtrading/all_markets.py null-check data/exp6/sample
-    python3 studies/lbtrading/all_markets.py report data/exp6/sample --workers 4 > data/exp6/report.json
+    python3 studies/lbtrading/all_markets.py report data/exp6/sample --still-failing-lost --workers 4 > data/exp6/report.json
+    python3 studies/lbtrading/all_markets.py report data/exp6/sample --live-only --still-failing-lost --workers 4 > data/exp6/report_live_only.json
     # Leads only: the preceding week, drawn for the leads, fetched and replayed at the period's places.
     python3 studies/lbtrading/all_markets.py scan data/exp6/confirm_universe --first 1795719173 --last 1796323972
     python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads>
@@ -111,7 +117,9 @@ RETRYABLE = "request kept failing"                # the reader's reason when the
 # venue's archive of prints older than its cutoff (GET /historical/cutoff, trades_created_ts). Amendment of 2026-12-13.
 TRADE_SOURCES = ("/markets/trades", "/historical/trades")
 SHORT = "the prints add up to"                    # how a volume mismatch's reason starts
-ARCHIVED = "its prints add up only with /historical/trades, which the rule does not name"   # lost when read live only
+ARCHIVED = "its prints from /markets/trades, the one endpoint the rule names, fall short of the listed volume"   # lost read live only
+DIFFERING = "of the prints both endpoints hold differ between them"   # how a failure on a print the two endpoints disagree on reads
+READINGS = {(False, True): "primary", (True, True): "the frozen rule", (False, False): "context", (True, False): "context"}
 FEE_QUANTUM, STRESS_QUANTUM = 0.0001, 0.01        # dollars a fill's maker fee is rounded up to; the cent is a stress
 READ_DRAWS = 4_000                                # joint draws of anchored hours
 LOW_Q, HIGH_Q = 0.0125, 0.9875                    # quantiles of the drawn ratios
@@ -498,9 +506,11 @@ def _settled_failures(directory: Path, max_pages: int, live_only: bool = False) 
     add up to the listed volume, one with a print ``report`` could not read, or one the venue refused
     (a status below 500 other than 429) is tried twice, then left. Requests that kept failing (no answer
     after the reader's tries) are retried in every run, as the rule asks. A line cut off by a stopped
-    run is skipped. A volume mismatch from a run before the amendment of 2026-12-13 read only
-    ``/markets/trades`` (its line has no ``historical_pages``) and does not count, since the archive
-    may complete the tape, unless ``live_only`` reads the sample as that one endpoint would.
+    run is skipped. Every volume mismatch logged by a run before the amendment of 2026-12-13 (its
+    line has no ``historical_pages``; those runs read only ``/markets/trades``) does not count, short
+    or beyond the listing: the amended fetch reads such a market again, from the archive too when the
+    live prints fall short. Under ``live_only``, which reads the sample as that one endpoint would,
+    they count.
     """
     over, failures, mismatches = {}, Counter(), Counter()
     for entry in _log_entries(directory):
@@ -526,9 +536,15 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
     is not read again. Prints are read from ``GET /markets/trades`` and, when those fall short
     of the listed volume, from ``GET /historical/trades``, the venue's archive of prints older
     than its cutoff (amendment of 2026-12-13). A print both endpoints hold (the same
-    ``trade_id``) counts once. Each attempt's line records the archive's pages
-    (``historical_pages``), and a saved tape's line the prints only the archive held
-    (``historical_prints``). Block trades, agreed off the book, neither come from resting
+    ``trade_id``) counts once, and its two copies must agree on time, side, size, price, ticker
+    and whether it is a block trade, or the market fails. Each attempt's line records the
+    archive's pages (``historical_pages``) and, once ``/markets/trades`` has been read to its
+    end, the contracts its prints add up to, block trades included (``live_contracts``); a
+    saved tape's line also records the prints, block trades included, that only the archive
+    held (``historical_prints``) and the prints both endpoints held (``prints_in_both``). The
+    saved line is written before the tape is renamed into place, so a run stopped in between
+    leaves a line without a tape, and the next run reads the market again. Block trades,
+    agreed off the book, neither come from resting
     orders nor fill them: they are left out of the tape and counted. A tape longer than
     ``max_pages`` pages of 1,000 prints, both endpoints' pages counted (unless its prints
     already add up to the listed volume), is recorded as over the cap and not read again
@@ -577,32 +593,48 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
             if path.exists() or ticker in settled:
                 continue
             rows, seen, pages, blocks, archive_pages, archive_prints = [], set(), 0, 0, 0, 0
-            total, blocked, capped = Decimal(0), Decimal(0), False
+            total, blocked, capped, live = Decimal(0), Decimal(0), False, {}
+            live_rows, live_blocks, in_both, differing = {}, {}, 0, 0
             try:
                 listed = Decimal(market["volume_fp"])
+                close = int(market["close_ts"])
                 for source in TRADE_SOURCES:
-                    if source != TRADE_SOURCES[0] and (total >= listed or pages >= max_pages):
-                        capped = total < listed         # still short, with no page left under the cap
-                        break
+                    archive = source != TRADE_SOURCES[0]
+                    if archive:
+                        if total >= listed or pages >= max_pages:
+                            capped = total < listed         # still short, with no page left under the cap
+                            break
+                        live_rows = {row[6]: row for row in rows}     # the live copies of prints the archive may hold too
                     cursor = None
                     while True:
                         requests += 1
                         payload = reader.get(source, {"ticker": ticker, "limit": 1000, "cursor": cursor})
                         page = payload.get("trades", [])
                         pages += 1
-                        archive_pages += source != TRADE_SOURCES[0]
+                        archive_pages += archive
                         for trade in page:
-                            if trade["trade_id"] in seen:       # repeated across pages, or held by both endpoints: counted once
+                            identifier = trade["trade_id"]
+                            block = trade.get("is_block_trade") not in (False, None, "false")
+                            if identifier in seen:      # repeated across pages, or held by both endpoints: counted once
+                                if archive and identifier in live_blocks:       # each live copy is compared once
+                                    in_both += 1
+                                    differing += not block or Decimal(str(trade["count_fp"])) != live_blocks.pop(identifier)
+                                elif archive and identifier in live_rows:
+                                    in_both += 1
+                                    differing += block or (_print_key(round_trips._saved_print(close, ticker, trade))
+                                                           != _print_key(live_rows.pop(identifier)))
                                 continue
-                            seen.add(trade["trade_id"])
-                            archive_prints += source != TRADE_SOURCES[0]
+                            seen.add(identifier)
+                            archive_prints += archive
                             size = Decimal(str(trade["count_fp"]))
                             total += size
-                            if trade.get("is_block_trade") not in (False, None, "false"):
+                            if block:
                                 blocks += 1
                                 blocked += size
+                                if not archive:
+                                    live_blocks[identifier] = size
                                 continue
-                            rows.append(round_trips._saved_print(int(market["close_ts"]), ticker, trade))
+                            rows.append(round_trips._saved_print(close, ticker, trade))
                         cursor = payload.get("cursor")
                         if not cursor or not page:
                             break
@@ -611,15 +643,18 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
                             break
                     if capped:
                         break
+                    if not archive:
+                        live = {"live_contracts": str(total)}     # /markets/trades read to its end: the rule's one endpoint's sum
                 if capped and total != listed:
                     failed += 1
                     note({"ticker": ticker, "status": "over the page cap", "max_pages": max_pages, "pages": pages,
-                          "historical_pages": archive_pages, "volume_fp": market["volume_fp"]})
+                          "historical_pages": archive_pages, **live, "volume_fp": market["volume_fp"]})
                     continue
+                _require(not differing, f"{differing} {DIFFERING}")
                 _require(total == listed, f"{SHORT} {total} contracts and the listing to {listed}")
             except (FlowError, TripError, KeyError, TypeError, AttributeError, ValueError, InvalidOperation) as exc:
                 failed += 1
-                note({"ticker": ticker, "status": "failed", "reason": _reason(exc), "pages": pages, "historical_pages": archive_pages})
+                note({"ticker": ticker, "status": "failed", "reason": _reason(exc), "pages": pages, "historical_pages": archive_pages, **live})
                 continue
             oldest_first = reversed(rows)           # the venue lists newest first, the live endpoint's prints before the archive's
             if archive_prints:
@@ -628,11 +663,11 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
             writer = csv.writer(_Lines(buffer))
             writer.writerow(TRADE_FIELDS)
             writer.writerows(oldest_first)
-            _write(path, "".join(buffer))
-            saved += 1
             note({"ticker": ticker, "status": "saved", "prints": len(rows), "block_trades_left_out": blocks,
-                  "block_contracts_left_out": str(blocked), "pages": pages, "historical_pages": archive_pages,
-                  "historical_prints": archive_prints})
+                  "block_contracts_left_out": str(blocked), "pages": pages, "historical_pages": archive_pages, **live,
+                  "historical_prints": archive_prints, "prints_in_both": in_both})
+            _write(path, "".join(buffer))           # after its line: a stop in between leaves a line without a tape, read again
+            saved += 1
             if progress:
                 progress(f"{ticker}: {len(rows)} prints in {pages} pages" + (f", {archive_pages} of them archived" if archive_pages else ""))
         requests += _save_fee_history(reader, directory, note)
@@ -657,9 +692,37 @@ def fetch(reader, directory: Path, max_pages: int = MAX_PAGES, audit_events: int
 
 
 def _archived(directory: Path) -> set[str]:
-    """Tickers whose saved tape holds prints that only ``/historical/trades`` served: ``/markets/trades`` alone fell short."""
+    """Tickers with a saved line counting prints, block trades included, that only ``/historical/trades`` served.
+
+    For each, ``/markets/trades`` alone fell short of the listed volume. A block trade is left out of
+    the tape, so such a tape may hold no archived print at all.
+    """
     return {entry["ticker"] for entry in _log_entries(directory)
             if entry.get("status") == "saved" and "ticker" in entry and entry.get("historical_prints", 0) > 0}
+
+
+def _short_live(directory: Path, listed: dict[str, Decimal]) -> set[str]:
+    """Drawn tickers whose prints from ``/markets/trades`` alone fell short of ``listed`` in some attempt.
+
+    Either the attempt read that endpoint to its end (``live_contracts``) or its saved line counts
+    prints only the archive held. The rule's one endpoint fails such a market's volume test, and
+    each later run of it would too: that endpoint only loses old prints, to the archive, as the
+    venue's cutoff moves forward (an assumption; amendment of 2026-12-13).
+    """
+    short = set()
+    for entry in _log_entries(directory):
+        ticker = entry.get("ticker")
+        if ticker not in listed:
+            continue
+        if (entry.get("status") == "saved" and entry.get("historical_prints", 0) > 0) or (
+                "live_contracts" in entry and Decimal(str(entry["live_contracts"])) < listed[ticker]):
+            short.add(ticker)
+    return short
+
+
+def _print_key(row: tuple) -> tuple:
+    """A saved row as values: ticker, taker side, time, size and price, however the venue spells its time and numbers."""
+    return row[2], row[3], _stamp(str(row[1])), Decimal(str(row[4])), Decimal(str(row[5]))
 
 
 def _save_fee_history(reader, directory: Path, note) -> int:
@@ -1263,9 +1326,13 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     incomplete. Once fetching has stopped, ``still_failing_lost`` counts a market whose last
     attempt failed because its requests kept failing as lost, as the rule's "could not be
     saved" does. ``live_only`` reads the sample as the rule's one endpoint,
-    ``GET /markets/trades``, would (amendment of 2026-12-13): a saved tape that needed prints
-    only the archive held is lost, and so is a market that failed for a volume mismatch in two
-    runs that read only that endpoint. The confirmatory
+    ``GET /markets/trades``, would (amendment of 2026-12-13): a market whose prints from that
+    endpoint fell short of the listed volume in any attempt is lost, whatever came after (a
+    tape completed from the archive, or a failure there), and so is one the rule would have
+    left, after two fixed failures (a volume mismatch on either endpoint's reading included),
+    before any later tape. ``settings.reading`` names which of the four readings a report is:
+    the primary one is ``still_failing_lost`` alone, the frozen rule's is both options, and
+    the other two are context (ADR-036's amendment of 2026-12-13). The confirmatory
     cell of each market is the one-cent exit
     at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
     rounded up to $0.0001 a fill; ``read_strata`` reads the strata on joint draws of anchored
@@ -1298,7 +1365,9 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     _require(histories > 0, "the fee history was never saved: run fetch")
     attempted = {entry["ticker"] for entry in _log_entries(directory) if "ticker" in entry}
     settled = _settled_failures(directory, MAX_PAGES, live_only=live_only)
+    left = dict(settled)                # the rule's own leaving: over the cap, or a fixed failure in two runs
     archived = _archived(directory)
+    short = _short_live(directory, {market["ticker"]: Decimal(market["volume_fp"]) for market in sample["markets"]}) if live_only else set()
     if still_failing_lost:          # fetching has stopped: a market whose requests still fail could not be saved (the rule's "lost")
         last = {entry["ticker"]: entry.get("reason") if entry.get("status") == "failed" else None   # each market's last attempt
                 for entry in _log_entries(directory) if "ticker" in entry}
@@ -1308,6 +1377,12 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     quanta = (FEE_QUANTUM, STRESS_QUANTUM)
     for market in sample["markets"]:
         ticker, path = market["ticker"], tape_path(directory, market["ticker"])
+        if live_only and (ticker in left or ticker in short):    # the rule left it, or its one endpoint fell short: lost whatever came after
+            reason = left.get(ticker, ARCHIVED)
+            status[ticker] = "lost"
+            lost_markets[reason] += 1
+            lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": reason})
+            continue
         if not path.exists():               # a tape is renamed into place only once it adds up to the listed volume
             if ticker in settled:
                 status[ticker] = "lost"
@@ -1315,11 +1390,6 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
                 lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": settled[ticker]})
             else:
                 status[ticker] = "not finished" if ticker in attempted else "not attempted"
-            continue
-        if live_only and ticker in archived:        # /markets/trades alone never added up: the cutoff only moves forward
-            status[ticker] = "lost"
-            lost_markets[ARCHIVED] += 1
-            lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": ARCHIVED})
             continue
         try:
             rate, source = maker_rate(market, series, changes, events, listed_at)
@@ -1478,7 +1548,8 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
         "settings": {"thresholds": list(thresholds), "lot": lot, "delay_seconds": delay, "queues": list(queues), "marks": marks,
                      "resamples": resamples, "seed": seed, "fee_quantum": FEE_QUANTUM, "stress_quantum": STRESS_QUANTUM,
                      "hours_drawn_from": len(joint.order), "fee_histories_saved": histories, "still_failing_lost": still_failing_lost,
-                     "live_only": live_only,
+                     "live_only": live_only, "reading": READINGS[(live_only, still_failing_lost)],
+                     # the replay's settings only: which markets count lost is the reading's
                      "the_frozen_settings": (tuple(thresholds) == THRESHOLDS and lot == LOT and delay == DELAY and tuple(queues) == QUEUES
                                              and marks == MARK_LAST and resamples == READ_DRAWS and seed == SEED)},
         "reading": primary, "pooled": pooled_row, "sensitivities": sensitivities, "rows": explore, "maker_account": account_rows,
@@ -1560,12 +1631,16 @@ def confirm(period_report: Path, confirmation_report: Path, alpha: float = CONFI
     gate there, its lower quantile there is above zero, and Holm's step-down at ``alpha`` over
     the p-values there of all the period's leads rejects it. A lead not drawn there as its own
     stratum, or not read there, stays in Holm's family with p = 1 and is unconfirmed. Both
-    weeks must have been replayed at the same frozen places, and the confirmation week must
-    end just before the period starts and be as long.
+    weeks must have been replayed at the same frozen places and read the same way (``live_only``
+    and ``still_failing_lost``), and the confirmation week must end just before the period
+    starts and be as long.
     """
     period = json.loads(Path(period_report).read_text(encoding="utf-8"))
     there = json.loads(Path(confirmation_report).read_text(encoding="utf-8"))
     _require(there["places_sha256"] == period["places_sha256"], "the confirmation week was not replayed at the period's frozen places")
+    readings = [tuple(bool(report_.get("settings", {}).get(key, False)) for key in ("live_only", "still_failing_lost"))
+                for report_ in (period, there)]
+    _require(readings[0] == readings[1], "the two weeks were not read the same way: live_only or still_failing_lost differs")
     first, last, before_first, before_last = (period["sample"]["first_ts"], period["sample"]["last_ts"], there["sample"]["first_ts"],
                                               there["sample"]["last_ts"])
     _require(before_last + 1 == first and before_last - before_first == last - first, "the confirmation week is not the one before the period")
@@ -1585,6 +1660,7 @@ def confirm(period_report: Path, confirmation_report: Path, alpha: float = CONFI
     return {"alpha": alpha, "period": [period["sample"]["first_ts"], period["sample"]["last_ts"]],
             "confirmation_period": [there["sample"]["first_ts"], there["sample"]["last_ts"]],
             "samples_sha256": [period["sample_sha256"], there["sample_sha256"]], "places_sha256": period["places_sha256"],
+            "live_only": readings[0][0], "still_failing_lost": readings[0][1], "reading": READINGS[readings[0]],
             "leads": leads, "strata": lines, "confirmed": sorted(name for name, item in lines.items() if item["confirmed"])}
 
 

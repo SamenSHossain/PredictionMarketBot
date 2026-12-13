@@ -978,13 +978,30 @@ entry is the change.
   it, which the archive cannot mend.
 - The 2,000-page cap counts both endpoints' pages. A short tape whose live pages already
   reach the cap is over the cap.
-- Each attempt's line records the archive's pages (`historical_pages`), and a saved
-  tape's line the prints only the archive held (`historical_prints`). A tape with archived
-  prints is saved sorted by print time. A tape read from the live endpoint alone is
-  written exactly as before.
+- A print both endpoints hold must agree in both: time, taker side, size, price, ticker
+  and whether it is a block trade, compared as values, so a time or number spelled
+  differently still agrees. If any differs, the market fails, and its line says how many
+  did. This checks, on every tape that used the archive, the premise that the two
+  endpoints serve the same prints.
+- Each attempt's line records the archive's pages (`historical_pages`) and, once
+  `/markets/trades` has been read to its end, the contracts its prints add up to, block
+  trades included (`live_contracts`). A saved tape's line also records the prints, block
+  trades included, that only the archive held (`historical_prints`; a block trade is left
+  out of the tape, so such a tape may hold no archived print), and the prints both
+  endpoints held (`prints_in_both`). `fetch_meta.json` counts the saved tapes that needed
+  archived prints (`tapes_with_archived_prints`).
+- The saved line is written before the tape is renamed into place, so a run stopped in
+  between leaves a line without a tape, and the next run reads the market again. (Before,
+  a stop there left a tape with no record of whether it needed the archive. None of the
+  1,689 tapes saved before this change lacks its line.)
+- A tape with archived prints is saved sorted by parsed print time: the venue spells
+  fractions of a second with 3 to 6 digits, so the text does not sort. Prints of one
+  instant keep the order a tape from the live endpoint alone would give them. A tape read
+  from the live endpoint alone is written exactly as before.
 - A volume mismatch logged by a run that read only `/markets/trades` (a line without
-  `historical_pages`) no longer counts toward leaving a market. The nine left markets,
-  and the others that failed that way, are read again.
+  `historical_pages`) no longer counts toward leaving a market, whether its prints fell
+  short of the listed volume or went beyond it. The nine left markets, and the others that
+  failed that way, are read again.
 - The 1,689 tapes already saved passed the exact volume test and are complete; they are
   not read again.
 
@@ -996,20 +1013,71 @@ market had opened before then. None of the 22 is in a series stratum:
 - one, KXHEISMAN-27-BBAC, is in the Sports pool, which is read. It holds 1 of the pool's
   30 draws.
 
-So the 57 series strata read the same either way. The Sports pool loses at most that
-draw (3.3%) under the live-only reading, below the 10% that would stop it being read.
-The pooled row and the context point values include these markets in the primary reading
-only.
+So the 57 series strata keep the same markets, weights, gates and point values in either
+reading. The joint draws resample the anchored hours of every replayed market, context
+included. Before any replay, each of the 22 was found to share its anchored hour with at
+least six saved markets that opened later, from `sample.json` and the saved tapes. So both
+readings draw from the same hours, as long as those markets are replayed. A series
+stratum's lead can still differ between the readings: Benjamini-Hochberg runs over every
+read stratum, the Sports pool included, and so does the count of gains against its null.
+The Sports pool loses at most that draw (3.3%) under the live-only reading, below the 10%
+that would stop it being read. The pooled row and the context point values include these
+markets in the primary reading only.
 
-**Two readings.** The reading of complete tapes is primary. `report --live-only` gives
-the reading the rule's one endpoint would have given:
-- a saved tape that needed archived prints is lost;
-- so is a market that failed the volume test in two runs that read only the live
-  endpoint.
+This list is a snapshot by opening date. The live endpoint keeps prints from about a week
+before the cutoff on, and that window moves forward with the cutoff, so a market fetched
+later may need the archive although it opened after 2026-10-06. When fetching stops, and
+before `report` runs, the markets and strata the two readings treat differently will be
+listed again from the log (the attempts whose live prints fell short). The anchored-hours
+check and the cutoff will also be read again.
 
-Both readings are reported, and the write-up shows which strata they read differently. A
-stratum that loses more than 10% of its draws is not read in either. The choice of
-primary reading is recorded here, before any replay, so it cannot follow the results.
+**Readings.** Two of `report`'s options change which markets count as lost:
+`--live-only` and `--still-failing-lost`. Of the four readings they give, two decide the
+leads and the confirmation:
+- the primary reading, `report --still-failing-lost` once fetching has stopped: complete
+  tapes, and a market whose requests still fail is lost, as the rule's "could not be
+  saved" says;
+- the frozen rule's reading, `report --live-only --still-failing-lost`: what the rule's
+  one endpoint would have given.
+
+The other two, without `--still-failing-lost`, are context. The earlier amendment said
+that markets whose requests still fail would be read both ways. That stands: both are
+reported, and this entry names which one decides. If no market's requests are still
+failing when fetching stops, each pair reads alike. Each report names its reading in
+`settings.reading`: primary, the frozen rule or context. `settings.the_frozen_settings`
+covers only the replay's own settings.
+
+Under `--live-only`, a market is lost if either of these holds, whatever came after:
+- the rule would have left it: over the page cap, or a fixed failure in two runs. A volume
+  mismatch on either endpoint's reading counts, and so do mismatches logged before this
+  change.
+- in some attempt, `/markets/trades` was read to its end and its prints fell short of the
+  listed volume. That covers a tape completed from the archive, a failure on the archive,
+  and a union that still did not add up.
+
+The rule's one endpoint fails such a market's volume test, and every later run of it would
+too: that endpoint only loses old prints, to the archive, as the cutoff moves forward. That
+is an assumption, with this evidence: `GET /historical/cutoff` gave 2026-10-13T00:00:00Z at
+03:03 and again at 03:42 UTC on 2026-12-13. It will be read again when fetching stops.
+
+Both deciding readings are reported, and the write-up shows which strata, intervals and
+leads they read differently. A stratum that loses more than 10% of its draws is not read
+in either. The confirmation week is fetched the same way, with the archive, and its
+deciding readings are the same two. `confirm` refuses two reports read differently (their
+`live_only` or `still_failing_lost`) and records the reading. The confirmation week will be
+fetched later than the period, after the cutoff has moved on, so more of its markets may
+need the archive, and its `--live-only` reading may lose more markets than the period's.
+The choice of primary reading is recorded here, before any replay, so it cannot follow the
+results.
+
+**The archive, checked live** at 03:42 UTC on 2026-12-13, read only:
+- `/historical/trades` honours `limit=1000`: KXFED-26DEC-T3.75's archive came as 1,000
+  prints and then 90.
+- Both endpoints list prints newest first.
+- For a market with nothing archived (KXRAIN-26DEC09-MIN), the archive returns an empty
+  page with status 200, not a refusal, so a genuine shortfall stays a volume mismatch.
+- `is_block_trade` is a JSON boolean on both endpoints.
+- Times carry 3 to 6 digits of fractional seconds.
 
 Fetch round 5 was started with the code before this change and was still running when
 the change was made. Its lines lack `historical_pages`, so its mismatches do not count. It

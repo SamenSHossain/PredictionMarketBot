@@ -343,13 +343,17 @@ each drawn market in fetch order with its anchored hour, hits and weight. `fetch
 `tapes/<ticker>.csv` (every print but block trades, oldest first, in the columns
 `round_trips.py` saves; read from `GET /markets/trades` and, when those prints fall short
 of the listed volume, from the venue's archive of prints older than its cutoff,
-`GET /historical/trades`, a print both hold counted once), `fee_changes.jsonl` (the venue's fee history at the start and
+`GET /historical/trades`, a print both hold counted once and refused unless both copies
+agree), `fee_changes.jsonl` (the venue's fee history at the start and
 end of each run), `events.json` (each audited event's fee override, or why it could not
 be read; a failed read is tried again for the event's next drawn market and by later
 runs, until 60 events have been read), `fetch_log.jsonl` (one line per attempt: saved,
 failed with its reason, or over the page cap with the listed volume; each with the
-archive's pages, `historical_pages`, and a saved tape's with the prints only the archive
-held, `historical_prints`) and `fetch_meta.json` (the run's counts, with the markets
+archive's pages, `historical_pages`, and, once `/markets/trades` was read to its end, the
+contracts its prints add up to, `live_contracts`; a saved tape's line also has the prints,
+block trades included, that only the archive held, `historical_prints`, and the prints both
+endpoints held, `prints_in_both`, and is written before the tape is renamed into place) and
+`fetch_meta.json` (the run's counts, with the markets
 left, those still to try, those whose requests kept failing and the saved tapes that
 needed archived prints). It skips what is saved or settled (a tape over the page
 cap, or a market whose failure would repeat, after two runs; a volume mismatch logged by
@@ -372,8 +376,12 @@ failure that would repeat came in two runs or its fee is refused, and not finish
 `fetch` would still try it; once fetching has stopped, `--still-failing-lost` counts a
 market whose last attempt failed because its requests kept failing as lost.
 `--live-only` reads the sample as the rule's one endpoint, `/markets/trades`, would: a
-tape that needed archived prints is lost, and so is a market that failed the volume test
-in two runs that read only that endpoint (ADR-036's amendment of 2026-12-13). It refuses
+market whose prints from that endpoint fell short of the listed volume in any attempt is
+lost, and so is one the rule would have left (over the cap, or a fixed failure in two
+runs, mismatches logged before the archive was read included), whatever came after.
+`settings.reading` names the report's reading: primary (`--still-failing-lost`), the
+frozen rule (`--live-only --still-failing-lost`) or context (ADR-036's amendment of
+2026-12-13). It refuses
 frozen places it did not replay. With another sample's `places.json` (the confirmation
 week) a series that file does not place is placed last and counted. It prints the
 reading, the pooled row, the exploratory sensitivities (the block ones re-read only the
@@ -383,7 +391,8 @@ readable), the maker account, and whether it ran at the frozen settings. `confir
 the period's leads in the confirmation week's report: drawn as the same kind of stratum,
 read with a lower quantile above zero, at the same `places.json`, and Holm over all of
 the period's leads at 0.025, a lead not read there entering with p = 1; it refuses a
-confirmation week that is not the one just before the period, as long as it. Results,
+confirmation week that is not the one just before the period, as long as it, or one read
+differently (`live_only` or `still_failing_lost`), and records the reading. Results,
 verification status and limits are in [the 2026-12-10 research
 note](research-2026-12-10.md).
 

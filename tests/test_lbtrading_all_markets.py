@@ -14,7 +14,7 @@ import shutil
 import sys
 import tempfile
 import time
-from unittest import TestCase
+from unittest import TestCase, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "studies" / "lbtrading"))
 
@@ -726,6 +726,233 @@ class FetchTests(TestCase):
             self.assertEqual(sorted({params["ticker"] for path, params in reader.calls if path == "/historical/trades"}), ["AAA-1", "AAA-3"])
 
 
+    def ticker_lines(self, folder):
+        return [json.loads(text) for text in (folder / "fetch_log.jsonl").read_text().splitlines() if '"ticker"' in text]
+
+    def test_each_attempt_records_what_the_live_endpoint_added_up_to_once_it_was_read_to_its_end(self):
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        tickers = ("AAA-1", "AAA-2", "AAA-3", "AAA-4", "AAA-5")
+        live = {ticker: [trade(ticker, FIRST - index, True, 1, 0.5, f"{ticker}-{index}") for index in range(3)] for ticker in tickers}
+        archive = {ticker: [trade(ticker, FIRST - 50 - index, True, 1, 0.5, f"{ticker}-old{index}") for index in range(2)] for ticker in tickers}
+        base = self.handler(live, events, archive=archive)
+
+        def answer(path, params):
+            if path == "/historical/trades" and params["ticker"] == "AAA-4":
+                return FlowError(all_markets.RETRYABLE)             # short live prints, then an archive that keeps failing
+            if path == "/markets/trades" and params["ticker"] == "AAA-5" and params.get("cursor") == "2":
+                return FlowError(all_markets.RETRYABLE)             # the live endpoint keeps failing on its second page
+            return base(path, params)
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            listed = {"AAA-1": "3.00", "AAA-2": "5.00", "AAA-3": "2.00", "AAA-4": "5.00", "AAA-5": "3.00"}
+            self.sample(folder, [self.drawn(ticker, volume) for ticker, volume in listed.items()])
+            fetch(FakeReader(answer), folder)
+            lines = {line["ticker"]: line for line in self.ticker_lines(folder)}
+            keys = ("status", "reason", "pages", "historical_pages", "live_contracts", "historical_prints", "prints_in_both")
+            got = {ticker: {key: line[key] for key in keys if key in line} for ticker, line in lines.items()}
+            self.assertEqual(got, {
+                "AAA-1": {"status": "saved", "pages": 2, "historical_pages": 0, "live_contracts": "3.00", "historical_prints": 0, "prints_in_both": 0},
+                "AAA-2": {"status": "saved", "pages": 3, "historical_pages": 1, "live_contracts": "3.00", "historical_prints": 2, "prints_in_both": 0},
+                "AAA-3": {"status": "failed", "reason": "the prints add up to 3.00 contracts and the listing to 2.00", "pages": 2,
+                          "historical_pages": 0, "live_contracts": "3.00"},
+                "AAA-4": {"status": "failed", "reason": all_markets.RETRYABLE, "pages": 2, "historical_pages": 0, "live_contracts": "3.00"},
+                "AAA-5": {"status": "failed", "reason": all_markets.RETRYABLE, "pages": 1, "historical_pages": 0}})
+            decimal = all_markets.Decimal
+            self.assertEqual(all_markets._short_live(folder, {ticker: decimal(volume) for ticker, volume in listed.items()}), {"AAA-2", "AAA-4"})
+            self.assertEqual(all_markets._settled_failures(folder, 2000), {})
+
+    def test_a_page_cap_line_records_the_live_sum_only_when_the_live_endpoint_was_read_to_its_end(self):
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        cases = {"live read, cap reached before the archive": (4, 2, ("over the page cap", 2, 0, "4.00")),
+                 "live read, cap reached in the archive": (4, 3, ("over the page cap", 3, 1, "4.00")),
+                 "cap reached while reading the live endpoint": (6, 2, ("over the page cap", 2, 0, None))}
+        for label, (count, cap, expected) in cases.items():
+            live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(count)]
+            older = [trade("AAA-1", FIRST - 100 - index, True, 1, 0.5, f"o{index}") for index in range(4)]
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "20.00")])
+                fetch(FakeReader(self.handler({"AAA-1": live}, events, archive={"AAA-1": older})), folder, max_pages=cap)
+                line = self.ticker_lines(folder)[0]
+                self.assertEqual((line["status"], line["pages"], line["historical_pages"], line.get("live_contracts")), expected)
+
+    def test_the_saved_line_comes_before_the_tape_so_a_run_stopped_between_them_reads_the_market_again(self):
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        live, archive = {"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")]}, {"AAA-1": [trade("AAA-1", FIRST - 50, True, 1, 0.5, "old")]}
+        real = all_markets._write
+
+        def stopping(path, text):
+            if Path(path).suffix == ".csv":
+                raise KeyboardInterrupt                             # the run stops as the tape is about to be written
+            real(path, text)
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            with mock.patch.object(all_markets, "_write", stopping), self.assertRaises(KeyboardInterrupt):
+                fetch(FakeReader(self.handler(live, events, archive=archive)), folder)
+            self.assertFalse(tape_path(folder, "AAA-1").exists())
+            self.assertEqual([(line["status"], line["historical_prints"]) for line in self.ticker_lines(folder)], [("saved", 1)])
+            meta = fetch(FakeReader(self.handler(live, events, archive=archive)), folder)
+            self.assertEqual((meta["saved_this_run"], meta["tapes_saved"], meta["tapes_with_archived_prints"]), (1, 1, 1))
+            self.assertEqual([line["status"] for line in self.ticker_lines(folder)], ["saved", "saved"])
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["old", "t0"])
+
+    def test_a_print_both_endpoints_hold_must_agree_in_both_or_the_market_fails(self):
+        events = {"AAA-E": {"event_ticker": "AAA-E"}}
+        shared = trade("AAA-1", FIRST - 10, True, 2, 0.5, "both")
+        block = {**trade("AAA-1", FIRST - 20, False, 5, 0.4, "block"), "is_block_trade": True}
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "t0"), shared, block]                     # 1 + 2 + 5 contracts
+        old = trade("AAA-1", FIRST - 50, False, 4, 0.3, "old")
+        respelled = {**shared, "created_time": iso(FIRST - 10).replace("Z", ".000Z"), "count_fp": "2.0", "yes_price_dollars": "0.50"}
+        cases = {
+            "the same copies": ([shared, block, old], "saved", 2),
+            "spelled otherwise": ([respelled, block, old], "saved", 2),
+            "repeated across the archive's pages": ([shared, old, shared], "saved", 1),
+            "another size": ([{**shared, "count_fp": "3.00"}, old], 1, None),
+            "another price": ([{**shared, "yes_price_dollars": "0.5100"}, old], 1, None),
+            "another side": ([{**shared, "taker_outcome_side": "no"}, old], 1, None),
+            "another time": ([{**shared, "created_time": iso(FIRST - 11)}, old], 1, None),
+            "a block trade only there": ([{**shared, "is_block_trade": True}, old], 1, None),
+            "a block trade of another size": ([{**block, "count_fp": "6.00"}, old], 1, None),
+            "a block trade not one there": ([{**block, "is_block_trade": False}, old], 1, None),
+        }
+        for label, (older, status, in_both) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "12.00")])                       # 1 + 2 + 5 + 4, each print once
+                fetch(FakeReader(self.handler({"AAA-1": live}, events, archive={"AAA-1": older})), folder)
+                line = self.ticker_lines(folder)[0]
+                if status == "saved":
+                    self.assertEqual((line["status"], line["prints_in_both"], line["historical_prints"]), ("saved", in_both, 1))
+                else:
+                    self.assertEqual((line["status"], line["reason"], line["live_contracts"]), ("failed", f"{status} {all_markets.DIFFERING}", "8.00"))
+                    self.assertFalse(tape_path(folder, "AAA-1").exists())
+
+    def test_live_prints_beyond_the_listed_volume_leave_the_market_after_two_runs(self):
+        tapes = {"AAA-1": [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(3)]}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            for run in range(3):
+                reader = FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": tapes["AAA-1"]}))
+                fetch(reader, folder)
+                trades = [path for path, params in reader.calls if path in all_markets.TRADE_SOURCES]
+                self.assertEqual(trades, ["/markets/trades"] * 2 if run < 2 else [])          # never the archive; nothing after two runs
+            self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-1": "volume did not match twice"})
+            self.assertEqual([(line["historical_pages"], line["live_contracts"]) for line in self.ticker_lines(folder)], [(0, "3.00")] * 2)
+
+    def test_a_tape_already_beyond_the_listed_volume_at_the_cap_is_over_the_cap(self):
+        live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(4)]          # two pages, more after the first
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "1.00")])                                         # the first page already holds 2
+            reader = FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": live}))
+            fetch(reader, folder, max_pages=1)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["pages"], line["historical_pages"]), ("over the page cap", 1, 0))
+            self.assertFalse([path for path, params in reader.calls if path == "/historical/trades"])
+
+    def test_a_tape_beyond_the_listed_volume_when_the_cap_is_reached_in_the_archive_is_over_the_cap(self):
+        live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(2)]          # one page, 2 contracts
+        older = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(2, 8)]      # three pages
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "3.00")])                                         # 2 live + 2 archived > 3
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder, max_pages=2)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["pages"], line["historical_pages"]), ("over the page cap", 2, 1))
+
+    def test_a_live_tape_read_to_its_end_in_exactly_the_cap_and_beyond_the_volume_is_a_mismatch(self):
+        live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(4)]          # two pages, the second the last
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "3.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": live})), folder, max_pages=2)
+            line = self.ticker_lines(folder)[0]
+            self.assertEqual((line["status"], line["reason"], line["historical_pages"]),
+                             ("failed", "the prints add up to 4.00 contracts and the listing to 3.00", 0))
+
+    def test_an_empty_live_page_that_names_a_cursor_still_reads_the_archive_from_its_start(self):
+        live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(2)]
+        older = [trade("AAA-1", FIRST - 100 - index, True, 1, 0.5, f"o{index}") for index in range(3)]
+        base = self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})
+
+        def answer(path, params):
+            if path == "/markets/trades" and params.get("cursor") is None:
+                return {"trades": live, "cursor": "2"}
+            if path == "/markets/trades" and params.get("cursor") == "2":
+                return {"trades": [], "cursor": "4"}                     # an empty last page that still names a cursor
+            return base(path, params)
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "5.00")])
+            reader = FakeReader(answer)
+            self.assertEqual(fetch(reader, folder)["saved_this_run"], 1)
+            self.assertEqual([params.get("cursor") for path, params in reader.calls if path == "/historical/trades"], [None, "2"])
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["o2", "o1", "o0", "t1", "t0"])
+
+    def test_a_tape_with_archived_prints_is_sorted_by_parsed_time_not_by_its_text(self):
+        # 10.25 s is after 10 s, but "...10.25Z" sorts before "...10Z" as text; the venue trims its fractions to 3 to 6 digits.
+        live = [{**trade("AAA-1", FIRST, True, 1, 0.5, "late"), "created_time": "2026-10-10T00:00:10.25Z"}]
+        older = [{**trade("AAA-1", FIRST, True, 1, 0.5, "early"), "created_time": "2026-10-10T00:00:10Z"}]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["early", "late"])
+
+    def test_prints_of_one_instant_keep_the_live_only_order_when_archived_prints_are_sorted_in(self):
+        live = [trade("AAA-1", FIRST, True, 1, 0.5, "a"), trade("AAA-1", FIRST, True, 1, 0.5, "b")]       # one instant, venue order a, b
+        older = [trade("AAA-1", FIRST - 50, True, 1, 0.5, "old")]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "3.00"), self.drawn("AAA-2", "2.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live, "AAA-2": [{**item, "ticker": "AAA-2"} for item in live]},
+                                          {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                archived = [row["trade_id"] for row in csv.DictReader(handle)]
+            with open(tape_path(folder, "AAA-2"), newline="") as handle:
+                live_only = [row["trade_id"] for row in csv.DictReader(handle)]
+            self.assertEqual((live_only, archived), (["b", "a"], ["old", "b", "a"]))
+
+    def test_a_tape_from_the_live_endpoint_alone_is_the_venues_order_reversed_even_out_of_time_order(self):
+        # As before the amendment: only a tape with archived prints is sorted by time.
+        live = [trade("AAA-1", FIRST - 10, True, 1, 0.5, "a"), trade("AAA-1", FIRST, True, 1, 0.5, "b"), trade("AAA-1", FIRST - 20, True, 1, 0.5, "c")]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "3.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["c", "b", "a"])
+
+    def test_the_meta_counts_only_archived_tapes_on_disk(self):
+        live, older = [trade("AAA-1", FIRST, True, 1, 0.5, "t0")], [trade("AAA-1", FIRST - 50, True, 1, 0.5, "old")]
+        base = self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            self.assertEqual(fetch(FakeReader(base), folder)["tapes_with_archived_prints"], 1)
+            tape_path(folder, "AAA-1").unlink()
+            failing = lambda path, params: FlowError(all_markets.RETRYABLE) if path == "/historical/trades" else base(path, params)  # noqa: E731
+            meta = fetch(FakeReader(failing), folder)
+            self.assertEqual((meta["tapes_saved"], meta["tapes_with_archived_prints"]), (0, 0))
+
+    def test_the_progress_line_names_the_archived_pages(self):
+        live, older, said = [trade("AAA-1", FIRST, True, 1, 0.5, "t0")], [trade("AAA-1", FIRST - 50, True, 1, 0.5, "old")], []
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00"), self.drawn("AAA-2", "1.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live, "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}, {"AAA-E": {"event_ticker": "AAA-E"}},
+                                          archive={"AAA-1": older})), folder, progress=said.append)
+        self.assertEqual(said, ["AAA-1: 2 prints in 2 pages, 1 of them archived", "AAA-2: 1 prints in 1 pages"])
+
+
 class FeeTests(TestCase):
     def drawn(self, series="BBB"):
         return {"event": "E", "series": series, "open_time": iso(FIRST), "close_ts": float(FIRST + 3600)}
@@ -1154,6 +1381,70 @@ class ReportTests(TestCase):
         self.assertEqual((live["markets"]["replayed"], live["markets"]["not finished"], live["markets"]["replayed_with_archived_prints"]), (12, 1, 0))
         self.assertIn({"ticker": "AAA-3", "stratum": "AAA", "reason": all_markets.ARCHIVED}, live["markets"]["lost_markets"])
         self.assertEqual(live["reading"]["strata"]["AAA"]["hits_lost"], 2)
+
+    def copy_with_lines(self, folder, lines, drop=None):
+        """A copy of the fixture whose log gains ``lines`` and loses ``drop``'s saved line."""
+        copy = Path(folder) / "sample"
+        shutil.copytree(self.sample, copy)
+        kept = [text for text in (copy / "fetch_log.jsonl").read_text().splitlines()
+                if text.strip() and not (drop and f'"ticker": "{drop}", "status": "saved"' in text)]
+        (copy / "fetch_log.jsonl").write_text("\n".join(kept + [json.dumps(line) for line in lines]) + "\n")
+        return copy
+
+    def test_read_live_only_a_market_the_rule_left_is_lost_even_when_a_later_run_saved_it_from_the_live_endpoint(self):
+        listed = next(item["volume_fp"] for item in self.drawn if item["ticker"] == "AAA-2")
+        mismatch = {"ticker": "AAA-2", "status": "failed", "reason": "the prints add up to 1 contracts and the listing to 2", "pages": 1}
+        saved = {"ticker": "AAA-2", "status": "saved", "pages": 1, "historical_pages": 0, "live_contracts": listed, "historical_prints": 0,
+                 "prints_in_both": 0}
+        with tempfile.TemporaryDirectory() as name:
+            copy = self.copy_with_lines(name, [mismatch, mismatch, saved], drop="AAA-2")
+            amended = report(copy, thresholds=(0.01, 0.02), resamples=60)
+            live = report(copy, thresholds=(0.01, 0.02), resamples=60, live_only=True)
+        self.assertEqual((amended["markets"]["replayed"], amended["markets"]["lost_by_reason"]), (13, {"failed twice": 1}))
+        self.assertIn({"ticker": "AAA-2", "stratum": "AAA", "reason": "volume did not match twice"}, live["markets"]["lost_markets"])
+        self.assertEqual(live["markets"]["lost_by_reason"], {"failed twice": 1, "volume did not match twice": 1, all_markets.ARCHIVED: 1})
+
+    def test_read_live_only_an_attempt_whose_live_prints_fell_short_loses_the_market_whatever_came_after(self):
+        listed = float(next(item["volume_fp"] for item in self.drawn if item["ticker"] == "CCC-OPEN"))
+        short, beyond = f"{listed - 1:.2f}", f"{listed + 1:.2f}"
+        failed = {"ticker": "CCC-OPEN", "status": "failed", "pages": 1, "historical_pages": 0}
+        cases = {   # CCC-OPEN's log line: (default, with --still-failing-lost, --live-only, --live-only --still-failing-lost)
+            "the archive kept failing": ({**failed, "reason": all_markets.RETRYABLE, "live_contracts": short},
+                                         ("not finished", "requests kept failing when fetching stopped", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+            "the archive refused": ({**failed, "reason": "request refused with status 404", "live_contracts": short},
+                                    ("not finished", "not finished", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+            "both endpoints fell short": ({**failed, "reason": "the prints add up to 1 contracts and the listing to 2", "historical_pages": 1,
+                                           "live_contracts": short},
+                                          ("not finished", "not finished", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+            "the live prints went beyond": ({**failed, "reason": "the prints add up to 1 contracts and the listing to 2", "live_contracts": beyond},
+                                            ("not finished",) * 4),
+            "the live endpoint kept failing": ({**failed, "reason": all_markets.RETRYABLE},
+                                               ("not finished", "requests kept failing when fetching stopped", "not finished",
+                                                "requests kept failing when fetching stopped")),
+            "over the cap in the archive": ({"ticker": "CCC-OPEN", "status": "over the page cap", "max_pages": all_markets.MAX_PAGES, "pages": 9,
+                                             "historical_pages": 4, "live_contracts": short, "volume_fp": f"{listed:.2f}"},
+                                            ("over the page cap",) * 4),
+            "saved, then stopped before its tape": ({"ticker": "CCC-OPEN", "status": "saved", "pages": 2, "historical_pages": 1, "live_contracts": short,
+                                                     "historical_prints": 1, "prints_in_both": 0},
+                                                    ("not finished", "not finished", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+        }
+        for label, (line, expected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                copy = self.copy_with_lines(name, [line])
+                got = []
+                for live_only, still in ((False, False), (False, True), (True, False), (True, True)):
+                    result = report(copy, thresholds=(0.01, 0.02), resamples=60, live_only=live_only, still_failing_lost=still)
+                    reasons = [item["reason"] for item in result["markets"]["lost_markets"] if item["ticker"] == "CCC-OPEN"]
+                    got.append(reasons[0] if reasons else "not finished")
+                self.assertEqual(tuple(got), expected)
+
+    def test_each_report_names_its_reading(self):
+        self.assertEqual(self.result["settings"]["reading"], "context")
+        for live_only, still, expected in ((False, True, "primary"), (True, True, "the frozen rule"), (True, False, "context")):
+            with self.subTest(live_only=live_only, still_failing_lost=still):
+                result = report(self.sample, thresholds=(0.01, 0.02), resamples=60, live_only=live_only, still_failing_lost=still)
+                self.assertEqual((result["settings"]["reading"], result["settings"]["live_only"], result["settings"]["still_failing_lost"]),
+                                 (expected, live_only, still))
 
     def replayed(self):
         return [item for item in self.drawn if item["ticker"] not in self.UNSAVED]
@@ -1912,6 +2203,27 @@ class ConfirmTests(TestCase):
             other.write_text(json.dumps({**changed, "places_sha256": "q"}))
             with self.assertRaises(TripError):
                 all_markets.confirm(period, other)
+
+
+    def test_both_weeks_must_be_read_the_same_way_and_the_reading_is_recorded(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.5, "p": 0.004}}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            plain = all_markets.confirm(*self.reports(folder, there))
+            self.assertEqual((plain["live_only"], plain["still_failing_lost"], plain["reading"]), (False, False, "context"))
+            for key in ("live_only", "still_failing_lost"):
+                for which in (0, 1):
+                    with self.subTest(key=key, week=("period", "confirmation")[which]):
+                        paths = self.reports(folder, there)
+                        changed = json.loads(paths[which].read_text())
+                        paths[which].write_text(json.dumps({**changed, "settings": {key: True}}))
+                        with self.assertRaisesRegex(TripError, "not read the same way"):
+                            all_markets.confirm(*paths)
+            paths = self.reports(folder, there)
+            for item in paths:
+                item.write_text(json.dumps({**json.loads(item.read_text()), "settings": {"live_only": False, "still_failing_lost": True}}))
+            primary = all_markets.confirm(*paths)
+            self.assertEqual((primary["reading"], primary["confirmed"]), ("primary", ["S1"]))
 
 
 class CommandTests(TestCase):
