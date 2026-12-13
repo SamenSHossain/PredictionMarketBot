@@ -30,6 +30,8 @@ from round_trips import MIDDLE, THROUGH, TOUCH, TripError, Window, queue_rule, r
 FIRST = 282 * 3600                  # on a third hour, so that hour h of the period is FIRST + h * 3600 onward
 LAST = FIRST + 24 * 3600 - 1
 GRID_REASON = "price grid without one-cent steps from 10 to 90 cents"
+COMPLETE = {"live_only": False, "still_failing_lost": True, "the_frozen_settings": True}   # a complete-tapes report's settings
+FROZEN = {**COMPLETE, "live_only": True}                                                    # a report of the frozen rule's reading
 
 
 def iso(seconds):
@@ -718,8 +720,9 @@ class FetchTests(TestCase):
             lines += [{"ticker": "AAA-3", **mismatch}, {"ticker": "AAA-3", **mismatch, "historical_pages": 1}]
             (folder / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
             self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-2": "failed twice"})
-            self.assertEqual(all_markets._settled_failures(folder, 2000, live_only=True),
-                             {"AAA-1": "volume did not match twice", "AAA-2": "failed twice", "AAA-3": "volume did not match twice"})
+            self.assertEqual(all_markets._frozen_rule(folder, {ticker: all_markets.Decimal("3.00") for ticker in tapes}),
+                             {"AAA-1": ("left", "volume did not match twice"), "AAA-2": ("left", "failed twice"),
+                              "AAA-3": ("left", "volume did not match twice")})
             reader = FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive=archive))
             meta = fetch(reader, folder)
             self.assertEqual((meta["saved_this_run"], meta["tapes_saved"], meta["markets_left"], meta["tapes_with_archived_prints"]), (2, 2, 1, 2))
@@ -759,7 +762,9 @@ class FetchTests(TestCase):
                 "AAA-4": {"status": "failed", "reason": all_markets.RETRYABLE, "pages": 2, "historical_pages": 0, "live_contracts": "3.00"},
                 "AAA-5": {"status": "failed", "reason": all_markets.RETRYABLE, "pages": 1, "historical_pages": 0}})
             decimal = all_markets.Decimal
-            self.assertEqual(all_markets._short_live(folder, {ticker: decimal(volume) for ticker, volume in listed.items()}), {"AAA-2", "AAA-4"})
+            self.assertEqual(all_markets._frozen_rule(folder, {ticker: decimal(volume) for ticker, volume in listed.items()}),
+                             {"AAA-1": ("saved", None), "AAA-2": ("short", all_markets.ARCHIVED), "AAA-3": ("open", None),
+                              "AAA-4": ("short", all_markets.ARCHIVED), "AAA-5": ("open", None)})
             self.assertEqual(all_markets._settled_failures(folder, 2000), {})
 
     def test_a_page_cap_line_records_the_live_sum_only_when_the_live_endpoint_was_read_to_its_end(self):
@@ -1391,6 +1396,61 @@ def sums_of(per_hour):
     return {hour: tuple(value) for hour, value in per_hour.items()}
 
 
+class FrozenRuleReadingTests(TestCase):
+    """The frozen rule's reading of one market's log lines, read in order as the rule's own runs (ADR-036's amendment of 2026-12-13)."""
+
+    def read(self, lines, listed="4.00", tickers=("AAA-1",)):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            (folder / "fetch_log.jsonl").write_text("".join(json.dumps({"ticker": "AAA-1", **line}) + "\n" for line in lines))
+            return all_markets._frozen_rule(folder, {ticker: all_markets.Decimal(listed) for ticker in tickers})
+
+    def test_each_attempt_counts_as_the_rules_endpoint_saw_it(self):
+        beyond = {"status": "failed", "pages": 1, "historical_pages": 0, "live_contracts": "5.00",
+                  "reason": "the prints add up to 5.00 contracts and the listing to 4.00"}
+        unreadable = {"status": "failed", "pages": 1, "historical_pages": 0, "live_contracts": "4.00",
+                      "reason": "a print lacks a usable taker side, size, price, time or ticker"}
+        refused = {"status": "failed", "pages": 2, "historical_pages": 1, "live_contracts": "3.00", "reason": "request refused with status 404"}
+        smaller_cap = {"status": "over the page cap", "pages": 2, "historical_pages": 0, "max_pages": 2}
+        archive = all_markets.ARCHIVED
+        cases = {
+            "two reads beyond the listing": ([beyond, beyond], ("left", "volume did not match twice")),
+            "an exact read in an attempt that failed for another reason, twice": ([unreadable, unreadable], ("left", "failed twice")),
+            "a short read, then requests that kept failing before that endpoint's end": (
+                [refused, {"status": "failed", "pages": 1, "historical_pages": 0, "reason": all_markets.RETRYABLE}], ("short", archive)),
+            "a short read, then a refusal before that endpoint's end": (
+                [refused, {"status": "failed", "pages": 0, "historical_pages": 0, "reason": "request refused with status 404"}],
+                ("left", "failed twice")),
+            "a save of the earlier amended format that needed the archive": (
+                [{"status": "saved", "pages": 2, "historical_pages": 1, "historical_prints": 2}], ("short", archive)),
+            "a union beyond the listing in the earlier amended format": (
+                [{"status": "failed", "pages": 2, "historical_pages": 1, "reason": "the prints add up to 5.00 contracts and the listing to 4.00"}],
+                ("short", archive)),
+            "two runs over a smaller page cap": ([smaller_cap, smaller_cap], ("open", None)),
+            "an attempt that read more of that endpoint than the rule's cap": (
+                [{**beyond, "pages": all_markets.MAX_PAGES + 1}], ("left", "over the page cap")),
+            "an attempt within the rule's cap on that endpoint, past it with the archive": (
+                [{**refused, "pages": all_markets.MAX_PAGES + 1, "historical_pages": 2}], ("short", archive)),
+            "an old reason whose total cannot be read": ([{"status": "failed", "pages": 1, "reason": "the prints add up to many contracts and the listing to 4.00"}],
+                                                         ("open", None)),
+        }
+        for label, (lines, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self.read(lines), {"AAA-1": expected})
+        self.assertEqual(self.read([beyond], tickers=("AAA-2",)), {})                  # only the tickers it is given
+
+    def test_a_fractional_total_is_read_as_a_decimal(self):
+        self.assertEqual(self.read([{"status": "saved", "live_contracts": "136582.76", "historical_prints": 0}], listed="136582.76"),
+                         {"AAA-1": ("saved", None)})
+        self.assertEqual(all_markets._live_total({"status": "failed", "reason": "the prints add up to 89604.43 contracts and the listing to 136582.76"}),
+                         all_markets.Decimal("89604.43"))
+        for entry in ({"status": "saved", "reason": "the prints add up to 1 contracts and the listing to 2"},
+                      {"status": "failed", "historical_pages": 0, "reason": "the prints add up to 1 contracts and the listing to 2"},
+                      {"status": "failed", "reason": "request refused with status 404"}):
+            with self.subTest(entry):
+                self.assertIsNone(all_markets._live_total(entry))
+
+
 class ReportTests(TestCase):
     UNSAVED = ("AAA-LOST", "CCC-OPEN", "BBB-RETRY")
     """A sample of three strata saved as ``fetch`` saves it, read against direct replays at the frozen places.
@@ -1574,7 +1634,13 @@ class ReportTests(TestCase):
                                                 "requests kept failing when fetching stopped")),
             "over the cap in the archive": ({"ticker": "CCC-OPEN", "status": "over the page cap", "max_pages": all_markets.MAX_PAGES, "pages": 9,
                                              "historical_pages": 4, "live_contracts": short, "volume_fp": f"{listed:.2f}"},
-                                            ("over the page cap",) * 4),
+                                            ("over the page cap", "over the page cap", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+            "a short read before the amendment": ({"ticker": "CCC-OPEN", "status": "failed", "pages": 1,
+                                                   "reason": f"the prints add up to {short} contracts and the listing to {listed:.2f}"},
+                                                  ("not finished", "not finished", all_markets.ARCHIVED, all_markets.ARCHIVED)),
+            "a read beyond the listing before the amendment": ({"ticker": "CCC-OPEN", "status": "failed", "pages": 1,
+                                                                "reason": f"the prints add up to {beyond} contracts and the listing to {listed:.2f}"},
+                                                               ("not finished",) * 4),
             "saved, then stopped before its tape": ({"ticker": "CCC-OPEN", "status": "saved", "pages": 2, "historical_pages": 1, "live_contracts": short,
                                                      "historical_prints": 1, "prints_in_both": 0},
                                                     ("not finished", "not finished", all_markets.ARCHIVED, all_markets.ARCHIVED)),
@@ -1591,11 +1657,115 @@ class ReportTests(TestCase):
 
     def test_each_report_names_its_reading(self):
         self.assertEqual(self.result["settings"]["reading"], "context")
-        for live_only, still, expected in ((False, True, "primary"), (True, True, "the frozen rule"), (True, False, "context")):
+        for live_only, still, expected in ((False, True, "complete tapes"), (True, True, "the frozen rule"), (True, False, "context")):
             with self.subTest(live_only=live_only, still_failing_lost=still):
                 result = report(self.sample, thresholds=(0.01, 0.02), resamples=60, live_only=live_only, still_failing_lost=still)
                 self.assertEqual((result["settings"]["reading"], result["settings"]["live_only"], result["settings"]["still_failing_lost"]),
                                  (expected, live_only, still))
+
+    def statuses_of(self, copy, ticker, markets=None):
+        """``ticker``'s status in the two deciding readings, complete tapes first, replaying nothing."""
+        return tuple(all_markets._market_statuses(copy, markets or self.drawn, live_only, True)[ticker] for live_only in (False, True))
+
+    def test_read_live_only_each_markets_attempts_are_read_in_order_as_the_rules_runs_would_have_gone(self):
+        listed = next(item["volume_fp"] for item in self.drawn if item["ticker"] == "AAA-2")
+        short = f"{float(listed) - 1:.2f}"
+        reason = f"the prints add up to {short} contracts and the listing to {listed}"
+        old_short = {"ticker": "AAA-2", "status": "failed", "pages": 1, "reason": reason}          # logged before the amendment
+        new_short = {"ticker": "AAA-2", "status": "failed", "pages": 2, "historical_pages": 1, "live_contracts": short, "reason": reason}
+        kept_failing = {**new_short, "historical_pages": 0, "reason": all_markets.RETRYABLE}      # short, then an archive that kept failing
+        exact = {"ticker": "AAA-2", "status": "saved", "pages": 1, "historical_pages": 0, "live_contracts": listed, "historical_prints": 0,
+                 "prints_in_both": 0}
+        completed = {**exact, "pages": 2, "historical_pages": 1, "live_contracts": short, "historical_prints": 1}
+        over = {"ticker": "AAA-2", "status": "over the page cap", "max_pages": all_markets.MAX_PAGES, "pages": all_markets.MAX_PAGES,
+                "historical_pages": 0, "volume_fp": listed}
+        refused = {"ticker": "AAA-2", "status": "failed", "pages": 0, "reason": "request refused with status 404"}
+        tape, archived = ("tape", None), ("lost", all_markets.ARCHIVED)
+        cases = {   # AAA-2's lines, its tape on disk: (complete tapes, the frozen rule)
+            "a short read, then an exact one": ([new_short, exact], (tape, tape)),
+            "a short read whose archive kept failing, then an exact one": ([kept_failing, exact], (tape, tape)),
+            "a short read before the amendment, then an exact one": ([old_short, exact], (tape, tape)),
+            "a short read before the amendment, then a save before it": ([old_short, {"ticker": "AAA-2", "status": "saved"}], (tape, tape)),
+            "a short read completed from the archive": ([completed], (tape, archived)),
+            "a save completed from the archive, then an exact one": ([completed, exact], (tape, tape)),
+            "an exact save, then one completed from the archive": ([exact, completed], (tape, archived)),
+            "two short reads before the amendment, then an exact one": ([old_short, old_short, exact], (tape, ("lost", "volume did not match twice"))),
+            "over the rule's page cap, then saved at a raised cap": ([over, {**exact, "pages": all_markets.MAX_PAGES + 1}],
+                                                                    (("lost", "over the page cap"), ("lost", "over the page cap"))),
+            "saved at a raised cap, past the rule's": ([{**exact, "pages": all_markets.MAX_PAGES + 1}],
+                                                       (("lost", "over the page cap"), ("lost", "over the page cap"))),
+            "saved at a raised cap, past the rule's with the archive only": (
+                [{**completed, "pages": all_markets.MAX_PAGES + 1, "historical_pages": 2}], (("lost", "over the page cap"), archived)),
+            "saved at the rule's cap exactly": ([{**exact, "pages": all_markets.MAX_PAGES}], (tape, tape)),
+            "two refusals, then an exact save (the first fetch code left only mismatches)": (
+                [refused, refused, exact], (tape, ("lost", "failed twice"))),
+            "over a smaller page cap, then an exact one": ([{**over, "max_pages": 2, "pages": 2}, exact], (tape, tape)),
+        }
+        for label, (lines, expected) in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as name:
+                self.assertEqual(self.statuses_of(self.copy_with_lines(name, lines, drop="AAA-2"), "AAA-2"), expected)
+        with tempfile.TemporaryDirectory() as name:
+            live = report(self.copy_with_lines(name, [new_short, exact], drop="AAA-2"), thresholds=(0.01, 0.02), resamples=60, live_only=True,
+                          still_failing_lost=True)
+        self.assertNotIn("AAA-2", [item["ticker"] for item in live["markets"]["lost_markets"]])      # one mismatch, then the rule's tape
+        self.assertEqual(live["markets"]["lost_by_reason"], {"failed twice": 1, all_markets.STILL_FAILING: 1, all_markets.ARCHIVED: 1})
+
+    def test_read_live_only_a_fractional_listed_volume_the_live_endpoint_matched_exactly_is_not_short(self):
+        # KXFED-26DEC-T3.75's listed 136,582.76 (ADR-036's table) is 136582.76000000000931... as a float: compared as decimals.
+        saved = {"ticker": "AAA-2", "status": "saved", "pages": 1, "historical_pages": 0, "live_contracts": "136582.76", "historical_prints": 0,
+                 "prints_in_both": 0}
+        markets = [{**item, "volume_fp": "136582.76"} if item["ticker"] == "AAA-2" else item for item in self.drawn]
+        with tempfile.TemporaryDirectory() as name:
+            copy = self.copy_with_lines(name, [saved], drop="AAA-2")
+            self.assertEqual(self.statuses_of(copy, "AAA-2", markets), (("tape", None), ("tape", None)))
+            self.assertEqual(all_markets._frozen_rule(copy, {"AAA-2": all_markets.Decimal("136582.76")}), {"AAA-2": ("saved", None)})
+
+    def test_statuses_give_each_reading_and_the_markets_the_deciding_readings_treat_differently(self):
+        listing = all_markets.statuses(self.sample)
+        readings = {(item["live_only"], item["still_failing_lost"]): item for item in listing["readings"]}
+        self.assertEqual({key: item["reading"] for key, item in readings.items()}, all_markets.READINGS)
+        self.assertEqual(readings[(False, True)]["markets"], {"lost": 2, "not attempted": 1, "replayed": 13})
+        self.assertEqual(readings[(False, True)]["lost_by_reason"], {"failed twice": 1, all_markets.STILL_FAILING: 1})
+        self.assertEqual(readings[(True, True)]["markets"], {"lost": 3, "not attempted": 1, "replayed": 12})
+        self.assertEqual(readings[(True, True)]["lost_by_reason"], {"failed twice": 1, all_markets.STILL_FAILING: 1, all_markets.ARCHIVED: 1})
+        self.assertEqual(readings[(False, False)]["markets"], {"lost": 1, "not attempted": 1, "not finished": 1, "replayed": 13})
+        self.assertEqual(readings[(True, False)]["markets"], {"lost": 2, "not attempted": 1, "not finished": 1, "replayed": 12})
+        self.assertEqual(listing["differ"], [{"ticker": "AAA-3", "stratum": "AAA", "kind": "series", "complete tapes": ["replayed", None],
+                                              "the frozen rule": ["lost", all_markets.ARCHIVED]}])
+        self.assertEqual(listing["strata_that_differ"], {"AAA": {"kind": "series", "hits": 8,
+                                                                 "complete tapes": {"hits_lost": 1, "hits_open": 0, "lost_share": 0.125},
+                                                                 "the frozen rule": {"hits_lost": 2, "hits_open": 0, "lost_share": 0.25}}})
+        self.assertEqual(listing["checks"], {"saved_lines_without_a_tape": [], "markets_with_more_than_one_saved_line": [], "live_totals_that_grew": {}})
+        stopped = report(self.sample, thresholds=(0.01, 0.02), resamples=60, still_failing_lost=True)
+        self.assertEqual((stopped["markets"]["replayed"], stopped["markets"]["lost_by_reason"]),
+                         (readings[(False, True)]["markets"]["replayed"], readings[(False, True)]["lost_by_reason"]))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["statuses", str(self.sample)]), 0)
+        self.assertEqual(json.loads(out.getvalue())["differ"], listing["differ"])
+
+    def test_statuses_check_the_log_for_saved_lines_without_a_tape_second_saves_and_live_totals_that_grew(self):
+        lines = [{"ticker": "CCC-OPEN", "status": "saved"}, {"ticker": "AAA-4", "status": "saved"},
+                 {"ticker": "BBB-RETRY", "status": "failed", "reason": all_markets.RETRYABLE, "live_contracts": "1.00"},
+                 {"ticker": "BBB-RETRY", "status": "failed", "reason": all_markets.RETRYABLE, "live_contracts": "2.00"},
+                 {"ticker": "BBB-RETRY", "status": "failed", "reason": all_markets.RETRYABLE, "live_contracts": "2.00"},
+                 {"ticker": "AAA-LOST", "status": "failed", "reason": all_markets.RETRYABLE, "live_contracts": "3.00"},
+                 {"ticker": "AAA-LOST", "status": "failed", "reason": all_markets.RETRYABLE, "live_contracts": "2.00"}]   # shrank: not listed
+        with tempfile.TemporaryDirectory() as name:
+            copy = self.copy_with_lines(name, lines)
+            checks = all_markets.statuses(copy)["checks"]
+            saved_without_a_tape = self.statuses_of(copy, "CCC-OPEN")
+        self.assertEqual(checks, {"saved_lines_without_a_tape": ["CCC-OPEN"], "markets_with_more_than_one_saved_line": ["AAA-4"],
+                                  "live_totals_that_grew": {"BBB-RETRY": ["1.00", "2.00", "2.00"]}})
+        self.assertEqual(saved_without_a_tape, (("not finished", None), ("not finished", None)))       # fetch reads it again
+
+    def test_statuses_count_each_differing_stratums_open_draws(self):
+        with tempfile.TemporaryDirectory() as name:
+            copy = self.copy_with_lines(name, [])
+            tape_path(copy, "AAA-1").unlink()                    # AAA-1 had a tape and no line: now it was never attempted
+            figures = all_markets.statuses(copy)["strata_that_differ"]["AAA"]
+        self.assertEqual((figures["complete tapes"], figures["the frozen rule"]),
+                         ({"hits_lost": 1, "hits_open": 1, "lost_share": 0.125}, {"hits_lost": 2, "hits_open": 1, "lost_share": 0.25}))
 
     def replayed(self):
         return [item for item in self.drawn if item["ticker"] not in self.UNSAVED]
@@ -1743,7 +1913,7 @@ class ReportTests(TestCase):
             with self.assertRaises(TripError):                              # this sample's own places must place every series
                 report(copy, resamples=10)
 
-    def test_sensitivities_are_exploratory_and_blocks_keep_the_primary_read_set(self):
+    def test_sensitivities_are_exploratory_and_blocks_keep_the_confirmatory_read_set(self):
         for label in ("one_step_back", "cent_fees"):
             line = self.result["sensitivities"][label]
             self.assertTrue(line["exploratory"])
@@ -1752,7 +1922,7 @@ class ReportTests(TestCase):
             self.assertTrue(all("would_lead" in item and "lead" not in item for item in line["strata"].values()))
         for label in ("6-hour blocks", "UTC days"):
             line = self.result["sensitivities"][label]
-            self.assertEqual((line["strata_read_in_the_primary_reading"], line["strata"], line["low_above_zero_and_bh_rejected"]), (0, {}, []))
+            self.assertEqual((line["strata_read_in_the_confirmatory_reading"], line["strata"], line["low_above_zero_and_bh_rejected"]), (0, {}, []))
 
 
 class ReadPathTests(TestCase):
@@ -1807,7 +1977,7 @@ class ReadPathTests(TestCase):
         (sample / "fetch_log.jsonl").write_text("".join(json.dumps({"ticker": item["ticker"], "status": "saved"}) + "\n" for item in drawn))
         (sample / "fee_changes.jsonl").write_text(json.dumps({"at": 1.0, "changes": []}) + "\n")
         (sample / "places.json").write_text(json.dumps({"series": {item["ticker"]: {"place": TOUCH, "back": queue_rule(10)} for item in cls.SERIES}}))
-        cls.drawn, cls.strata = drawn, strata
+        cls.drawn, cls.strata, cls.sample = drawn, strata, sample
         cls.one = report(sample, resamples=400, workers=1)
         cls.two = report(sample, resamples=400, workers=2)
 
@@ -1956,13 +2126,15 @@ class ReadPathTests(TestCase):
         self.assertEqual((pairs["clusters"], pairs["descriptive_only"]), (len({hour // 2 for hour in hours}), True))
         self.assertEqual(sorted(hourly["strata"]), ["GAIN", "pool:Mix"])
 
-    def test_refused_fees_are_lost_and_the_sensitivities_keep_the_primary_read_set(self):
+    def test_refused_fees_are_lost_and_the_sensitivities_keep_the_confirmatory_read_set(self):
         markets = self.one["markets"]
         self.assertEqual((markets["replayed"], markets["lost"]), (89, 7))
         self.assertEqual(markets["lost_by_reason"], {"fee type 'made_up_type' has no known maker rate": 7})
+        listed = all_markets.statuses(self.sample)["readings"]
+        self.assertTrue(all(item["markets"] == {"lost": 7, "replayed": 89} and item["lost_by_reason"] == markets["lost_by_reason"] for item in listed))
         for label in all_markets.BLOCKS:
             line = self.one["sensitivities"][label]
-            self.assertEqual((line["strata_read_in_the_primary_reading"], sorted(line["strata"])), (2, ["GAIN", "pool:Mix"]))
+            self.assertEqual((line["strata_read_in_the_confirmatory_reading"], sorted(line["strata"])), (2, ["GAIN", "pool:Mix"]))
         self.assertEqual(self.one["sensitivities"]["one_step_back"]["would_pass_lead_tests"],
                          sorted(name for name, line in self.one["sensitivities"]["one_step_back"]["strata"].items() if line["would_lead"]))
 
@@ -2296,7 +2468,7 @@ class NullCheckTests(TestCase):
 
 class ConfirmWeekTests(TestCase):
     def test_the_confirmation_week_must_be_the_one_before_the_period(self):
-        base = {"sample_sha256": "a", "places_sha256": "p", "reading": {"leads": [], "strata": {}}}
+        base = {"sample_sha256": "a", "places_sha256": "p", "reading": {"leads": [], "strata": {}}, "settings": COMPLETE, "markets": {}}
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             for label, before in (("gap", (0, 8)), ("short", (1, 9)), ("after", (20, 29)), ("early", (-1, 8)), ("long", (-1, 9))):
@@ -2312,11 +2484,13 @@ class ConfirmWeekTests(TestCase):
 class ConfirmTests(TestCase):
     """The confirmation reads the period's leads in the preceding week with Holm at 0.025 (the frozen rule)."""
 
-    def reports(self, folder, there):
-        period = {"sample": {"first_ts": 10, "last_ts": 19}, "sample_sha256": "a", "places_sha256": "p",
+    def reports(self, folder, there, settings=COMPLETE):
+        markets = {"drawn": 3, "replayed": 2, "lost": 1}
+        period = {"sample": {"first_ts": 10, "last_ts": 19}, "sample_sha256": "a", "places_sha256": "p", "settings": settings, "markets": markets,
                   "reading": {"leads": ["S1", "S2", "POOL"], "strata": {"S1": {"kind": "series"}, "S2": {"kind": "series"},
                                                                        "POOL": {"kind": "pooled"}}}}
-        confirmation = {"sample": {"first_ts": 0, "last_ts": 9}, "sample_sha256": "b", "places_sha256": "p", "reading": {"strata": there}}
+        confirmation = {"sample": {"first_ts": 0, "last_ts": 9}, "sample_sha256": "b", "places_sha256": "p", "settings": settings, "markets": markets,
+                        "reading": {"strata": there}}
         (folder / "period.json").write_text(json.dumps(period))
         (folder / "there.json").write_text(json.dumps(confirmation))
         return folder / "period.json", folder / "there.json"
@@ -2356,25 +2530,133 @@ class ConfirmTests(TestCase):
                 all_markets.confirm(period, other)
 
 
-    def test_both_weeks_must_be_read_the_same_way_and_the_reading_is_recorded(self):
+    def test_both_weeks_must_be_read_in_one_deciding_reading_and_the_reading_is_recorded(self):
         there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.5, "p": 0.004}}
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
-            plain = all_markets.confirm(*self.reports(folder, there))
-            self.assertEqual((plain["live_only"], plain["still_failing_lost"], plain["reading"]), (False, False, "context"))
-            for key in ("live_only", "still_failing_lost"):
+            for settings, reading in ((COMPLETE, "complete tapes"), (FROZEN, "the frozen rule")):
+                with self.subTest(reading=reading):           # complete tapes, (False, True), tells the two recorded options apart
+                    result = all_markets.confirm(*self.reports(folder, there, settings))
+                    self.assertEqual((result["live_only"], result["still_failing_lost"], result["reading"], result["confirmed"]),
+                                     (settings["live_only"], True, reading, ["S1"]))
+            for which in (0, 1):
+                with self.subTest(week=("period", "confirmation")[which]):
+                    paths = self.reports(folder, there)
+                    changed = json.loads(paths[which].read_text())
+                    paths[which].write_text(json.dumps({**changed, "settings": FROZEN}))
+                    with self.assertRaisesRegex(TripError, "not read the same way"):
+                        all_markets.confirm(*paths)
+
+    def test_only_a_deciding_reading_made_once_fetching_stopped_at_the_frozen_settings_is_read(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.5, "p": 0.004}}
+        cases = {
+            "a context reading": ({"settings": {**COMPLETE, "still_failing_lost": False}}, "a context reading"),
+            "the other context reading": ({"settings": {**FROZEN, "still_failing_lost": False}}, "a context reading"),
+            "no settings": ({"settings": None}, "does not record"),
+            "settings left out": ({"settings": {"live_only": False, "still_failing_lost": True}}, "does not record"),
+            "a setting as text": ({"settings": {**COMPLETE, "live_only": "false"}}, "does not record"),
+            "a setting as a number": ({"settings": {**COMPLETE, "still_failing_lost": 1}}, "does not record"),
+            "settings as a list": ({"settings": [False, True, True]}, "does not record"),
+            "other replay settings": ({"settings": {**COMPLETE, "the_frozen_settings": False}}, "not replayed at the frozen settings"),
+            "a market not finished": ({"markets": {"drawn": 3, "replayed": 2, "not finished": 1}}, "before fetching stopped"),
+            "a market not attempted": ({"markets": {"drawn": 3, "replayed": 2, "not attempted": 1}}, "before fetching stopped"),
+            "no market counts": ({"markets": None}, "before fetching stopped"),
+        }
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            for label, (change, message) in cases.items():
                 for which in (0, 1):
-                    with self.subTest(key=key, week=("period", "confirmation")[which]):
+                    with self.subTest(label, week=("period", "confirmation")[which]):
                         paths = self.reports(folder, there)
-                        changed = json.loads(paths[which].read_text())
-                        paths[which].write_text(json.dumps({**changed, "settings": {key: True}}))
-                        with self.assertRaisesRegex(TripError, "not read the same way"):
+                        paths[which].write_text(json.dumps({**json.loads(paths[which].read_text()), **change}))
+                        with self.assertRaisesRegex(TripError, ("the period report", "the confirmation week report")[which] + ".*" + message):
                             all_markets.confirm(*paths)
             paths = self.reports(folder, there)
-            for item in paths:
-                item.write_text(json.dumps({**json.loads(item.read_text()), "settings": {"live_only": False, "still_failing_lost": True}}))
-            primary = all_markets.confirm(*paths)
-            self.assertEqual((primary["reading"], primary["confirmed"]), ("primary", ["S1"]))
+            paths[0].write_text(json.dumps([COMPLETE]))
+            with self.assertRaisesRegex(TripError, "the period report does not record"):
+                all_markets.confirm(*paths)
+
+    def test_the_holm_family_can_be_given_and_each_of_its_leads_must_be_a_lead_of_the_period(self):
+        there = {"S1": {"kind": "series", "read": True, "value": 2.0, "low": 0.5, "p": 0.01},
+                 "S2": {"kind": "series", "read": True, "value": 1.0, "low": 0.1, "p": 0.2}}
+        with tempfile.TemporaryDirectory() as name:
+            paths = self.reports(Path(name), there)
+            own = all_markets.confirm(*paths)
+            given = all_markets.confirm(*paths, leads=["S1", "S2", "S1"])
+            none = all_markets.confirm(*paths, leads=[])
+            with self.assertRaisesRegex(TripError, "S9 is not a lead of the period report"):
+                all_markets.confirm(*paths, leads=["S1", "S9"])
+        self.assertEqual((own["leads"], own["confirmed"]), (["S1", "S2", "POOL"], []))     # 0.01 > 0.025 / 3: POOL was not drawn there
+        self.assertEqual((given["leads"], given["leads_of_the_period_report"], given["confirmed"]), (["S1", "S2"], ["S1", "S2", "POOL"], ["S1"]))
+        self.assertEqual((none["leads"], none["strata"], none["confirmed"]), ([], {}, []))
+
+
+class DecideTests(TestCase):
+    """The two deciding readings decide together: a lead of both, confirmed in both (ADR-036's amendment of 2026-12-13)."""
+
+    STRATA = {"S1": {"kind": "series"}, "S2": {"kind": "series"}, "S3": {"kind": "series"}}
+
+    def write(self, folder, name, settings, leads=(), there=None, sample=("a", 10, 19), places="p"):
+        digest, first, last = sample
+        path = Path(folder) / f"{name}.json"
+        path.write_text(json.dumps({"sample": {"first_ts": first, "last_ts": last}, "sample_sha256": digest, "places_sha256": places,
+                                    "settings": settings, "markets": {"drawn": 3, "replayed": 3},
+                                    "reading": {"leads": list(leads), "strata": self.STRATA if there is None else there}}))
+        return path
+
+    def line(self, low, p):
+        return {"kind": "series", "read": True, "value": 1.0, "low": low, "p": p}
+
+    def test_a_lead_is_a_stratum_both_readings_give_and_it_is_confirmed_only_when_both_confirm_it(self):
+        week = ("b", 0, 9)
+        with tempfile.TemporaryDirectory() as name:
+            complete, frozen = self.write(name, "ct", COMPLETE, ["S1", "S2"]), self.write(name, "fr", FROZEN, ["S1", "S2", "S3"])
+            complete_there = self.write(name, "ct_there", COMPLETE, there={"S1": self.line(0.5, 0.01), "S2": self.line(0.2, 0.012)}, sample=week)
+            frozen_there = self.write(name, "fr_there", FROZEN, there={"S1": self.line(0.4, 0.01), "S2": self.line(0.3, 0.2)}, sample=week)
+            leads = all_markets.deciding_leads(complete, frozen)
+            result = all_markets.decide(complete, complete_there, frozen, frozen_there)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                codes = (main(["leads", str(complete), str(frozen)]),
+                         main(["decide", str(complete), str(complete_there), str(frozen), str(frozen_there)]),
+                         main(["confirm", str(frozen), str(frozen_there), "--leads", "S1,S2"]))
+        self.assertEqual(leads, {"leads": ["S1", "S2"], "only": "S1,S2",
+                                 "leads_of_one_reading_only": {"complete tapes": [], "the frozen rule": ["S3"]}})
+        self.assertEqual((result["complete tapes"]["confirmed"], result["the frozen rule"]["confirmed"], result["confirmed"]),
+                         (["S1", "S2"], ["S1"], ["S1"]))
+        # S3, a lead of the frozen rule's reading only, is not in its Holm family: 0.01 <= 0.025 / 2, though 0.01 > 0.025 / 3.
+        self.assertEqual((result["the frozen rule"]["leads"], result["the frozen rule"]["leads_of_the_period_report"]), (["S1", "S2"], ["S1", "S2", "S3"]))
+        self.assertEqual((result["complete tapes"]["reading"], result["the frozen rule"]["reading"]), ("complete tapes", "the frozen rule"))
+        self.assertEqual(codes, (0, 0, 0))
+        printed = json.loads("[" + out.getvalue().replace("}\n{", "},\n{") + "]")
+        self.assertEqual((printed[0], printed[1]["confirmed"], printed[2]["confirmed"]), (leads, ["S1"], ["S1"]))
+
+    def test_the_leads_need_both_deciding_readings_of_one_sample_at_one_set_of_places(self):
+        with tempfile.TemporaryDirectory() as name:
+            complete, frozen = self.write(name, "ct", COMPLETE, ["S1"]), self.write(name, "fr", FROZEN, ["S1"])
+            cases = {"swapped": ((frozen, complete), "the first report is not the complete-tapes reading"),
+                     "both complete tapes": ((complete, complete), "the second report is not the frozen rule's reading"),
+                     "a context reading": ((complete, self.write(name, "ctx", {**FROZEN, "still_failing_lost": False}, ["S1"])), "a context reading"),
+                     "another sample": ((complete, self.write(name, "other", FROZEN, ["S1"], sample=("z", 10, 19))), "not of one sample"),
+                     "other places": ((complete, self.write(name, "moved", FROZEN, ["S1"], places="q")), "not of one sample")}
+            for label, (paths, message) in cases.items():
+                with self.subTest(label), self.assertRaisesRegex(TripError, message):
+                    all_markets.deciding_leads(*paths)
+            none = all_markets.deciding_leads(complete, self.write(name, "fr2", FROZEN, ["S2"]))
+        self.assertEqual(none, {"leads": [], "only": "", "leads_of_one_reading_only": {"complete tapes": ["S1"], "the frozen rule": ["S2"]}})
+
+    def test_each_reading_reads_its_own_confirmation_week_and_both_weeks_are_of_one_sample(self):
+        there = {"S1": self.line(0.5, 0.01)}
+        with tempfile.TemporaryDirectory() as name:
+            complete, frozen = self.write(name, "ct", COMPLETE, ["S1"]), self.write(name, "fr", FROZEN, ["S1"])
+            complete_there = self.write(name, "ct_there", COMPLETE, there=there, sample=("b", 0, 9))
+            frozen_there = self.write(name, "fr_there", FROZEN, there=there, sample=("b", 0, 9))
+            elsewhere = self.write(name, "fr_elsewhere", FROZEN, there=there, sample=("c", 0, 9))
+            self.assertEqual(all_markets.decide(complete, complete_there, frozen, frozen_there)["confirmed"], ["S1"])
+            with self.assertRaisesRegex(TripError, "not read the same way"):
+                all_markets.decide(complete, frozen_there, frozen, complete_there)
+            with self.assertRaisesRegex(TripError, "the confirmation week's two reports are not of one sample"):
+                all_markets.decide(complete, complete_there, frozen, elsewhere)
 
 
 class CommandTests(TestCase):
@@ -2385,3 +2667,23 @@ class CommandTests(TestCase):
                 code = main(["draw", str(Path(name) / "nothing"), str(Path(name) / "out")])
             self.assertEqual(code, 1)
             self.assertTrue(error.getvalue().startswith("error: "))
+
+    def test_a_malformed_report_or_an_empty_only_is_an_error_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            texts = ('{"settings": null}', "[1, 2]", json.dumps({"settings": {**COMPLETE, "live_only": "false"}}), "{}")
+            for text in texts:
+                with self.subTest(text):
+                    for item in ("p.json", "c.json"):
+                        (folder / item).write_text(text)
+                    for command in (["confirm", "p.json", "c.json"], ["leads", "p.json", "c.json"]):
+                        error = io.StringIO()
+                        with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                            code = main([command[0]] + [str(folder / item) for item in command[1:]])
+                        self.assertEqual(code, 1)
+                        self.assertRegex(error.getvalue(), "^error: the (period|first) report does not record")
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error), contextlib.redirect_stdout(io.StringIO()):
+                code = main(["draw", str(folder / "nothing"), str(folder / "out"), "--only", ","])
+            self.assertEqual((code, error.getvalue()), (1, "error: --only names no stratum: with no leads there is no confirmation week to draw\n"))
+            self.assertFalse((folder / "out").exists())

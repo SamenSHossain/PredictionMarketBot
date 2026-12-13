@@ -30,16 +30,21 @@ the rule frozen in ``all_markets_rule.json`` before any tape was fetched:
    two sessions on different UTC days into each series' place in the queue (section 6's rule)
    and writes ``places.json``, whose SHA-256 is committed before any tape is replayed.
 5. ``null-check`` runs the reading on synthetic results with no edge laid on the drawn sample.
-   After the report, ``confirm`` reads the period's leads in the preceding week, drawn
-   there with ``draw --only`` and replayed at the period's frozen places.
+   ``statuses`` gives each drawn market's status in the four readings of item 6, replaying
+   nothing. After the reports, ``leads`` gives the period's leads; the preceding week is drawn
+   for them with ``draw --only``, fetched, and reported in both deciding readings at the
+   period's frozen places; ``decide`` confirms them (``confirm`` reads one reading's two weeks).
 6. ``report`` replays every saved market at its maker fee and reads each stratum's confirmatory
    cell (the one-cent exit at its series' place, entries between 10 and 90 cents, result at
    settlement, fees rounded up to $0.0001 a fill) on 4,000 joint draws of anchored hours: the
    gate, intervals, leads under Benjamini-Hochberg, and the count of gains against its null.
    Every other cell, the pooled rows and the categories are exploratory or description. Once
-   fetching has stopped, two readings decide leads: the primary one, ``--still-failing-lost``
-   (complete tapes), and the frozen rule's, ``--live-only --still-failing-lost`` (what
-   ``/markets/trades`` alone would give). ``settings.reading`` names a report's reading.
+   fetching has stopped, two readings decide together: complete tapes, ``--still-failing-lost``,
+   and the frozen rule's, ``--live-only --still-failing-lost`` (what ``/markets/trades`` alone
+   would have given). A stratum is a lead only when both give it; the confirmation week is
+   drawn for exactly those leads; and a lead is confirmed only when it is confirmed in both
+   readings, each with those leads as its Holm family (ADR-036's amendment of 2026-12-13).
+   The other two readings are context. ``settings.reading`` names a report's reading.
 
 The maker fee of a market is ``rate * multiplier * p * (1 - p)`` a contract, rounded up a fill,
 with the rate of its fee type (``round_trips.MAKER_RATES``) and the type and multiplier that the
@@ -52,12 +57,21 @@ Keyless GETs only; nothing here places an order. Standard library only, like the
     python3 studies/lbtrading/all_markets.py books data/exp6/sample          # twice, on different UTC days
     python3 studies/lbtrading/all_markets.py places data/exp6/sample
     python3 studies/lbtrading/all_markets.py null-check data/exp6/sample
+    # Once fetching has stopped: the statuses, then the two deciding readings and their leads.
+    python3 studies/lbtrading/all_markets.py statuses data/exp6/sample > data/exp6/statuses.json
     python3 studies/lbtrading/all_markets.py report data/exp6/sample --still-failing-lost --workers 4 > data/exp6/report.json
     python3 studies/lbtrading/all_markets.py report data/exp6/sample --live-only --still-failing-lost --workers 4 > data/exp6/report_live_only.json
-    # Leads only: the preceding week, drawn for the leads, fetched and replayed at the period's places.
+    python3 studies/lbtrading/all_markets.py leads data/exp6/report.json data/exp6/report_live_only.json > data/exp6/leads.json
+    # With leads only (none: nothing to confirm): the preceding week, drawn for them, fetched until nothing is
+    # left to try, and reported in both deciding readings at the period's frozen places.
     python3 studies/lbtrading/all_markets.py scan data/exp6/confirm_universe --first 1795719173 --last 1796323972
-    python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads>
-    python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6/confirm_report.json
+    python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads.json's only>
+    cp data/exp6/sample/places.json data/exp6/confirm/places.json
+    python3 studies/lbtrading/all_markets.py fetch data/exp6/confirm         # again until nothing is left to try
+    python3 studies/lbtrading/all_markets.py report data/exp6/confirm --still-failing-lost --workers 4 > data/exp6/confirm_report.json
+    python3 studies/lbtrading/all_markets.py report data/exp6/confirm --live-only --still-failing-lost --workers 4 > data/exp6/confirm_report_live_only.json
+    python3 studies/lbtrading/all_markets.py decide data/exp6/report.json data/exp6/confirm_report.json \
+        data/exp6/report_live_only.json data/exp6/confirm_report_live_only.json
 """
 
 from __future__ import annotations
@@ -119,7 +133,9 @@ TRADE_SOURCES = ("/markets/trades", "/historical/trades")
 SHORT = "the prints add up to"                    # how a volume mismatch's reason starts
 ARCHIVED = "its prints from /markets/trades, the one endpoint the rule names, fall short of the listed volume"   # lost read live only
 DIFFERING = "of the prints both endpoints hold differ between them"   # how a failure on a print the two endpoints disagree on reads
-READINGS = {(False, True): "primary", (True, True): "the frozen rule", (False, False): "context", (True, False): "context"}
+READINGS = {(False, True): "complete tapes", (True, True): "the frozen rule", (False, False): "context", (True, False): "context"}
+DECIDING = ("complete tapes", "the frozen rule")   # the two readings that decide leads and confirmation together
+STILL_FAILING = "requests kept failing when fetching stopped"   # why a market whose last attempt kept failing is lost, at the stop
 FEE_QUANTUM, STRESS_QUANTUM = 0.0001, 0.01        # dollars a fill's maker fee is rounded up to; the cent is a stress
 READ_DRAWS = 4_000                                # joint draws of anchored hours
 LOW_Q, HIGH_Q = 0.0125, 0.9875                    # quantiles of the drawn ratios
@@ -499,7 +515,7 @@ def tape_path(directory: Path, ticker: str) -> Path:
     return Path(directory) / "tapes" / f"{ticker}.csv"
 
 
-def _settled_failures(directory: Path, max_pages: int, live_only: bool = False) -> dict[str, str]:
+def _settled_failures(directory: Path, max_pages: int) -> dict[str, str]:
     """Drawn markets not to read again, and why: a tape over a page cap of at least ``max_pages``, or one that failed for a fixed reason in two runs.
 
     A run tries a market at most once, so two failed lines are two runs. A tape whose prints did not
@@ -510,8 +526,7 @@ def _settled_failures(directory: Path, max_pages: int, live_only: bool = False) 
     run is skipped. Every volume mismatch logged by a run before the amendment of 2026-12-13 (its
     line has no ``historical_pages``; those runs read only ``/markets/trades``) does not count, short
     or beyond the listing: the amended fetch reads such a market again, from the archive too when the
-    live prints fall short. Under ``live_only``, which reads the sample as that one endpoint would,
-    they count.
+    live prints fall short. ``_frozen_rule`` counts them, reading the log as that one endpoint would.
     """
     over, failures, mismatches = {}, Counter(), Counter()
     for entry in _log_entries(directory):
@@ -520,7 +535,7 @@ def _settled_failures(directory: Path, max_pages: int, live_only: bool = False) 
             over[ticker] = "over the page cap"
         elif entry.get("status") == "failed" and entry.get("reason") != RETRYABLE:
             mismatch = str(entry.get("reason", "")).startswith(SHORT)
-            if mismatch and "historical_pages" not in entry and not live_only:
+            if mismatch and "historical_pages" not in entry:
                 continue
             failures[ticker] += 1
             mismatches[ticker] += mismatch
@@ -715,23 +730,139 @@ def _archived(directory: Path) -> set[str]:
     return {ticker for ticker, entry in _last_saved(directory).items() if entry.get("historical_prints", 0) > 0}
 
 
-def _short_live(directory: Path, listed: dict[str, Decimal]) -> set[str]:
-    """Drawn tickers whose prints from ``/markets/trades`` alone fell short of ``listed`` in some attempt.
+def _live_total(entry: dict) -> Decimal | None:
+    """The contracts ``/markets/trades`` alone added up to in an attempt that read it to its end, when the line says.
 
-    Either the attempt read that endpoint to its end (``live_contracts``) or its saved line counts
-    prints only the archive held. The rule's one endpoint fails such a market's volume test, and
-    each later run of it would too: that endpoint only loses old prints, to the archive, as the
-    venue's cutoff moves forward (an assumption; amendment of 2026-12-13).
+    An amended line records them as ``live_contracts``. A volume mismatch logged before the amendment
+    of 2026-12-13, when only that endpoint was read, names them first in its reason.
     """
-    short = set()
+    if "live_contracts" in entry:
+        return Decimal(str(entry["live_contracts"]))
+    reason = str(entry.get("reason", ""))
+    if "historical_pages" in entry or entry.get("status") != "failed" or not reason.startswith(SHORT + " "):
+        return None
+    parts = reason[len(SHORT) + 1:].split(" contracts and the listing to ")
+    try:
+        return Decimal(parts[0]) if len(parts) == 2 else None
+    except InvalidOperation:
+        return None
+
+
+def _live_read(entry: dict, listed: Decimal) -> str | None:
+    """How an attempt's read of ``/markets/trades`` to its end compared with the listed volume: exact, short or beyond.
+
+    None when the line does not show that endpoint read to its end. A saved line without
+    ``live_contracts`` added up from that endpoint alone unless it counts prints only the archive
+    held. A line of the amended fetch without ``live_contracts`` (none of the sample's log; tests
+    write them) that read the archive shows a short read of unknown size: the archive is read only then.
+    """
+    total = _live_total(entry)
+    if total is not None:
+        return "exact" if total == listed else ("short" if total < listed else "beyond")
+    if entry.get("status") == "saved":
+        return "short" if entry.get("historical_prints", 0) > 0 else "exact"
+    return "short" if entry.get("historical_pages", 0) > 0 else None
+
+
+def _frozen_rule(directory: Path, listed: dict[str, Decimal], max_pages: int = MAX_PAGES) -> dict[str, tuple[str, str | None]]:
+    """Each attempted drawn market as the rule's one endpoint, ``/markets/trades``, would have left it (amendment of 2026-12-13).
+
+    A market's lines are read in order, as the rule's own runs would have gone. An attempt that read
+    that endpoint to its end saves the market when its prints added up to ``listed`` and is a volume
+    mismatch when they did not, whatever the archive did after. Any other attempt keeps its own
+    outcome: requests that kept failing, a fixed failure, or a tape over a page cap of at least
+    ``max_pages`` while that endpoint was read. An attempt that read more than ``max_pages`` of that
+    endpoint's pages (a run at a raised cap) is over the cap, as the rule's run would have been. A save
+    ends the market's reading; two fixed failures, or the cap, leave it ("left", with the rule's reason). A market neither saved nor left whose last
+    read of that endpoint to its end fell short is "short": the endpoint would fail it again, as it
+    only loses old prints to the archive while the venue's cutoff moves forward (an assumption).
+    Otherwise it is "open". Values: ``("saved", None)``, ``("left", reason)``, ``("short", ARCHIVED)``
+    or ``("open", None)``.
+    """
+    lines: dict[str, list[dict]] = defaultdict(list)
     for entry in _log_entries(directory):
-        ticker = entry.get("ticker")
-        if ticker not in listed:
+        if entry.get("ticker") in listed and entry.get("status") in ("saved", "failed", "over the page cap"):
+            lines[entry["ticker"]].append(entry)
+    out = {}
+    for ticker, entries in lines.items():
+        failures = mismatches = 0
+        outcome, last = None, None
+        for entry in entries:
+            if entry.get("pages", 0) - entry.get("historical_pages", 0) > max_pages:
+                outcome = ("left", "over the page cap")         # past the rule's cap on that endpoint alone
+                break
+            read = _live_read(entry, listed[ticker])
+            last = read or last
+            if read == "exact" and entry["status"] == "saved":
+                outcome = ("saved", None)
+                break
+            if read in ("short", "beyond"):
+                failures += 1
+                mismatches += 1
+            elif entry["status"] == "over the page cap":
+                if entry.get("max_pages", 0) >= max_pages:
+                    outcome = ("left", "over the page cap")
+                    break
+                continue
+            elif entry["status"] == "failed" and entry.get("reason") != RETRYABLE:
+                failures += 1
+            else:
+                continue
+            if failures >= 2:
+                outcome = ("left", "volume did not match twice" if mismatches == failures else "failed twice")
+                break
+        out[ticker] = outcome or (("short", ARCHIVED) if last == "short" else ("open", None))
+    return out
+
+
+def _market_statuses(directory: Path, markets: list[dict], live_only: bool, still_failing_lost: bool) -> dict[str, tuple[str, str | None]]:
+    """Each drawn market's status in one of the four readings, from the log and the tapes on disk, replaying nothing.
+
+    ``("tape", None)``: the reading replays its tape on disk, unless its maker fee is refused;
+    ``("lost", reason)``; ``("not finished", None)``: ``fetch`` would try it again; ``("not attempted", None)``.
+    The complete-tapes side (``live_only`` false): a tape on disk is replayed, unless the market is over
+    the rule's page cap, both endpoints' pages counted (an over-cap line at the rule's cap, or a saved
+    line past it from a run at a raised cap); a market without a tape is lost when it is over the cap or
+    failed for a fixed reason in two runs (``_settled_failures``). Under
+    ``live_only``: as ``_frozen_rule`` reads the log, replaying a market the rule's endpoint saved when
+    its tape on disk came from that endpoint alone (its last saved line counts no archived print), and
+    losing one it left or that is short. With ``still_failing_lost`` (once fetching has stopped), a market
+    otherwise unfinished whose last attempt failed because its requests kept failing is lost.
+    """
+    directory = Path(directory)
+    attempted = {entry["ticker"] for entry in _log_entries(directory) if "ticker" in entry}
+    last = {entry["ticker"]: entry.get("reason") if entry.get("status") == "failed" else None
+            for entry in _log_entries(directory) if "ticker" in entry}
+    still = {ticker for ticker, reason in last.items() if reason == RETRYABLE} if still_failing_lost else set()
+    saved = _last_saved(directory)
+    if live_only:
+        rule = _frozen_rule(directory, {market["ticker"]: Decimal(market["volume_fp"]) for market in markets})
+    else:
+        left = _settled_failures(directory, MAX_PAGES)
+    out: dict[str, tuple[str, str | None]] = {}
+    for market in markets:
+        ticker = market["ticker"]
+        taped = tape_path(directory, ticker).exists()
+        if live_only:
+            state, reason = rule.get(ticker, ("saved" if taped else "open", None))   # a tape without a line: saved before the amendment
+            if state == "saved" and taped:
+                out[ticker] = ("tape", None) if saved.get(ticker, {}).get("historical_prints", 0) == 0 else ("lost", ARCHIVED)
+                continue
+            if state in ("left", "short"):
+                out[ticker] = ("lost", reason)
+                continue
+        elif taped:
+            over = left.get(ticker) == "over the page cap" or saved.get(ticker, {}).get("pages", 0) > MAX_PAGES
+            out[ticker] = ("lost", "over the page cap") if over else ("tape", None)
             continue
-        if (entry.get("status") == "saved" and entry.get("historical_prints", 0) > 0) or (
-                "live_contracts" in entry and Decimal(str(entry["live_contracts"])) < listed[ticker]):
-            short.add(ticker)
-    return short
+        elif ticker in left:
+            out[ticker] = ("lost", left[ticker])
+            continue
+        if ticker in still:
+            out[ticker] = ("lost", STILL_FAILING)
+        else:
+            out[ticker] = ("not finished", None) if ticker in attempted else ("not attempted", None)
+    return out
 
 
 def _print_key(row: tuple) -> tuple:
@@ -1249,15 +1380,15 @@ def _as_exploratory(reading: dict) -> dict:
     return out
 
 
-def _reblocked(primary: dict, sums: dict[str, dict[int, tuple[float, float]]], joint: _Joint) -> dict:
-    """The strata the primary reading read, with intervals over wider clusters (a sensitivity): no gate is applied again."""
-    names = sorted(name for name, line in primary["strata"].items() if line["read"])
+def _reblocked(confirmatory: dict, sums: dict[str, dict[int, tuple[float, float]]], joint: _Joint) -> dict:
+    """The strata the confirmatory cell's reading read, with intervals over wider clusters (a sensitivity): no gate is applied again."""
+    names = sorted(name for name, line in confirmatory["strata"].items() if line["read"])
     strata = {name: _interval(sums[name], joint)[0] for name in names}
     rejected = benjamini_hochberg({name: strata[name]["p"] for name in names if strata[name]["p"] is not None})
     for name, line in strata.items():
         line["low_above_zero"] = line["low"] is not None and line["low"] > 0
         line["bh_rejected"] = name in rejected
-    return {"exploratory": True, "strata_read_in_the_primary_reading": len(names), "strata": strata,
+    return {"exploratory": True, "strata_read_in_the_confirmatory_reading": len(names), "strata": strata,
             "low_above_zero_and_bh_rejected": [name for name in names if strata[name]["low_above_zero"] and strata[name]["bh_rejected"]]}
 
 
@@ -1328,6 +1459,18 @@ def _kish(values: Iterable[float]) -> float:
     return fsum(values) ** 2 / fsum(value * value for value in values) if values else 0.0
 
 
+def _fee_inputs(directory: Path, sample: dict) -> tuple:
+    """What ``maker_rate`` reads: the listed series, the venue's fee changes, how many histories were saved, the audited events, and when the series were listed."""
+    universe = _universe_of(sample)
+    listed = json.loads((universe / "series.json").read_text(encoding="utf-8"))["series"]
+    series = {item["ticker"]: item for item in listed if isinstance(item, dict) and isinstance(item.get("ticker"), str)}
+    events_path = directory / "events.json"
+    events = json.loads(events_path.read_text(encoding="utf-8")) if events_path.exists() else {}
+    changes, histories = _fee_history(directory)
+    _require(histories > 0, "the fee history was never saved: run fetch")
+    return series, changes, histories, events, _listed_at(universe)
+
+
 def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, workers: int = 1, thresholds: Sequence[float] = THRESHOLDS,
            lot: float = LOT, delay: float = DELAY, queues: Sequence[float] = QUEUES, marks: str = MARK_LAST, still_failing_lost: bool = False,
            live_only: bool = False, progress=None) -> dict:
@@ -1337,18 +1480,18 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     from its stratum's draws whose markets were replayed: ``n * V / (m * v)``. A drawn market
     whose tape is over the rule's page cap, that failed for a fixed reason in two runs, or whose
     maker fee is refused, is lost; one that ``fetch`` would still try leaves its stratum
-    incomplete. Once fetching has stopped, ``still_failing_lost`` counts a market whose last
-    attempt failed because its requests kept failing as lost, as the rule's "could not be
-    saved" does. ``live_only`` reads the sample as the rule's one endpoint,
-    ``GET /markets/trades``, would (amendment of 2026-12-13): a market whose prints from that
-    endpoint fell short of the listed volume in any attempt is lost, whatever came after (a
-    tape completed from the archive, or a failure there), and so is one the rule would have
-    left, after two fixed failures (a volume mismatch on either endpoint's reading included),
-    before any later tape. ``settings.reading`` names which of the four readings a report is:
-    the primary one is ``still_failing_lost`` alone, the frozen rule's is both options, and
-    the other two are context (ADR-036's amendment of 2026-12-13). The confirmatory
-    cell of each market is the one-cent exit
-    at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
+    incomplete (``_market_statuses``). Once fetching has stopped, ``still_failing_lost`` counts a
+    market whose last attempt failed because its requests kept failing as lost, as the rule's
+    "could not be saved" does. ``live_only`` reads the sample as the rule's one endpoint,
+    ``GET /markets/trades``, would have (amendment of 2026-12-13): each market's attempts are read
+    in order as the rule's runs (``_frozen_rule``), a market the rule would have left is lost, and
+    so is one whose last read of that endpoint to its end fell short, whatever the archive gave.
+    ``settings.reading`` names which of the four readings a report is: complete tapes is
+    ``still_failing_lost`` alone and the frozen rule's is both options; they decide together. The
+    other two are context (ADR-036's amendment of 2026-12-13). A report is a deciding reading only
+    when it is one of those two, ``settings.the_frozen_settings`` holds, and fetching had stopped:
+    no market is left unfinished or unattempted. The confirmatory cell of each market is the
+    one-cent exit at its series' frozen place, entries between 10 and 90 cents, result at settlement, fees
     rounded up to $0.0001 a fill; ``read_strata`` reads the strata on joint draws of anchored
     hours. Sensitivities (exploratory): the place one step back, fees rounded to the cent,
     and clusters of 6 hours and of UTC days (description only when there are fewer clusters
@@ -1366,51 +1509,27 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     placed = frozen["series"]
     sample_sha256 = _digest([directory / "sample.json"])
     own_places = frozen.get("sample_sha256", sample_sha256) == sample_sha256       # another sample's places: the confirmation week
-    universe = _universe_of(sample)
-    listed = json.loads((universe / "series.json").read_text(encoding="utf-8"))["series"]
-    series = {item["ticker"]: item for item in listed if isinstance(item, dict) and isinstance(item.get("ticker"), str)}
-    listed_at = _listed_at(universe)
     replayed_rules = {TOUCH, THROUGH} | {queue_rule(ahead) for ahead in queues}
     _require(all(item[key] in replayed_rules for item in placed.values() for key in ("place", "back")),
              "a frozen place is not among the replayed queues")
-    events_path = directory / "events.json"
-    events = json.loads(events_path.read_text(encoding="utf-8")) if events_path.exists() else {}
-    changes, histories = _fee_history(directory)
-    _require(histories > 0, "the fee history was never saved: run fetch")
-    attempted = {entry["ticker"] for entry in _log_entries(directory) if "ticker" in entry}
-    settled = _settled_failures(directory, MAX_PAGES, live_only=live_only)
-    left = dict(settled)                # the rule's own leaving: over the cap, or a fixed failure in two runs
+    series, changes, histories, events, listed_at = _fee_inputs(directory, sample)
     archived = _archived(directory)
-    short = _short_live(directory, {market["ticker"]: Decimal(market["volume_fp"]) for market in sample["markets"]}) if live_only else set()
-    if still_failing_lost:          # fetching has stopped: a market whose requests still fail could not be saved (the rule's "lost")
-        last = {entry["ticker"]: entry.get("reason") if entry.get("status") == "failed" else None   # each market's last attempt
-                for entry in _log_entries(directory) if "ticker" in entry}
-        settled = settled | {ticker: "requests kept failing when fetching stopped" for ticker, reason in last.items()
-                             if reason == RETRYABLE and ticker not in settled}
+    statuses = _market_statuses(directory, sample["markets"], live_only, still_failing_lost)
     jobs, used, lost_markets, lost_list, status, defaulted = [], [], Counter(), [], {}, Counter()
     quanta = (FEE_QUANTUM, STRESS_QUANTUM)
     for market in sample["markets"]:
         ticker, path = market["ticker"], tape_path(directory, market["ticker"])
-        if live_only and (ticker in left or ticker in short):    # the rule left it, or its one endpoint fell short: lost whatever came after
-            reason = left.get(ticker, ARCHIVED)
-            status[ticker] = "lost"
-            lost_markets[reason] += 1
-            lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": reason})
-            continue
-        if not path.exists():               # a tape is renamed into place only once it adds up to the listed volume
-            if ticker in settled:
-                status[ticker] = "lost"
-                lost_markets[settled[ticker]] += 1
-                lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": settled[ticker]})
-            else:
-                status[ticker] = "not finished" if ticker in attempted else "not attempted"
-            continue
-        try:
-            rate, source = maker_rate(market, series, changes, events, listed_at)
-        except TripError as exc:
-            status[ticker] = "lost"
-            lost_markets[str(exc)] += 1
-            lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": str(exc)})
+        state, reason = statuses[ticker]
+        if state == "tape":
+            try:
+                rate, source = maker_rate(market, series, changes, events, listed_at)
+            except TripError as exc:
+                state, reason = "lost", str(exc)
+        if state != "tape":
+            status[ticker] = state
+            if state == "lost":
+                lost_markets[reason] += 1
+                lost_list.append({"ticker": ticker, "stratum": market["stratum"], "reason": reason})
             continue
         if market["series"] not in placed:
             _require(not own_places, f"series {market['series']} has no frozen place")
@@ -1471,7 +1590,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
     as_sums = lambda table: {name: {hour: tuple(value) for hour, value in table[name].items()} for name in table}  # noqa: E731
     hours = {market["anchor_hour"] for market in used}
     joint = _Joint(hours, resamples, f"{seed}:joint")
-    primary = read_strata(as_sums(confirm), kinds, lost, complete, joint)
+    confirmatory = read_strata(as_sums(confirm), kinds, lost, complete, joint)
     sensitivities = {"one_step_back": _as_exploratory(read_strata(as_sums(back), kinds, lost, complete, joint)),
                      "cent_fees": _as_exploratory(read_strata(as_sums(cents), kinds, lost, complete, joint))}
     for label, size in BLOCKS.items():
@@ -1481,7 +1600,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
                 blocked[name][hour // size][0] += top
                 blocked[name][hour // size][1] += bottom
         clusters = {hour // size for hour in hours}
-        sensitivities[label] = _reblocked(primary, as_sums(blocked), _Joint(clusters, resamples, f"{seed}:{label}"))
+        sensitivities[label] = _reblocked(confirmatory, as_sums(blocked), _Joint(clusters, resamples, f"{seed}:{label}"))
         # Fewer clusters than the gate's least hours are too few for a percentile bootstrap: description only.
         sensitivities[label].update(clusters=len(clusters), descriptive_only=len(clusters) < LEAST_READ_HOURS)
     all_sums: dict[int, list[float]] = defaultdict(lambda: [0.0, 0.0])
@@ -1495,7 +1614,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
         by_stratum[name] += value
     total_entries = fsum(by_stratum.values())
     confirm_sums = as_sums(confirm)
-    equal = _equal_weight({name: confirm_sums[name] for name, line in primary["strata"].items() if line["read"]}, joint)
+    equal = _equal_weight({name: confirm_sums[name] for name, line in confirmatory["strata"].items() if line["read"]}, joint)
     pooled_row = {"name": "all non-15-minute series", **pooled,
                   "kish_markets": _kish(value for _, value in market_entries), "kish_hours": _kish(value[1] for value in all_sums.values()),
                   "largest_stratum": max(by_stratum, key=by_stratum.get) if total_entries else None,
@@ -1516,7 +1635,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
             line["result_at_settlement"] = _interval({hour: (row[RESULT_CLOSE], row[CONTRACTS]) for hour, row in per_hour.items()}, joint)[0]
             if group[0] in ("category", "fee"):
                 line["description_only"] = True
-            if group[0] != "all" and not (group[0] == "stratum" and primary["strata"][group[1]]["read"]):
+            if group[0] != "all" and not (group[0] == "stratum" and confirmatory["strata"][group[1]]["read"]):
                 line["result_at_settlement"].update(low=None, high=None, p=None, draws_without_entries=None)
                 line["not_readable"] = True                 # unread strata and categories: point values only (the claims)
         if rule != HOLD:
@@ -1533,7 +1652,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
                                  "total_cents_per_contract": 100 * fsum(row[2] + row[4] - row[5] for row in per_hour) / contracts,
                                  "fees_cents_per_contract": 100 * fsum(row[5] for row in per_hour) / contracts,
                                  "paired_share_of_contracts": 2 * fsum(row[1] for row in per_hour) / contracts})
-    for name, line in primary["strata"].items():
+    for name, line in confirmatory["strata"].items():
         info = strata[name]
         drawn = [market for market in sample["markets"] if market["stratum"] == name]
         line.update({"category": info["category"], "series": info["series"] if info["kind"] == "series" else len(info["series"]),
@@ -1566,7 +1685,7 @@ def report(directory: Path, resamples: int = READ_DRAWS, seed: int = SEED, worke
                      # the replay's settings only: which markets count lost is the reading's
                      "the_frozen_settings": (tuple(thresholds) == THRESHOLDS and lot == LOT and delay == DELAY and tuple(queues) == QUEUES
                                              and marks == MARK_LAST and resamples == READ_DRAWS and seed == SEED)},
-        "reading": primary, "pooled": pooled_row, "sensitivities": sensitivities, "rows": explore, "maker_account": account_rows,
+        "reading": confirmatory, "pooled": pooled_row, "sensitivities": sensitivities, "rows": explore, "maker_account": account_rows,
     }
 
 
@@ -1638,44 +1757,162 @@ def null_check(directory: Path, runs: int = NULL_RUNS, resamples: int = READ_DRA
     return result
 
 
-def confirm(period_report: Path, confirmation_report: Path, alpha: float = CONFIRM_ALPHA) -> dict:
+def _deciding_reading(report_: dict, which: str) -> str:
+    """The deciding reading a ``report`` output holds, or a refusal (ADR-036's amendment of 2026-12-13).
+
+    Its settings must say, as true or false, whether it was read live only and with markets still
+    failing lost, and that its replay used the frozen settings; its reading must be complete tapes or
+    the frozen rule; and it must have been made once fetching had stopped, with no drawn market left
+    unfinished or unattempted.
+    """
+    settings = report_.get("settings") if isinstance(report_, dict) else None
+    _require(isinstance(settings, dict) and all(isinstance(settings.get(key), bool) for key in ("live_only", "still_failing_lost", "the_frozen_settings")),
+             f"the {which} report does not record live_only, still_failing_lost and the_frozen_settings as true or false")
+    reading = READINGS[(settings["live_only"], settings["still_failing_lost"])]
+    _require(reading in DECIDING, f"the {which} report is a context reading: only complete tapes and the frozen rule decide")
+    _require(settings["the_frozen_settings"], f"the {which} report was not replayed at the frozen settings")
+    markets = report_.get("markets")
+    _require(isinstance(markets, dict) and not markets.get("not finished") and not markets.get("not attempted"),
+             f"the {which} report was made before fetching stopped: a drawn market was not finished or not attempted")
+    return reading
+
+
+def confirm(period_report: Path, confirmation_report: Path, alpha: float = CONFIRM_ALPHA, leads: Sequence[str] | None = None) -> dict:
     """The period's leads read in the preceding week (the frozen rule), from the two weeks' ``report`` outputs.
 
     A lead is confirmed when its stratum, drawn there as the same kind of stratum, passes the
     gate there, its lower quantile there is above zero, and Holm's step-down at ``alpha`` over
-    the p-values there of all the period's leads rejects it. A lead not drawn there as its own
-    stratum, or not read there, stays in Holm's family with p = 1 and is unconfirmed. Both
-    weeks must have been replayed at the same frozen places and read the same way (``live_only``
-    and ``still_failing_lost``), and the confirmation week must end just before the period
-    starts and be as long.
+    the p-values there of all the leads rejects it. A lead not drawn there as its own stratum, or
+    not read there, stays in Holm's family with p = 1 and is unconfirmed. The leads are the period
+    report's own, or ``leads``, each of which must be one of them: ``decide`` passes the leads of
+    both deciding readings. Both reports must hold the same deciding reading (``_deciding_reading``)
+    and have been replayed at the same frozen places, and the confirmation week must end just
+    before the period starts and be as long.
     """
     period = json.loads(Path(period_report).read_text(encoding="utf-8"))
     there = json.loads(Path(confirmation_report).read_text(encoding="utf-8"))
+    reading = _deciding_reading(period, "period")
+    _require(_deciding_reading(there, "confirmation week") == reading, "the two weeks were not read the same way: live_only or still_failing_lost differs")
     _require(there["places_sha256"] == period["places_sha256"], "the confirmation week was not replayed at the period's frozen places")
-    readings = [tuple(bool(report_.get("settings", {}).get(key, False)) for key in ("live_only", "still_failing_lost"))
-                for report_ in (period, there)]
-    _require(readings[0] == readings[1], "the two weeks were not read the same way: live_only or still_failing_lost differs")
     first, last, before_first, before_last = (period["sample"]["first_ts"], period["sample"]["last_ts"], there["sample"]["first_ts"],
                                               there["sample"]["last_ts"])
     _require(before_last + 1 == first and before_last - before_first == last - first, "the confirmation week is not the one before the period")
-    leads = period["reading"]["leads"]
+    own = period["reading"]["leads"]
+    leads = own if leads is None else list(dict.fromkeys(leads))
+    for name in leads:
+        _require(name in own, f"{name} is not a lead of the period report")
     lines = {}
     for name in leads:
         line = there["reading"]["strata"].get(name)
         kind = period["reading"]["strata"][name]["kind"]
-        own = line is not None and line["kind"] == kind
-        read = bool(own and line["read"])
-        lines[name] = {"kind": kind, "drawn_there_as_its_own_stratum": own, "read_there": read, "value_there": line["value"] if own else None,
+        drawn = line is not None and line["kind"] == kind
+        read = bool(drawn and line["read"])
+        lines[name] = {"kind": kind, "drawn_there_as_its_own_stratum": drawn, "read_there": read, "value_there": line["value"] if drawn else None,
                        "low_there": line["low"] if read else None, "p_there": line["p"] if read else 1.0}
     rejected = holm({name: item["p_there"] for name, item in lines.items()}, alpha)
     for name, item in lines.items():
         item["holm_rejected"] = name in rejected
         item["confirmed"] = bool(item["read_there"] and item["low_there"] > 0 and name in rejected)
+    settings = period["settings"]
     return {"alpha": alpha, "period": [period["sample"]["first_ts"], period["sample"]["last_ts"]],
             "confirmation_period": [there["sample"]["first_ts"], there["sample"]["last_ts"]],
             "samples_sha256": [period["sample_sha256"], there["sample_sha256"]], "places_sha256": period["places_sha256"],
-            "live_only": readings[0][0], "still_failing_lost": readings[0][1], "reading": READINGS[readings[0]],
-            "leads": leads, "strata": lines, "confirmed": sorted(name for name, item in lines.items() if item["confirmed"])}
+            "live_only": settings["live_only"], "still_failing_lost": settings["still_failing_lost"], "reading": reading,
+            "leads": leads, "leads_of_the_period_report": own, "strata": lines,
+            "confirmed": sorted(name for name, item in lines.items() if item["confirmed"])}
+
+
+def deciding_leads(complete_tapes_report: Path, frozen_rule_report: Path) -> dict:
+    """The period's leads: the strata both deciding readings give as leads (ADR-036's amendment of 2026-12-13).
+
+    The confirmation week is drawn for exactly these (``draw --only``, the comma-separated ``only``),
+    and each ``confirm`` of ``decide`` reads them as its Holm family. The leads of one reading only are
+    listed; they are not drawn in the confirmation week and decide nothing. With no leads there is
+    nothing to confirm and no confirmation week to draw.
+    """
+    one = json.loads(Path(complete_tapes_report).read_text(encoding="utf-8"))
+    two = json.loads(Path(frozen_rule_report).read_text(encoding="utf-8"))
+    _require(_deciding_reading(one, "first") == "complete tapes", "the first report is not the complete-tapes reading (report --still-failing-lost)")
+    _require(_deciding_reading(two, "second") == "the frozen rule",
+             "the second report is not the frozen rule's reading (report --live-only --still-failing-lost)")
+    _require(one["sample_sha256"] == two["sample_sha256"] and one["places_sha256"] == two["places_sha256"],
+             "the two reports are not of one sample replayed at one set of places")
+    first, second = set(one["reading"]["leads"]), set(two["reading"]["leads"])
+    both = sorted(first & second)
+    return {"leads": both, "only": ",".join(both),
+            "leads_of_one_reading_only": {"complete tapes": sorted(first - second), "the frozen rule": sorted(second - first)}}
+
+
+def decide(complete_tapes_period: Path, complete_tapes_there: Path, frozen_rule_period: Path, frozen_rule_there: Path,
+           alpha: float = CONFIRM_ALPHA) -> dict:
+    """ADR-036's decision: a lead is a stratum both deciding readings give as a lead, confirmed only when both confirm it.
+
+    Each reading's two weeks go to ``confirm`` with the leads of both (``deciding_leads``) as its
+    Holm family; the two confirmation reports must be of one sample (amendment of 2026-12-13).
+    """
+    leads = deciding_leads(complete_tapes_period, frozen_rule_period)
+    one = confirm(complete_tapes_period, complete_tapes_there, alpha, leads["leads"])
+    two = confirm(frozen_rule_period, frozen_rule_there, alpha, leads["leads"])
+    _require(one["samples_sha256"][1] == two["samples_sha256"][1], "the confirmation week's two reports are not of one sample")
+    return {"alpha": alpha, **leads, "complete tapes": one, "the frozen rule": two,
+            "confirmed": sorted(set(one["confirmed"]) & set(two["confirmed"]))}
+
+
+def statuses(directory: Path) -> dict:
+    """Each drawn market's status in the four readings, replaying nothing (ADR-036's amendment of 2026-12-13).
+
+    From the log, the tapes on disk and the fee history: each reading's markets by status and its
+    lost markets by reason; the markets the two deciding readings treat differently, and their
+    strata's lost and open draws in each; and checks on the log: saved lines without a tape, markets
+    with more than one saved line, and markets whose total from ``/markets/trades`` grew between
+    attempts, which the frozen rule's reading assumes never happens.
+    """
+    directory = Path(directory)
+    sample = json.loads((directory / "sample.json").read_text(encoding="utf-8"))
+    markets, strata = sample["markets"], sample["strata"]
+    series, changes, _, events, listed_at = _fee_inputs(directory, sample)
+    refused = {}
+    for market in markets:
+        if tape_path(directory, market["ticker"]).exists():
+            try:
+                maker_rate(market, series, changes, events, listed_at)
+            except TripError as exc:
+                refused[market["ticker"]] = str(exc)
+    tables, readings = {}, []
+    for live_only, still in ((False, True), (True, True), (False, False), (True, False)):
+        table = {}
+        for ticker, (state, reason) in _market_statuses(directory, markets, live_only, still).items():
+            table[ticker] = ("lost", refused[ticker]) if state == "tape" and ticker in refused else ("replayed" if state == "tape" else state, reason)
+        tables[(live_only, still)] = table
+        readings.append({"live_only": live_only, "still_failing_lost": still, "reading": READINGS[(live_only, still)],
+                         "markets": dict(sorted(Counter(state for state, _ in table.values()).items())),
+                         "lost_by_reason": dict(sorted(Counter(reason for state, reason in table.values() if state == "lost").items()))})
+    one, two = tables[(False, True)], tables[(True, True)]
+    differ = [market for market in markets if one[market["ticker"]] != two[market["ticker"]]]
+    figures = {}
+    for name in sorted({market["stratum"] for market in differ}):
+        figures[name] = {"kind": strata[name]["kind"], "hits": strata[name]["hits"]}
+        for label, table in (("complete tapes", one), ("the frozen rule", two)):
+            lost = sum(market["hits"] for market in markets if market["stratum"] == name and table[market["ticker"]][0] == "lost")
+            open_ = sum(market["hits"] for market in markets if market["stratum"] == name and table[market["ticker"]][0] in ("not finished", "not attempted"))
+            figures[name][label] = {"hits_lost": lost, "hits_open": open_, "lost_share": lost / strata[name]["hits"]}
+    drawn = {market["ticker"] for market in markets}
+    saved, totals = Counter(), defaultdict(list)
+    for entry in _log_entries(directory):
+        if entry.get("ticker") in drawn:
+            saved[entry["ticker"]] += entry.get("status") == "saved"
+            total = _live_total(entry)
+            if total is not None:
+                totals[entry["ticker"]].append(total)
+    grew = {ticker: [str(total) for total in values] for ticker, values in sorted(totals.items())
+            if any(later > earlier for index, earlier in enumerate(values) for later in values[index + 1:])}
+    return {"readings": readings,
+            "differ": [{"ticker": market["ticker"], "stratum": market["stratum"], "kind": strata[market["stratum"]]["kind"],
+                        "complete tapes": list(one[market["ticker"]]), "the frozen rule": list(two[market["ticker"]])} for market in differ],
+            "strata_that_differ": figures,
+            "checks": {"saved_lines_without_a_tape": sorted(ticker for ticker in saved if saved[ticker] and not tape_path(directory, ticker).exists()),
+                       "markets_with_more_than_one_saved_line": sorted(ticker for ticker, count in saved.items() if count > 1),
+                       "live_totals_that_grew": grew}}
 
 
 # ---------------------------------------------------------------- command line
@@ -1700,7 +1937,8 @@ def main(argv: list[str] | None = None) -> int:
     drawing.add_argument("--hits", type=int, default=HITS, help="draws in a stratum that is read")
     drawing.add_argument("--context-hits", type=int, default=CONTEXT_HITS, help="draws in a context pool")
     drawing.add_argument("--seed", type=int, default=SEED)
-    drawing.add_argument("--only", type=names, default=(), help="strata to draw: series tickers or pool:<category>")
+    drawing.add_argument("--only", type=names, default=None,
+                         help="strata to draw: series tickers or pool:<category> (the leads command's only); every stratum when left out")
     drawing.add_argument("--skip-frequencies", type=names, default=SKIP_FREQUENCIES)
     getting = commands.add_parser("fetch", help="save every print of each drawn market, the fee history and a few drawn events")
     getting.add_argument("directory", type=Path)
@@ -1722,13 +1960,28 @@ def main(argv: list[str] | None = None) -> int:
     show.add_argument("--marks", choices=(MARK_LAST, MARK_SIDES), default=MARK_LAST)
     show.add_argument("--workers", type=int, default=1)
     show.add_argument("--still-failing-lost", action="store_true",
-                      help="fetching has stopped: count markets whose last attempt's requests kept failing as lost (the rule's reading)")
+                      help="fetching has stopped: count markets whose last attempt's requests kept failing as lost "
+                           "(alone: the complete-tapes reading; with --live-only: the frozen rule's)")
     show.add_argument("--live-only", action="store_true",
-                      help="read as the rule's one endpoint, /markets/trades, would: tapes that needed archived prints are lost")
-    confirming = commands.add_parser("confirm", help="confirm the period's leads from the two weeks' report outputs (Holm)")
+                      help="read as the rule's one endpoint, /markets/trades, would have: a market it would have left, or whose last "
+                           "read of it to its end fell short, is lost (with --still-failing-lost: the frozen rule's reading)")
+    confirming = commands.add_parser("confirm", help="confirm the period's leads from one deciding reading's two weekly report outputs (Holm)")
     confirming.add_argument("period_report", type=Path)
     confirming.add_argument("confirmation_report", type=Path)
     confirming.add_argument("--alpha", type=float, default=CONFIRM_ALPHA)
+    confirming.add_argument("--leads", type=names, default=None,
+                            help="the Holm family, each a lead of the period report: the leads command's only (default: the period report's own)")
+    pairing = commands.add_parser("leads", help="the period's leads: the strata both deciding readings' reports give as leads")
+    pairing.add_argument("complete_tapes_report", type=Path, help="report --still-failing-lost, once fetching has stopped")
+    pairing.add_argument("frozen_rule_report", type=Path, help="report --live-only --still-failing-lost, once fetching has stopped")
+    deciding = commands.add_parser("decide", help="confirm the leads in both deciding readings; a lead is confirmed only when both confirm it")
+    deciding.add_argument("complete_tapes_period", type=Path)
+    deciding.add_argument("complete_tapes_there", type=Path, help="the confirmation week's report --still-failing-lost")
+    deciding.add_argument("frozen_rule_period", type=Path)
+    deciding.add_argument("frozen_rule_there", type=Path, help="the confirmation week's report --live-only --still-failing-lost")
+    deciding.add_argument("--alpha", type=float, default=CONFIRM_ALPHA)
+    counting = commands.add_parser("statuses", help="each drawn market's status in the four readings, from the log and tapes; replays nothing")
+    counting.add_argument("directory", type=Path)
     check = commands.add_parser("null-check", help="run the frozen reading on synthetic results with no edge, on the drawn sample")
     check.add_argument("directory", type=Path)
     check.add_argument("--runs", type=int, default=NULL_RUNS)
@@ -1739,8 +1992,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan":
             result = scan(PublicReader(tries=60), args.directory, args.first, args.last, size=args.chunk, progress=say)
         elif args.command == "draw":
+            _require(args.only is None or bool(args.only), "--only names no stratum: with no leads there is no confirmation week to draw")
             result = draw(args.universe, args.directory, min_hours=args.min_hours, hits=args.hits, context_hits=args.context_hits,
-                          seed=args.seed, only=args.only, skip_frequencies=args.skip_frequencies)
+                          seed=args.seed, only=args.only or (), skip_frequencies=args.skip_frequencies)
         elif args.command == "fetch":
             result = fetch(PublicReader(tries=60), args.directory, max_pages=args.max_pages, audit_events=args.audit_events, progress=say)
         elif args.command == "books":
@@ -1748,7 +2002,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "places":
             result = places(args.directory)
         elif args.command == "confirm":
-            result = confirm(args.period_report, args.confirmation_report, alpha=args.alpha)
+            result = confirm(args.period_report, args.confirmation_report, alpha=args.alpha, leads=args.leads)
+        elif args.command == "leads":
+            result = deciding_leads(args.complete_tapes_report, args.frozen_rule_report)
+        elif args.command == "decide":
+            result = decide(args.complete_tapes_period, args.complete_tapes_there, args.frozen_rule_period, args.frozen_rule_there,
+                            alpha=args.alpha)
+        elif args.command == "statuses":
+            result = statuses(args.directory)
         elif args.command == "null-check":
             result = null_check(args.directory, runs=args.runs, resamples=args.resamples, progress=say)
         else:

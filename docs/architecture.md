@@ -288,10 +288,17 @@ python3 studies/lbtrading/all_markets.py fetch data/exp6/sample
 python3 studies/lbtrading/all_markets.py books data/exp6/sample
 python3 studies/lbtrading/all_markets.py places data/exp6/sample
 python3 studies/lbtrading/all_markets.py null-check data/exp6/sample
-python3 studies/lbtrading/all_markets.py report data/exp6/sample --workers 4 > data/exp6/report.json
+python3 studies/lbtrading/all_markets.py statuses data/exp6/sample > data/exp6/statuses.json
+python3 studies/lbtrading/all_markets.py report data/exp6/sample --still-failing-lost --workers 4 > data/exp6/report.json
+python3 studies/lbtrading/all_markets.py report data/exp6/sample --live-only --still-failing-lost --workers 4 > data/exp6/report_live_only.json
+python3 studies/lbtrading/all_markets.py leads data/exp6/report.json data/exp6/report_live_only.json > data/exp6/leads.json
 python3 studies/lbtrading/all_markets.py scan data/exp6/confirm_universe --first 1795719173 --last 1796323972
-python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads>
-python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6/confirm_report.json
+python3 studies/lbtrading/all_markets.py draw data/exp6/confirm_universe data/exp6/confirm --only <leads.json's only>
+cp data/exp6/sample/places.json data/exp6/confirm/places.json
+python3 studies/lbtrading/all_markets.py fetch data/exp6/confirm
+python3 studies/lbtrading/all_markets.py report data/exp6/confirm --still-failing-lost --workers 4 > data/exp6/confirm_report.json
+python3 studies/lbtrading/all_markets.py report data/exp6/confirm --live-only --still-failing-lost --workers 4 > data/exp6/confirm_report_live_only.json
+python3 studies/lbtrading/all_markets.py decide data/exp6/report.json data/exp6/confirm_report.json data/exp6/report_live_only.json data/exp6/confirm_report_live_only.json
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
@@ -371,28 +378,40 @@ the rows that could not be read. Its SHA-256 is committed before `report` runs.
 `null-check` writes `null_check.json`: for each shape, how often the reading finds a
 lead, a clear loss or a count above its null, and each run's leads, null 95th percentile
 and smallest p-value. `report` needs `places.json` and a saved fee history. It replays
-every tape on disk, counts a market lost when its tape is over the rule's page cap, a
-failure that would repeat came in two runs or its fee is refused, and not finished while
-`fetch` would still try it; once fetching has stopped, `--still-failing-lost` counts a
-market whose last attempt failed because its requests kept failing as lost.
-`--live-only` reads the sample as the rule's one endpoint, `/markets/trades`, would: a
-market whose prints from that endpoint fell short of the listed volume in any attempt is
-lost, and so is one the rule would have left (over the cap, or a fixed failure in two
-runs, mismatches logged before the archive was read included), whatever came after.
-`settings.reading` names the report's reading: primary (`--still-failing-lost`), the
-frozen rule (`--live-only --still-failing-lost`) or context (ADR-036's amendment of
-2026-12-13). It refuses
+every tape on disk, counts a market lost when it is over the rule's page cap (even if a
+run at a raised cap saved its tape), a failure that would repeat came in two runs or
+its fee is refused, and not finished while `fetch` would still try it; once fetching has
+stopped, `--still-failing-lost` counts a market whose last attempt failed because its
+requests kept failing as lost. `--live-only` reads the sample as the rule's one endpoint,
+`/markets/trades`, would have: each market's attempts are read in order as the rule's runs,
+an attempt that read that endpoint to its end being a save when its prints added up to the
+listed volume and a volume mismatch otherwise (mismatches logged before the archive was
+read included); a market the rule would have left is lost, so is one neither saved nor
+left whose last such read fell short, and a saved market is replayed only when its tape on
+disk came from that endpoint alone. `settings.reading` names the report's reading:
+complete tapes (`--still-failing-lost`), the frozen rule (`--live-only
+--still-failing-lost`) or context (ADR-036's amendment of 2026-12-13). The first two decide
+together, and only once fetching has stopped and at the frozen settings. It refuses
 frozen places it did not replay. With another sample's `places.json` (the confirmation
 week) a series that file does not place is placed last and counted. It prints the
-reading, the pooled row, the exploratory sensitivities (the block ones re-read only the
-primary read set, and are description only with fewer clusters than the gate's 20 hours),
+confirmatory reading, the pooled row, the exploratory sensitivities (the block ones re-read
+only the strata it read, and are description only with fewer clusters than the gate's 20 hours),
 the exploratory rows (unread strata and categories with point values only, marked not
-readable), the maker account, and whether it ran at the frozen settings. `confirm` reads
-the period's leads in the confirmation week's report: drawn as the same kind of stratum,
-read with a lower quantile above zero, at the same `places.json`, and Holm over all of
-the period's leads at 0.025, a lead not read there entering with p = 1; it refuses a
-confirmation week that is not the one just before the period, as long as it, or one read
-differently (`live_only` or `still_failing_lost`), and records the reading. Results,
+readable), the maker account, and whether it ran at the frozen settings. `statuses`
+gives each drawn market's status in the four readings from the log and the tapes on disk,
+replaying nothing: each reading's counts and lost markets by reason, the markets and strata
+the two deciding readings treat differently, and checks on the log (saved lines without a
+tape, markets saved twice, totals from `/markets/trades` that grew). `leads` gives the
+period's leads, the strata both deciding reports give as leads, and the `--only` list that
+draws the confirmation week for them. `confirm` reads one deciding reading's leads in the
+confirmation week's report: drawn as the same kind of stratum, read with a lower quantile
+above zero, at the same `places.json`, and Holm over the leads at 0.025 (the period
+report's own, or `--leads`, each one of them), a lead not read there entering with p = 1;
+it refuses a context reading, a report not at the frozen settings or made before fetching
+stopped, a confirmation week that is not the one just before the period, as long as it, or
+one read differently, and records the reading. `decide` runs `confirm` in both deciding
+readings with the leads of both as the Holm family; a lead is confirmed when both confirm
+it. Results,
 verification status and limits are in [the 2026-12-10 research
 note](research-2026-12-10.md).
 

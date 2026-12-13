@@ -1029,55 +1029,96 @@ least six saved markets that opened later, from `sample.json` and the saved tape
 readings draw from the same hours, as long as those markets are replayed. A series
 stratum's lead can still differ between the readings: Benjamini-Hochberg runs over every
 read stratum, the Sports pool included, and so does the count of gains against its null.
-The Sports pool loses at most that draw (3.3%) under the live-only reading, below the 10%
-that would stop it being read. The pooled row and the context point values include these
-markets in the primary reading only.
+In the frozen rule's reading the Sports pool can lose at most that draw (3.3% of its draws)
+more than in the complete-tapes reading. Losing it can also change the pool's other gate
+figures (its hours with entries, Kish hours, largest-hour share and losing hours) and its
+interval, so the pool can be read in one reading and not in the other: whether it is read
+in each depends on its whole gate, and the write-up compares the pool in both. The pooled
+row and the context point values include these markets in the complete-tapes reading only.
 
 This list is a snapshot by opening date. The live endpoint keeps prints from about a week
 before the cutoff on, and that window moves forward with the cutoff, so a market fetched
 later may need the archive although it opened after 2026-10-06. When fetching stops, and
-before `report` runs, the markets and strata the two readings treat differently will be
-listed again from the log (the attempts whose live prints fell short). The anchored-hours
-check and the cutoff will also be read again.
+before `report` runs, `statuses` lists every drawn market's status in the four readings,
+from the log and the tapes on disk, replaying nothing, with the markets and strata the two
+deciding readings treat differently. It compares every market, not only those whose live
+prints fell short, so a tape saved after two failures that count only in the frozen rule's
+reading would show as well (a check of the log before fetch round 6 found none). The
+anchored-hours check and the cutoff will also be read again.
 
 **Readings.** Two of `report`'s options change which markets count as lost:
 `--live-only` and `--still-failing-lost`. Of the four readings they give, two decide the
-leads and the confirmation:
-- the primary reading, `report --still-failing-lost` once fetching has stopped: complete
-  tapes, and a market whose requests still fail is lost, as the rule's "could not be
-  saved" says;
+leads and the confirmation, together:
+- the complete-tapes reading, `report --still-failing-lost` once fetching has stopped:
+  tapes completed from the archive, and a market whose requests still fail is lost, as the
+  rule's "could not be saved" says;
 - the frozen rule's reading, `report --live-only --still-failing-lost`: what the rule's
   one endpoint would have given.
 
-The other two, without `--still-failing-lost`, are context. The earlier amendment said
-that markets whose requests still fail would be read both ways. That stands: both are
-reported, and this entry names which one decides. If no market's requests are still
-failing when fetching stops, each pair reads alike. Each report names its reading in
-`settings.reading`: primary, the frozen rule or context. `settings.the_frozen_settings`
-covers only the replay's own settings.
+A stratum is a lead only when both readings give it as a lead (`leads`, from the two
+period reports). The confirmation week is drawn for exactly those leads (`draw --only`
+with the list `leads` gives), as the rule's "only the strata that are leads in the period
+are drawn there" asks; with no lead there is nothing to confirm and no week to draw. The
+week is fetched as the period was, with the archive, and reported in the same two
+readings. `decide` runs `confirm` in each reading with those leads as its Holm family
+(`confirm --leads`), and a lead is confirmed only when it is confirmed in both. A stratum
+that is a lead in one reading only is listed; it is not drawn in the confirmation week and
+decides nothing. So the archive cannot add a lead that the rule's one endpoint would not
+give, and a lead that holds only while short tapes are left out does not count either.
+The cost is known: a stratum whose markets need the archive in the confirmation week can
+fail to be read there in the frozen rule's reading, and then cannot be confirmed. Both
+readings are reported in full for the period, and both confirmations, as the rule's
+changes clause asks: the frozen rule's reading is the reading under the rule, and complete
+tapes the reading under this change.
 
-Under `--live-only`, a market is lost if either of these holds, whatever came after:
-- the rule would have left it: over the page cap, or a fixed failure in two runs. A volume
-  mismatch on either endpoint's reading counts, and so do mismatches logged before this
-  change.
-- in some attempt, `/markets/trades` was read to its end and its prints fell short of the
-  listed volume. That covers a tape completed from the archive, a failure on the archive,
-  and a union that still did not add up.
+The other two readings, without `--still-failing-lost`, are context. The earlier amendment
+said that markets whose requests still fail would be read both ways. That stands: both are
+reported, and this entry says which decide. If no market's requests are still failing when
+fetching stops, each pair reads alike. Each report names its reading in
+`settings.reading`: complete tapes, the frozen rule or context.
+`settings.the_frozen_settings` covers only the replay's own settings. A report counts as a
+deciding reading only when it is one of the two, `settings.the_frozen_settings` is true,
+and it was made once fetching had stopped, with no drawn market unfinished or unattempted:
+`confirm`, `leads` and `decide` refuse any other, and `confirm` refuses two weeks read
+differently and records the reading. In every reading, a market over the rule's page cap
+is lost, even if a run with a raised `--max-pages` saved its tape: the complete-tapes
+reading counts both endpoints' pages, as `fetch` does, and the frozen rule's reading those
+of `/markets/trades` alone.
 
-The rule's one endpoint fails such a market's volume test, and every later run of it would
-too: that endpoint only loses old prints, to the archive, as the cutoff moves forward. That
-is an assumption, with this evidence: `GET /historical/cutoff` gave 2026-10-13T00:00:00Z at
-03:03 and again at 03:42 UTC on 2026-12-13. It will be read again when fetching stops.
+Under `--live-only`, each market's attempts are read in order, as the rule's own runs would
+have gone:
+- An attempt that read `/markets/trades` to its end is a save when its prints added up to
+  the listed volume, and a volume mismatch when they did not, whatever the archive gave
+  after. A mismatch logged before this change counts too: its reason names the total ("the
+  prints add up to X contracts").
+- Any other attempt keeps its own outcome: requests that kept failing, a fixed failure, or
+  the page cap reached while `/markets/trades` was read.
+- A save ends the market's reading. Two failures, or the cap, leave it, with the rule's
+  reason: "volume did not match twice" when every failure was a mismatch, otherwise "failed
+  twice" or "over the page cap".
+- A market neither saved nor left is lost when its last read of `/markets/trades` to its
+  end fell short. That covers a tape completed from the archive, an archive that kept
+  failing or refused, and a union that still did not add up.
+- A saved market is replayed only when its tape on disk came from that endpoint alone (its
+  last saved line counts no archived print); otherwise it is lost, as the rule's tape is
+  not on disk.
+
+The rule's one endpoint fails a short market's volume test, and every later run of it
+would too: that endpoint only loses old prints, to the archive, as the cutoff moves
+forward. That is an assumption. The evidence: `GET /historical/cutoff` gave
+2026-10-13T00:00:00Z at 03:03 and again at 03:42 UTC on 2026-12-13; and in the log at
+05:34 UTC, during fetch round 6, each of the 14 markets with more than one total from
+`/markets/trades` (at least one logged before this change and one by round 6) gave the
+same total every time. `statuses` checks the log for a total that grew. The cutoff will be
+read again when fetching stops.
 
 Both deciding readings are reported, and the write-up shows which strata, intervals and
-leads they read differently. A stratum that loses more than 10% of its draws is not read
-in either. The confirmation week is fetched the same way, with the archive, and its
-deciding readings are the same two. `confirm` refuses two reports read differently (their
-`live_only` or `still_failing_lost`) and records the reading. The confirmation week will be
-fetched later than the period, after the cutoff has moved on, so more of its markets may
-need the archive, and its `--live-only` reading may lose more markets than the period's.
-The choice of primary reading is recorded here, before any replay, so it cannot follow the
-results.
+leads they read differently. A stratum is not read in a reading in which it loses more than
+10% of its draws, in the period and in the confirmation week alike. The confirmation week
+will be fetched later than the period, after the cutoff has moved on, so more of its
+markets may need the archive, and its frozen rule's reading may lose more markets than the
+period's. The deciding readings, and the rule that both must agree, are recorded here,
+before any replay, so they cannot follow the results.
 
 **The archive, checked live** at 03:42 UTC on 2026-12-13, read only:
 - `/historical/trades` honours `limit=1000`: KXFED-26DEC-T3.75's archive came as 1,000
@@ -1089,10 +1130,25 @@ results.
 - Times carry 3 to 6 digits of fractional seconds.
 
 Fetch round 5 was started with the code before this change and was still running when
-the change was made. Its lines lack `historical_pages`, so its mismatches do not count. It
-was stopped at about 03:24 UTC, before the amended fetch ran, while it paged
-KXBTC50VS100-BTC-26DEC31 (13,146,919.63 contracts listed, opened 2026-06-02). Nothing of
-that market was saved, and round 5's log lines stay.
+the change was made. Its lines lack `historical_pages`, so its mismatches do not count
+toward leaving a market in `fetch` or in the complete-tapes reading; in the frozen rule's
+reading they do. It was stopped at about 03:24 UTC, before the amended fetch ran, while it
+paged KXBTC50VS100-BTC-26DEC31 (13,146,919.63 contracts listed, opened 2026-06-02).
+Nothing of that market was saved, and round 5's log lines stay.
+
+**Review.** Two adversarial reviews read this change before any replay.
+- The first found 25 issues (23 confirmed, 2 partly); they were applied in 60bcb39.
+- The second read 60bcb39 with three reviewers, each followed by a verifier that tried to
+  refute its findings. The documents reviewer's 13 findings and the mutation-test
+  reviewer's 14 were all upheld. The mechanics reviewer's 9 were not verified (its verifier
+  gave no usable verdict), so each was checked instead by reading the code, by a test, or
+  as a duplicate of an upheld finding. None changed what fetch round 6 saves.
+- Its fetch-side fixes were committed in e8055ab before round 6 started: a differing copy
+  is counted once, and tests pin the archive comparison.
+- Its report-side fixes came next, before any replay: the frozen rule's reading follows the
+  rule's runs in order; the two deciding readings decide together; only deciding readings
+  are confirmed; `statuses` lists every market's status before `report`; and a tape saved
+  after its market went over the rule's page cap is lost in every reading.
 
 ## ADR-037 — A fair-value-gated cross-leg round trip for complement pairs (Experiment 7)
 
