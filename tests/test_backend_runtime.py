@@ -1,10 +1,12 @@
 """Offline job tests and opt-in integration with a local disposable Redis."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import Mock
 from uuid import uuid4
@@ -154,6 +156,27 @@ class WorkerTests(unittest.TestCase):
 
 @unittest.skipUnless(Redis is not None and os.environ.get('KQ_TEST_REDIS_PORT'), 'Local Redis integration is opt-in')
 class RedisWorkerTests(unittest.TestCase):
+    def test_concurrent_submissions_share_one_delivery(self):
+        port = int(os.environ['KQ_TEST_REDIS_PORT'])
+        with TemporaryDirectory() as directory, Redis(host='127.0.0.1', port=port,
+                                                        decode_responses=True) as redis:
+            root = Path(directory)
+            (root / 'inputs').mkdir()
+            shutil.copyfile(PROJECT / 'examples/maker-capture.jsonl', root / 'inputs/example.jsonl')
+            queue = Queue(redis, 'test-' + uuid4().hex, root)
+            self.addCleanup(self.delete_namespace, port, queue.stream, queue.jobs)
+            gate = Barrier(4, timeout=10)
+
+            def submit(_):
+                gate.wait()
+                return queue.submit('example.jsonl', 'shared')
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                receipts = list(pool.map(submit, range(4)))
+            self.assertEqual(receipts, [queue.status('shared')] * 4)
+            self.assertEqual(queue.health()['queued_deliveries'], 1)
+            self.assertEqual(queue.health()['job_records'], 1)
+
     def test_idempotent_submission_pending_recovery_and_terminal_ack(self):
         port = int(os.environ['KQ_TEST_REDIS_PORT'])
         namespace = 'test-' + uuid4().hex
