@@ -1239,3 +1239,11 @@ Pending legacy reports remain readable with their original summary. Keep the
 existing report and job formats and Redis persistence configuration.
 In 30 paired local runs of a synthetic comparison, median job processing
 time increased from 28.4 ms to 30.0 ms with these flushes.
+
+## ADR-060 — Reconnect the continuous worker after a Redis outage
+
+Accepted 2026-12-13. Retry Redis connection and timeout errors inside the
+continuous worker with a five-second pause, including before initial queue
+binding. Keep the worker lock and rebuild the queue and its saved schedule
+on reconnect. Persistent configuration and authentication errors still exit
+through the normal PM2 supervision path. Keep single-job commands fail-fast.

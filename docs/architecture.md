@@ -84,6 +84,9 @@ acknowledging the delivery. A restart reuses a valid result after an
 interruption between publication and acknowledgement. Redis holds job state
 and delivery messages. Raw inputs, simulator reports and result records stay
 on disk.
+The continuous worker retains its local lock while retrying a temporary
+Redis connection failure, including during startup. It recreates the queue
+and checkpoint schedule on reconnect.
 
 A job can name a validated experiment configuration and recorded fee file
 under the runtime input directory. Its identity includes their hashes. The

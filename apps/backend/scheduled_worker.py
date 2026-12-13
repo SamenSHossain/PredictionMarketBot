@@ -12,7 +12,7 @@ from redis import Redis
 from redis.exceptions import RedisError
 
 from .checkpoint import create_locked_checkpoint
-from .worker import JobError, Queue, namespace_keys, read_job_record, sync_directory, sync_file, work
+from .worker import JobError, namespace_keys, read_job_record, serve_worker, sync_directory, sync_file
 
 DEFAULT_INTERVAL = 3600
 MAX_INTERVAL = 31_536_000
@@ -202,9 +202,10 @@ def main():
         if args.reserve_mib < 0:
             parser.error('Checkpoint reserve must be nonnegative MiB')
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
-            queue = Queue(redis, args.namespace, args.root)
-            schedule = Schedule(queue, args.namespace, args.archive, args.interval, reserve_mib=args.reserve_mib)
-            return work(queue, before_next=schedule)
+            def schedule_for(queue):
+                return Schedule(queue, args.namespace, args.archive, args.interval, reserve_mib=args.reserve_mib)
+
+            return serve_worker(redis, args.namespace, args.root, schedule_for=schedule_for)
     except KeyboardInterrupt:
         return 130
     except CHECKPOINT_ERRORS as exc:

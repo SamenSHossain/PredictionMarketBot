@@ -1,6 +1,8 @@
 """Offline job tests and opt-in integration with a local disposable Redis."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -15,11 +17,14 @@ from test_fees import fee_record
 
 try:
     from redis import Redis
+    from redis.exceptions import AuthenticationError, AuthorizationError
+    from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 except ImportError:
     Redis = None
 else:
     from apps.backend.worker import CONFIG, GROUP, MAX_CAPTURE_BYTES, JobError, Queue, digest
-    from apps.backend.worker import audit_report, implementation_hash, run_job, sync_directory, worker_active, worker_lock
+    from apps.backend.worker import audit_report, implementation_hash, run_job, serve_worker, sync_directory
+    from apps.backend.worker import worker_active, worker_lock
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -105,6 +110,36 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(worker_active(self.root))
             with worker_lock(self.root):
                 self.fail('overlapping worker lock')
+
+    def test_continuous_worker_reconnects_at_startup_and_during_processing(self):
+        queues = [Mock(), Mock()]
+        schedule_for = Mock(side_effect=['first', 'second'])
+        log = StringIO()
+
+        def assert_locked(seconds):
+            self.assertTrue(worker_active(self.root))
+            self.assertGreater(seconds, 0)
+
+        with (
+            patch('apps.backend.worker.Queue', side_effect=[RedisConnectionError, *queues]),
+            patch('apps.backend.worker._process_jobs', side_effect=[RedisTimeoutError, 0]) as process,
+            patch('apps.backend.worker.sleep', side_effect=assert_locked) as sleep,
+            redirect_stderr(log),
+        ):
+            self.assertEqual(serve_worker(Mock(), 'test', self.root, schedule_for=schedule_for), 0)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual([call.args[0] for call in process.call_args_list], queues)
+        self.assertEqual([call.kwargs['before_next'] for call in process.call_args_list], ['first', 'second'])
+        self.assertEqual([json.loads(line)['event'] for line in log.getvalue().splitlines()],
+                         ['worker_redis_unavailable', 'worker_redis_unavailable'])
+        self.assertFalse(worker_active(self.root))
+
+    def test_continuous_worker_leaves_permanent_redis_errors_visible(self):
+        for error in (AuthenticationError, AuthorizationError, JobError):
+            with (self.subTest(error=error.__name__), patch('apps.backend.worker.Queue', side_effect=error),
+                  patch('apps.backend.worker.sleep') as sleep, self.assertRaises(error)):
+                serve_worker(Mock(), 'test', self.root)
+            sleep.assert_not_called()
         self.assertFalse(worker_active(self.root))
 
     def fee_inputs(self):

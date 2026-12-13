@@ -200,6 +200,12 @@ before acknowledging it. A damaged published report leaves the delivery
 pending for inspection. Use `jobs --state running` to locate that job and
 `verify JOB_ID` to check the files before restarting the worker.
 
+Continuous workers keep their local lock through Redis connection failures
+and retry every five seconds after a failed connection attempt. Look for
+`worker_redis_unavailable` in PM2 logs and use `health` once Redis is back.
+Pending jobs resume before new work after reconnecting. `worker --once`
+returns an error on a connection failure.
+
 Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
 worker process interruptions and Redis restarts with persisted state.

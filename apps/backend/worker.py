@@ -12,10 +12,13 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+from time import sleep
 from uuid import uuid4
 
 from redis import Redis
-from redis.exceptions import RedisError, ResponseError, WatchError
+from redis.exceptions import AuthenticationError, AuthorizationError, RedisError, ResponseError, WatchError
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from kalshiquant.experiments import compare_captures, implementation_hash, validate_config
 
@@ -27,6 +30,7 @@ MAX_CAPTURE_BYTES = 128 * 1024 * 1024
 MAX_CONFIG_BYTES = 100_000
 MAX_FEE_BYTES = 5_000_000
 MAX_MANIFEST_BYTES = 1_000_000
+RECONNECT_SECONDS = 5
 IDENTIFIER = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 JOB_STATES = ('queued', 'running', 'completed', 'failed')
@@ -414,18 +418,40 @@ def run_job(queue, message, fields):
     return acknowledge_result(queue, message, job, parent)
 
 
+def _process_jobs(queue, *, once=False, before_next=None):
+    queue.start()
+    while True:
+        if before_next is not None:
+            before_next()
+        message = queue.next_job()
+        result = run_job(queue, *message) if message else None
+        if result:
+            print(json.dumps(result), flush=True)
+        if once:
+            return int(result is not None and result['state'] == 'failed')
+
+
 def work(queue, *, once=False, before_next=None):
     with worker_lock(queue.root):
-        queue.start()
+        return _process_jobs(queue, once=once, before_next=before_next)
+
+
+def serve_worker(redis, namespace, root, *, schedule_for=None):
+    """Keep the local worker lock while waiting for a transient Redis failure."""
+    namespace_keys(namespace)
+    root = root.resolve()
+    with worker_lock(root):
         while True:
-            if before_next is not None:
-                before_next()
-            message = queue.next_job()
-            result = run_job(queue, *message) if message else None
-            if result:
-                print(json.dumps(result), flush=True)
-            if once:
-                return int(result is not None and result['state'] == 'failed')
+            try:
+                queue = Queue(redis, namespace, root)
+                schedule = schedule_for(queue) if schedule_for is not None else None
+                return _process_jobs(queue, before_next=schedule)
+            except (AuthenticationError, AuthorizationError):
+                raise
+            except (RedisConnectionError, RedisTimeoutError) as error:
+                print(json.dumps({'event': 'worker_redis_unavailable', 'error': type(error).__name__}),
+                      file=sys.stderr, flush=True)
+                sleep(RECONNECT_SECONDS)
 
 
 def main():
@@ -467,6 +493,8 @@ def main():
         return int(result['status'] != 'verified')
     try:
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
+            if args.command == 'worker' and not args.once:
+                return serve_worker(redis, args.namespace, args.root)
             queue = Queue(redis, args.namespace, args.root)
             if args.command == 'submit':
                 print(json.dumps(queue.submit(args.capture, args.job_id or uuid4().hex,
