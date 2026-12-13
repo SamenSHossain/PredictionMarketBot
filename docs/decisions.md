@@ -936,3 +936,55 @@ any tape is replayed, as the rule requires. `data/` stays untracked; this entry 
 record of what was frozen.
 
 Fetch is not complete and the report has not been run. Nothing here reads the replay.
+
+## ADR-037 — A fair-value-gated cross-leg round trip for complement pairs (Experiment 7)
+
+Accepted 2026-12-13. The user asked that the strategy under development include elements
+of LB Trading's published challenges (`docs/research-2026-12-10.md` section 5), not
+section 6's round trip alone, which that note already found second-hand and unpublished
+by the firm. Of the three challenge-derived mechanisms (A, short-window fair value; B,
+event-level sports quoting; C, cross-venue consensus), the user chose to build B now and
+leave A and C design-only. This is Experiment 7, a new and separate piece of work from
+ADR-036/Experiment 6: nothing here reads, modifies, or is blocked by that experiment's
+frozen rule, sample, or in-flight fetch.
+
+Mechanism (Challenge 03, `studies/lbtrading/complement_quotes.py`): post a YES offer on
+every outcome of a two-outcome Kalshi event rather than quoting each market on its own,
+since a bid on one outcome and an offer on the other are the same economic quote and
+takers almost only ever take the offer. `round_trips.replay`'s round trip takes every
+maker fill as an entry and rests the exit a fixed distance away on the SAME ticker --
+exactly the rule section 5/6 found losing money on these tapes, because the entry carries
+no edge of its own. `studies/lbtrading/event_round_trips.py`'s `replay_pair` instead:
+
+- gates the entry on a running devigged fair value (`complement_quotes.devig` over each
+  leg's latest trade price): a fill counts only once its price clears `half_spread` past
+  that fair value in the maker's favour;
+- rests the exit on the OTHER leg of the pair, same direction as the entry (a maker long
+  both legs, or short both, of a two-outcome event locks a profit regardless of the
+  outcome, the arithmetic `complement_quotes.locked_profit` already scores), at the price
+  that keeps exactly the threshold before fees;
+- fills the exit under the same touch/queue_N/through assumptions `replay` already uses,
+  read off the other leg's tape instead of this ticker's own.
+
+A sale entry's completed pair equals `round_trips.pair_net(1 - entry, other, rate)`; a buy
+entry's equals `pair_net(entry, 1 - other, rate)` -- the same identity after the YES/NO
+duality `round_trips.py`'s own module docstring states, since `maker_fee` is symmetric
+under `p -> 1 - p`. `tests/test_lbtrading_event_round_trips.py` checks both directions
+against `pair_net` directly, reusing the existing 0.50/0.01/0.0175 -> 0.1252-cent fixture,
+along with the entry gate, theta taken from `smallest_threshold` unmodified, the
+touch/through/queue_N distinction, and boundary cases (an exit price outside (0, 1), no
+entry before both legs have traded, a print inside the half spread).
+
+**This slice only.** `event_round_trips.py` alone: the tape merge, the fair-value tracker,
+and `replay_pair`. No horizons (only the exit fill and settlement are valued), no
+band/bucket stratification, one `half_spread` and one fee rate per leg at a time, no tick
+rounding of the exit price, and `thresholds` are caller-supplied candidates exactly as
+`replay` takes them, not computed internally. Deferred to later slices: pairing two
+tickers into one sample (a sibling-ticker lookup via `taker_flow.lookup_events`), a new
+`data/exp7/` sample/places/report built the way ADR-036's was, folding `replay_pair`'s
+cells through `all_markets.py`'s existing statistics (`_gate`, `_Joint`,
+Benjamini-Hochberg, Holm), a null-check dry run on synthetic no-edge data before any real
+replay, and the live-readiness controls (a per-event exposure cap, a stale-feed
+stand-down, a daily loss stop). None of this is a profitability claim. A and C stay
+design-only by the user's own choice; D (Polymarket program income) was never requested
+and stays out of scope.
