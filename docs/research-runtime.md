@@ -56,3 +56,59 @@ Keep each venue's identity and payout conventions separate. A listing on a
 venue does not establish an API entitlement. For future access, use local
 configuration paths and per-person credentials. The execution adapter remains
 restricted to Kalshi demo. No new account access is required for this study.
+
+## Paired replay dashboard
+
+Use the dashboard to compare policies across the paired-game replay and
+settlement reports. It shows attempted and usable rounds separately,
+and keeps the partial capture label after settlement. These numbers come
+from simulated fills. The workflow for generating inputs is in the
+[paired game study](event-replay.md).
+
+Save a run list as `data/research-dashboard.json`. Each path is relative
+to the run list, and each label must be unique. The example uses the local
+files from the Pittsburgh–Tampa Bay study. Substitute paths for your own
+runs. Omit `score` for an unscored replay. A configured summary that has
+yet to appear is shown as awaiting replay.
+
+```json
+{
+  "schema_version": 1,
+  "runs": [
+    {
+      "label": "PIT vs TB · Repeat",
+      "summary": "event-pittb-analysis-repeat-20261212/summary.json",
+      "score": "event-pittb-repeat-score.json"
+    }
+  ]
+}
+```
+
+```bash
+make dashboard
+```
+
+Open `http://127.0.0.1:8765/`. Select a recording and change the replay
+assumptions to inspect the stress cases. Use **Refresh data** after editing
+the run list or completing a replay. The application reads the files on
+request. A missing or incompatible score leaves settlement metrics blank.
+The viewer accepts up to 24 entries and 1 MiB per JSON input.
+
+When running under PM2, start the separate dashboard configuration. Its
+port and config path can be set with `KQ_DASHBOARD_PORT` and
+`KQ_DASHBOARD_CONFIG` before startup.
+
+```bash
+pm2 start ecosystem.dashboard.config.js
+pm2 describe kq-research-dashboard
+curl --fail http://127.0.0.1:8765/healthz
+curl --fail http://127.0.0.1:8765/api/runs
+pm2 stop kq-research-dashboard
+```
+
+Use the health endpoint to check the Python process and the runs endpoint
+to check artifact access. A missing or invalid run list returns 503 from
+the runs endpoint. A missing or invalid replay has a per-run status there.
+The service binds to IPv4 loopback and serves a fixed set of read-only
+routes. It reads projection fields from the listed summary and score files.
+It has no market-data calls, account access or job controls.

@@ -4,8 +4,10 @@ RUN := $(VENV)/bin/python
 CONFIG ?= experiments/maker.json
 SAMPLES ?= 1800
 MARKETS ?= 2
+DASHBOARD_CONFIG ?= data/research-dashboard.json
+DASHBOARD_PORT ?= 8765
 
-.PHONY: help setup test check example research compare
+.PHONY: help setup test check example research compare dashboard
 
 help:
 	@echo "make setup       Create a local environment with demo signing support"
@@ -14,6 +16,7 @@ help:
 	@echo "make research    Record public data and compare strategies (no key or orders)"
 	@echo "                 Override SAMPLES=120 MARKETS=1 for a short check"
 	@echo "make compare CAPTURES='path1 path2' OUTPUT=data/my-report"
+	@echo "make dashboard   Open the local research dashboard on port 8765"
 
 setup:
 	$(PYTHON) -m venv $(VENV)
@@ -34,3 +37,6 @@ research:
 compare:
 	@test -n "$(CAPTURES)" -a -n "$(OUTPUT)" || (echo "Set CAPTURES and a new OUTPUT directory"; exit 2)
 	PYTHONPATH=src $(RUN) -m kalshiquant.cli research-compare $(CAPTURES) --config $(CONFIG) --output-dir $(OUTPUT)
+
+dashboard:
+	$(RUN) apps/research/server.py --config "$(DASHBOARD_CONFIG)" --port "$(DASHBOARD_PORT)"

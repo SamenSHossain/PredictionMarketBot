@@ -30,6 +30,7 @@ examples to stay aligned with future code changes.
 | `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees; the pure exit-floor rule |
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
+| `apps/research/` | Loopback HTTP API and browser dashboard for explicitly configured replay summaries and matching settlement scores |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
@@ -64,6 +65,12 @@ not pool datasets or claim statistical independence. JSON/CSV summaries accompan
 the complete per-window reports.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
+
+The research dashboard reads a small manifest and projects version 1 paired replay
+summaries into a read-only API. Optional settlement scores must match the exact
+summary hash, event and case totals. It preserves capture status and refreshes
+from disk on each API request. The HTTP listener and its PM2 definition use a
+separate process from collection and execution. See [dashboard setup](research-runtime.md#paired-replay-dashboard).
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
@@ -318,8 +325,9 @@ handling, forecast generation and archived evaluation. The evaluator checks
 the model backtest's forecast hash against the generated scoring input.
 The [settlement comparison](cross-venue-windows.md) uses the verified Kalshi
 week plus a separate plan, raw Gamma responses and receipts. The optional
-[PM2 job](research-runtime.md) runs only its offline report in a single Python
-process. Redis and EC2 are deferred (ADR-043).
+[PM2 job](research-runtime.md) runs its offline report in a single Python process.
+PM2 also supervises the separate dashboard. Redis and EC2 are deferred (ADR-043,
+ADR-049).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets

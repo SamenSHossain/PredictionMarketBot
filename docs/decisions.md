@@ -1059,3 +1059,17 @@ no incentive income. Exceptional settlements require their own payout model.
 All 56 cases lost after fees on this one game. Both base recordings showed
 losses before fees in every mode. No strategy promotion. See the
 [paired study](event-replay.md) for timing discrepancies and results.
+
+## ADR-049 — Serve local research reports through a read-only dashboard
+
+Accepted 2026-12-12. Start with the paired replay and settlement artifacts.
+Use an explicit list of local files and a loopback Python HTTP service. Keep
+pending, incomplete and unavailable runs visible. Only display settlement
+figures when the score matches the report hash and case totals. Use the same
+files as the offline CLI so the dashboard can recover after a process restart.
+PM2 supervises a single viewer process with delayed restarts.
+
+The run list requires manual edits and the viewer handles paired replay
+reports only. Revisit report indexing when multiple writers need to publish
+completed work. Revisit Redis when there is shared mutable state or a live
+stream with multiple consumers. EC2 deployment remains a separate decision.

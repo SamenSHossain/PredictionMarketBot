@@ -40,6 +40,11 @@ complementary outcomes with a shared exposure limit. On two recordings of
 one NHL game, every simulated policy lost money after fees at settlement.
 One recording stopped early. The demo maker is unchanged.
 
+Run `make dashboard` to inspect saved paired replays in a browser. The
+console shows capture quality, exposure, simulated P&L and break-even credit
+under each stress. It uses an explicit local run list and can run under PM2.
+See [dashboard setup](docs/research-runtime.md#paired-replay-dashboard).
+
 ```bash
 make research CONFIG=experiments/recorded-fees.json SAMPLES=120 MARKETS=2
 .venv/bin/python -m kalshiquant.cli backtest-maker examples/maker-capture.jsonl \

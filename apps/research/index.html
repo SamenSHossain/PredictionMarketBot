@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Research Console · KalshiQuant</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="wordmark">Kalshi<span>Quant</span></span>
+      <span class="subtitle">Research Console</span>
+      <span class="local"><span aria-hidden="true"></span>Local · Read only</span>
+    </div>
+  </header>
+  <main>
+    <div class="page-header">
+      <div>
+        <h1>Paired market replays</h1>
+        <p>Compare simulated fills, exposure and settlement across complementary books.</p>
+      </div>
+      <button id="refresh" type="button">Refresh data</button>
+    </div>
+    <p id="load-status" role="status">Loading run inventory…</p>
+    <div class="workspace">
+      <aside>
+        <h2>Recordings</h2>
+        <nav id="recordings" aria-label="Recordings"></nav>
+      </aside>
+      <section id="detail" aria-label="Selected recording" hidden>
+        <div class="run-header">
+          <div>
+            <h2 id="run-title"></h2>
+            <p id="event"></p>
+          </div>
+          <span id="run-status" class="badge"></span>
+        </div>
+        <p id="notice" class="notice" hidden></p>
+        <dl id="metrics" class="metrics"></dl>
+        <div id="results" hidden>
+          <div class="results-header">
+            <h3>Strategy comparison</h3>
+            <label for="stress">Replay assumptions <select id="stress"></select></label>
+          </div>
+          <div class="table-scroll" role="region" tabindex="0" aria-label="Strategy comparison table">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Strategy</th>
+                  <th scope="col">Filled<br>contracts</th>
+                  <th scope="col">Peak<br>exposure</th>
+                  <th scope="col">Exposure<br>contract-seconds</th>
+                  <th scope="col">10–15s markout<br>¢ per contract</th>
+                  <th scope="col">Settled P&amp;L<br>USD</th>
+                  <th scope="col">Break-even credit<br>¢ per contract</th>
+                </tr>
+              </thead>
+              <tbody id="cases"></tbody>
+            </table>
+          </div>
+          <p class="footnote">All fills are simulated. Markout is an after-fee midpoint estimate. Break-even credit assumes equal eligibility across filled contracts.</p>
+          <details>
+            <summary>Capture quality and provenance</summary>
+            <ul id="quality"></ul>
+            <p id="fingerprint"></p>
+            <p id="outcome"></p>
+          </details>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
