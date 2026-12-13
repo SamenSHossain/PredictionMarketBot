@@ -109,6 +109,14 @@ then publishes a local manifest with per-file hashes. Restore verifies the
 copied bytes before publishing a fresh artifact directory and creating a new
 namespace. Outstanding deliveries re-enter the stream in order. Previously
 published result markers remain available for acknowledgement recovery.
+The manifest includes attempt directories so empty failed attempts survive
+restore. Earlier manifests remain readable.
+Checkpoint creation and restore flush copied files and directory entries
+before reporting a successful publication. Restore publishes Redis state
+after the copied artifact directory has been flushed.
+Operators can require an implementation and default-configuration match for
+unfinished work before restore publishes the queue. Already-published jobs
+can be acknowledged independently of the current implementation.
 
 An opt-in schedule creates checkpoints between jobs under the worker's
 existing lock. It persists the latest attempt and the last successful
@@ -116,6 +124,10 @@ checkpoint in an atomic status file per namespace. A failed checkpoint
 does not stop job processing. The Jobs page reads a summary of the
 status without exposing the archive directory. The checkpoint status stays
 visible in the Jobs view when Redis is unavailable.
+The schedule reuses an unchanged checkpoint only after comparing the current
+snapshot and verifying the archived bytes. It records verification time
+separately from the time of the last full copy. An optional free-space
+reserve applies to writes for new scheduled copies.
 
 The [archive inventory](development.md#inspect-the-archive-and-plan-retention)
 reads saved checkpoint metadata without Redis. Its optional retention plan

@@ -5,6 +5,7 @@ const stateNames = { queued: "Queued", running: "Running", completed: "Completed
 const checkpointStates = {
   running: "Checkpoint in progress",
   success: "Checkpoint current",
+  unchanged: "Existing checkpoint verified",
   failed: "Latest checkpoint failed",
   overdue: "Checkpoint overdue",
   interrupted: "Checkpoint interrupted",
@@ -71,7 +72,9 @@ function setCheckpoint(checkpoint) {
   const last = checkpoint.last_success_at;
   const detail = last ? "Last successful checkpoint " + last.replace("T", " ").slice(0, 19) + " UTC"
     : "No successful checkpoint recorded";
-  status.textContent = checkpointStates[checkpoint.state] + " · " + detail;
+  const verified = checkpoint.last_verified_at
+    ? " · Verified " + checkpoint.last_verified_at.replace("T", " ").slice(0, 19) + " UTC" : "";
+  status.textContent = checkpointStates[checkpoint.state] + verified + " · " + detail;
   status.className = ["failed", "overdue", "interrupted", "unavailable"].includes(checkpoint.state)
     ? "notice" : "footnote";
   status.hidden = false;

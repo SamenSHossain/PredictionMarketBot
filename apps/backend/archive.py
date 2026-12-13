@@ -73,6 +73,8 @@ def read_entry(directory, *, verify):
 def covers(newer, older):
     if not (older['jobs'].keys() <= newer['jobs'].keys() and older['files'].items() <= newer['files'].items()):
         return False
+    if not set(older.get('attempt_dirs', [])) <= set(newer.get('attempt_dirs', [])):
+        return False
     return all(job.get(field) == newer['jobs'][job_id].get(field)
                for job_id, job in older['jobs'].items() for field in (*JOB_INPUTS, 'queued_at'))
 

@@ -101,6 +101,18 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(result['checkpoints'][1]['reason'], 'unlisted_entries')
         self.assertEqual(result['checkpoints'][1]['unlisted_entries'], 2)
 
+    def test_retention_protects_an_empty_attempt_missing_from_newer_copy(self):
+        older = self.add('old', 12, {'one': 'payload'})
+        self.add('new', 13, {'one': 'payload'})
+        attempt = 'runs/one/attempt-1-interrupted'
+        (older / attempt).mkdir(parents=True)
+        manifest = older / 'checkpoint.json'
+        saved = json.loads(manifest.read_bytes())
+        manifest.write_text(json.dumps({**saved, 'attempt_dirs': [attempt]}))
+        result = inventory(self.archive, keep_last=1)
+        self.assertEqual(result['retention']['candidates'], 0)
+        self.assertEqual(result['checkpoints'][1]['reason'], 'unique_files_or_jobs')
+
     def test_does_not_follow_symlinks_and_flags_unpublished_scheduled_directory(self):
         verified = self.add('example', 13, {'one': 'payload'})
         (self.archive / 'research-20261213T123456Z-aabbccdd').symlink_to(verified, target_is_directory=True)

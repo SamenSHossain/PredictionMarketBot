@@ -78,7 +78,7 @@ class ScheduleTests(unittest.TestCase):
     def test_interruption_is_visible_and_restart_attempts_again(self):
         first = self.schedule()
 
-        def interrupt(*args):
+        def interrupt(*args, **kwargs):
             self.assertEqual(display_status(self.queue.root, 'research', True, now=self.now)['state'], 'running')
             raise KeyboardInterrupt
 
@@ -101,6 +101,27 @@ class ScheduleTests(unittest.TestCase):
                 schedule()
             create.assert_called_once()
             self.log.assert_any_call('status_unavailable', error='PermissionError')
+
+    def test_reuse_keeps_full_copy_time_and_honors_cadence_after_restart(self):
+        with patch('apps.backend.scheduled_worker.create_locked_checkpoint', return_value=self.result) as create:
+            first = self.schedule()
+            first()
+            previous = read_status(first.path)['last_success']
+            self.now += timedelta(seconds=120)
+            create.return_value = {**self.result, 'reused': previous['name']}
+            self.schedule()()
+            record = read_status(first.path)
+            self.assertEqual(record['last_success'], previous)
+            self.assertEqual(record['last_attempt']['state'], 'unchanged')
+            self.assertEqual(create.call_args.kwargs['previous'], previous)
+            displayed = display_status(self.queue.root, 'research', True, now=self.now)
+            self.assertEqual(displayed['last_verified_at'], self.now.isoformat())
+            self.assertEqual(displayed['last_success_at'], previous['finished_at'])
+            self.now += timedelta(seconds=119)
+            self.schedule()()
+            self.assertEqual(create.call_count, 2)
+            self.now += timedelta(seconds=2)
+            self.assertEqual(display_status(self.queue.root, 'research', False, now=self.now)['state'], 'overdue')
 
 
 @unittest.skipUnless(Redis is not None and os.environ.get('KQ_TEST_REDIS_PORT'), 'Local Redis integration is opt-in')
@@ -125,5 +146,43 @@ class RedisScheduleTests(unittest.TestCase):
                 manifest, source, _ = read_checkpoint(archive / event['name'], event['manifest_sha256'])
                 verify_files(manifest, source)
                 self.assertEqual(manifest['deliveries'], ['ready'])
+            finally:
+                redis.delete(*namespace_keys(namespace))
+
+    def test_reuses_only_an_intact_copy_and_writes_a_replacement_after_damage(self):
+        with TemporaryDirectory() as directory, Redis(
+                host='127.0.0.1', port=int(os.environ['KQ_TEST_REDIS_PORT']), decode_responses=True) as redis:
+            base = Path(directory).resolve()
+            root, archive = base / 'worker', base / 'archive'
+            archive.mkdir()
+            (root / 'inputs').mkdir(parents=True)
+            shutil.copyfile(EXAMPLE, root / 'inputs/example.jsonl')
+            namespace = f'reuse-test-{uuid4().hex}'
+            queue = Queue(redis, namespace, root)
+            stamp = datetime(2026, 12, 13, tzinfo=timezone.utc)
+            try:
+                queue.submit('example.jsonl', 'ready')
+                schedule = Schedule(queue, namespace, archive, 120, clock=lambda: stamp, log=Mock())
+                with redirect_stdout(StringIO()):
+                    work(queue, once=True, before_next=schedule)
+                    stamp += timedelta(seconds=120)
+                    work(queue, once=True, before_next=schedule)
+                    last_copy = read_status(schedule.path)['last_success']
+                    stamp += timedelta(seconds=120)
+                    work(queue, once=True, before_next=schedule)
+                    reused = read_status(schedule.path)
+                    self.assertEqual(reused['last_attempt']['state'], 'unchanged')
+                    self.assertEqual(reused['last_success'], last_copy)
+                    self.assertEqual(len(list(archive.iterdir())), 2)
+                    archived = archive / last_copy['name'] / 'inputs/example.jsonl'
+                    archived.write_text('damaged archive file')
+                    stamp += timedelta(seconds=120)
+                    work(queue, once=True, before_next=schedule)
+                repaired = read_status(schedule.path)['last_success']
+                self.assertNotEqual(repaired['name'], last_copy['name'])
+                self.assertEqual(len(list(archive.iterdir())), 3)
+                manifest, source, _ = read_checkpoint(archive / repaired['name'], repaired['manifest_sha256'])
+                verify_files(manifest, source)
+                self.assertEqual(archived.read_text(), 'damaged archive file')
             finally:
                 redis.delete(*namespace_keys(namespace))

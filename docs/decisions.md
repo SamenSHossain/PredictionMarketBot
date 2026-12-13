@@ -1179,3 +1179,37 @@ removed from the live runtime. Deletion remains an operator decision.
 Keep the saved checkpoint status visible in the Jobs page during Redis
 failures. Retain the HTTP unavailable status for the queue and project
 only the local checkpoint timing and state.
+
+## ADR-057 — Verify unchanged checkpoints before writing a new copy
+
+Accepted 2026-12-13. Compare the saved queue snapshot and referenced
+artifact contents with the current worker state. Skip a scheduled full copy
+only if they match and the archive still verifies. Keep the timestamp of
+the last full copy and show the new verification time separately. If the
+archive has been changed or removed, publish a fresh full copy from the
+valid source and preserve the prior evidence. Manual copies remain explicit.
+A local synthetic trial with a 32 MiB artifact wrote no duplicate payload,
+although the two verification reads took longer than one full copy.
+
+Record attempt directories in checkpoint manifests, including empty ones,
+and keep earlier manifests readable. Let operators set a free-space reserve
+on scheduled copies. Apply it before and during writes and publish only
+after checking free space again. The reserve is optional and cannot prevent
+concurrent processes from consuming disk space.
+
+Use a reusable cold-restore drill with synthetic jobs and disposable Redis
+instances over private sockets. Stop the source instance and remove its
+original path from the drill before verifying recovery. The drill covers
+a completed report, an empty interrupted attempt, and a resumed job.
+
+Flush checkpoint and restore files and their directory entries before
+reporting success. Publish restored Redis keys only after filesystem
+publication and synchronization. Test an injected sync failure and
+retain the copied files if it happens after the rename. This does not
+change the Redis service's own persistence settings.
+
+Provide an explicit resume preflight before operational restore. Validate
+the checkout against saved implementation hashes and the default experiment
+configuration used by unfinished jobs. A job with a verified published
+result only needs acknowledgement. Keep ordinary restore available for
+archiving when the matching checkout is elsewhere.

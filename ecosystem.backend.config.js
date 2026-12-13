@@ -15,6 +15,7 @@ module.exports = {
       ...(scheduled ? {
         KQ_BACKEND_CHECKPOINT_DIR: process.env.KQ_BACKEND_CHECKPOINT_DIR,
         KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS: process.env.KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS || "3600",
+        KQ_BACKEND_CHECKPOINT_RESERVE_MIB: process.env.KQ_BACKEND_CHECKPOINT_RESERVE_MIB || "0",
       } : {}),
     },
     exec_mode: "fork",

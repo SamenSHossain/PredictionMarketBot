@@ -277,11 +277,19 @@ to verify recovery in isolation:
 Restore requeues outstanding deliveries in saved order and preserves all
 attempt artifacts. A job with a published result can reuse that result.
 Use the same implementation and default experiment configuration as the
-snapshot before starting unfinished jobs. Historical report paths inside
+snapshot before starting unfinished jobs. Add `--check-resume` to
+`checkpoint verify` to list queued jobs that need another checkout.
+Add `--require-resumable` to `checkpoint restore` to stop before publication
+when any unfinished job would fail those checks. A job with a published
+result can be acknowledged without rerunning its original implementation.
+Historical report paths inside
 saved summaries remain as originally recorded. Report locations in job
 status stay relative to the new root. If Redis changes during publication,
 the command fails and leaves the copied tree for inspection. Checkpoint
-verification itself runs without Redis.
+creation and restore flush the staged files, directories and publication
+entries. A filesystem sync error stops publication of restored Redis state.
+These checks do not replace an off-host copy or test physical power loss.
+Checkpoint verification itself runs without Redis.
 
 ### Schedule checkpoints
 
@@ -293,10 +301,15 @@ checkpoint. Restarts resume the saved schedule. Later attempts are due one
 hour after the previous success by default. A failed
 attempt is logged and retried within the configured interval or 60 seconds,
 whichever is shorter. The worker continues running jobs in the meantime.
+When there are no changes, the worker verifies and reuses its last checkpoint.
+That avoids another full write and still reads both the current files and
+the backed-up files while holding the worker lock. The Jobs page shows the
+verification time separately from the last full copy.
 
 ```bash
 export KQ_BACKEND_CHECKPOINT_DIR="$PWD/data/checkpoints/scheduled"
 export KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS=3600
+export KQ_BACKEND_CHECKPOINT_RESERVE_MIB=1024
 mkdir -p "$KQ_BACKEND_CHECKPOINT_DIR"
 pm2 start ecosystem.backend.config.js
 PYTHONPATH=src .venv/bin/python -m apps.backend.scheduled_worker --status
@@ -307,6 +320,10 @@ When enabling or disabling scheduling on an existing PM2 registration, use
 environment. For an interval change within scheduled mode, use
 `pm2 restart ecosystem.backend.config.js --update-env`. Keep the existing
 Redis port, queue namespace, and worker root when changing the schedule.
+The reserve is optional and defaults to zero. A new copy stops before its
+writes cross the configured allowance. Reusing an existing copy needs no
+new archive space. The check leaves headroom for the worker to keep running,
+but cannot reserve space against other writers.
 
 The Jobs page shows the last successful checkpoint time and reports failed,
 interrupted, or overdue attempts separately from queue health. The page
@@ -334,6 +351,22 @@ It preserves checkpoints with unique inputs, extra files, or failed
 verification. Invalid checkpoints are listed separately and cause a nonzero
 exit. The command changes no files. Review the candidate list, recovery
 dates and your off-host copies before managing retention.
+
+### Rehearse a cold restore
+
+Run the drill from the repository root after installing the backend extra
+and Redis. If necessary, set `REDIS_SERVER` to the path to the executable.
+
+```bash
+make recovery-drill
+```
+
+The drill starts disposable Redis instances over private temporary Unix
+sockets and uses the synthetic maker capture. It stops the source instance
+and moves the original artifact directory before restoring. It verifies the
+completed report, checks that an empty interrupted attempt survived, and
+completes the outstanding job on its second attempt. Production services and
+credentials are outside the drill's scope.
 
 ## Future infrastructure
 

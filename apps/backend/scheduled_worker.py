@@ -11,13 +11,14 @@ from uuid import uuid4
 from redis import Redis
 from redis.exceptions import RedisError
 
-from .checkpoint import create_locked_checkpoint
+from .checkpoint import create_locked_checkpoint, sync_directory, sync_file
 from .worker import JobError, Queue, namespace_keys, read_job_record, work
 
 DEFAULT_INTERVAL = 3600
 MAX_INTERVAL = 31_536_000
+MIB = 1024 * 1024
 CHECKPOINT_ERRORS = (OSError, RedisError, ValueError, KeyError, TypeError, RecursionError)
-EVENT_STATES = ('running', 'success', 'failed')
+EVENT_STATES = ('running', 'success', 'unchanged', 'failed')
 
 
 def utc_now():
@@ -54,6 +55,10 @@ def read_status(path):
             raise JobError('Missing checkpoint completion time')
     if record['last_attempt']['state'] == 'success' and record['last_attempt'] != record['last_success']:
         raise JobError('Latest successful attempt does not match the success record')
+    if record['last_attempt']['state'] == 'unchanged':
+        if record['last_success'] is None or any(record['last_attempt'][key] != record['last_success'][key]
+                                                  for key in ('name', 'manifest_sha256')):
+            raise JobError('Reused checkpoint does not match the success record')
     return record
 
 
@@ -65,7 +70,9 @@ def publish_status(path, record):
             staged = Path(handle.name)
             json.dump(record, handle, allow_nan=False)
             handle.write('\n')
+            sync_file(handle)
         staged.replace(path)
+        sync_directory(path.parent)
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
@@ -84,11 +91,12 @@ def display_status(root, namespace, worker_running, *, now=None):
     state = attempt['state']
     if state == 'running' and worker_running is False:
         state = 'interrupted'
-    if state == 'success' and now > datetime.fromisoformat(success['finished_at']) + timedelta(
+    if state in ('success', 'unchanged') and now > datetime.fromisoformat(attempt['finished_at']) + timedelta(
             seconds=record['interval_seconds']):
         state = 'overdue'
     return {'state': state, 'last_attempt_at': attempt['started_at'],
-            'last_success_at': success['finished_at'] if success else None}
+            'last_success_at': success['finished_at'] if success else None,
+            **({'last_verified_at': attempt['finished_at']} if attempt['state'] == 'unchanged' else {})}
 
 
 def log_event(state, **details):
@@ -96,18 +104,20 @@ def log_event(state, **details):
 
 
 class Schedule:
-    def __init__(self, queue, namespace, archive, interval, *, clock=utc_now, log=log_event):
+    def __init__(self, queue, namespace, archive, interval, *, reserve_mib=0, clock=utc_now, log=log_event):
         self.queue = queue
         self.namespace = namespace
         self.archive = archive.resolve()
         if self.archive.is_relative_to(queue.root):
             raise JobError('Scheduled checkpoints require a directory outside the worker root')
         self.interval = interval
+        self.reserve_mib = reserve_mib
         self.clock = clock
         self.log = log
         self.path = status_file(queue.root, namespace)
         self.record = {'schema_version': 1, 'archive': str(self.archive),
-                       'interval_seconds': interval, 'last_attempt': None, 'last_success': None}
+                       'interval_seconds': interval, 'reserve_mib': reserve_mib,
+                       'last_attempt': None, 'last_success': None}
         self.loaded = False
         self.next_due = None
 
@@ -121,7 +131,7 @@ class Schedule:
         if stored is None or stored['archive'] != str(self.archive):
             return
         self.record.update(last_attempt=stored['last_attempt'], last_success=stored['last_success'])
-        if stored['interval_seconds'] != self.interval:
+        if stored['interval_seconds'] != self.interval or stored.get('reserve_mib', 0) != self.reserve_mib:
             self.save()
         attempt = stored['last_attempt']
         if attempt['state'] == 'running':
@@ -132,7 +142,7 @@ class Schedule:
             self.next_due = finished + self.delay(attempt['state'])
 
     def delay(self, state):
-        return timedelta(seconds=self.interval if state == 'success' else min(self.interval, 60))
+        return timedelta(seconds=min(self.interval, 60) if state == 'failed' else self.interval)
 
     def save(self):
         try:
@@ -153,9 +163,13 @@ class Schedule:
         try:
             if not self.archive.is_dir():
                 raise JobError('Checkpoint archive is not available')
-            result = create_locked_checkpoint(self.queue, self.namespace, self.archive / name)
+            result = create_locked_checkpoint(self.queue, self.namespace, self.archive / name,
+                                              previous=self.record['last_success'],
+                                              reserve_bytes=self.reserve_mib * MIB)
             attempt.update({key: result[key] for key in ('jobs', 'deliveries', 'files', 'manifest_sha256')},
                            omitted_inputs=len(result['omitted_inputs']), state='success')
+            if 'reused' in result:
+                attempt.update(state='unchanged', name=result['reused'])
         except CHECKPOINT_ERRORS as exc:
             attempt.update(state='failed', error=str(exc) if type(exc) is JobError else type(exc).__name__)
         finished = self.clock()
@@ -175,6 +189,8 @@ def main():
     parser.add_argument('--archive', type=Path, default=os.environ.get('KQ_BACKEND_CHECKPOINT_DIR'))
     parser.add_argument('--interval', type=int, default=os.environ.get(
         'KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS', str(DEFAULT_INTERVAL)))
+    parser.add_argument('--reserve-mib', type=int, default=os.environ.get('KQ_BACKEND_CHECKPOINT_RESERVE_MIB', '0'),
+                        help='Leave this much free space when writing a new checkpoint')
     parser.add_argument('--status', action='store_true', help='Read the last recorded schedule without Redis')
     args = parser.parse_args()
     try:
@@ -183,9 +199,12 @@ def main():
             return 0
         if args.archive is None or not 1 <= args.interval <= MAX_INTERVAL or not 1 <= args.redis_port <= 65535:
             parser.error('Set an archive directory, a positive interval up to one year, and a valid Redis port')
+        if args.reserve_mib < 0:
+            parser.error('Checkpoint reserve must be nonnegative MiB')
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
             queue = Queue(redis, args.namespace, args.root)
-            return work(queue, before_next=Schedule(queue, args.namespace, args.archive, args.interval))
+            schedule = Schedule(queue, args.namespace, args.archive, args.interval, reserve_mib=args.reserve_mib)
+            return work(queue, before_next=schedule)
     except KeyboardInterrupt:
         return 130
     except CHECKPOINT_ERRORS as exc:
