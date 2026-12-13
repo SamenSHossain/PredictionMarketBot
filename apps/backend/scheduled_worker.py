@@ -11,8 +11,8 @@ from uuid import uuid4
 from redis import Redis
 from redis.exceptions import RedisError
 
-from .checkpoint import create_locked_checkpoint, sync_directory, sync_file
-from .worker import JobError, Queue, namespace_keys, read_job_record, work
+from .checkpoint import create_locked_checkpoint
+from .worker import JobError, Queue, namespace_keys, read_job_record, sync_directory, sync_file, work
 
 DEFAULT_INTERVAL = 3600
 MAX_INTERVAL = 31_536_000

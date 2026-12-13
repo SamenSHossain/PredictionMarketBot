@@ -60,6 +60,19 @@ def open_input(path, limit):
         yield source
 
 
+def sync_file(handle):
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def digest(path, limit):
     with open_input(path, limit) as source:
         if limit is None:
@@ -272,6 +285,16 @@ def read_job_record(path):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def result_attempt(root, job_id, job):
+    relative = Path(job['artifacts'])
+    if len(relative.parts) != 3 or relative.parts[:2] != ('runs', job_id) or not relative.name.startswith('attempt-'):
+        raise JobError('Result paths do not match the published attempt')
+    attempt = root / relative
+    if attempt.resolve() != attempt or not attempt.is_dir():
+        raise JobError('Published attempt directory is missing or has moved')
+    return attempt
+
+
 def audit_report(root, job_id, expected=None):
     if not IDENTIFIER.fullmatch(job_id):
         raise JobError('Invalid job ID')
@@ -284,12 +307,10 @@ def audit_report(root, job_id, expected=None):
     fingerprint = job.get('report_manifest_sha256')
     if fingerprint is None:
         return {'id': job_id, 'status': 'legacy', 'reason': 'No report manifest was recorded'}
-    artifact = Path(job['artifacts'])
-    if (len(artifact.parts) != 3 or artifact.parts[:2] != ('runs', job_id)
-            or not artifact.name.startswith('attempt-')
-            or job.get('report') != (artifact / 'report/summary.json').as_posix()):
+    root = root.resolve()
+    attempt = result_attempt(root, job_id, job)
+    if job.get('report') != (attempt / 'report/summary.json').relative_to(root).as_posix():
         raise JobError('Report paths do not match the published attempt')
-    attempt = root.resolve() / artifact
     manifest, actual = read_job_record(attempt / 'report-manifest.json')
     if actual != fingerprint or (expected is not None and actual != expected):
         return {'id': job_id, 'status': 'mismatch', 'reason': 'Manifest hash differs from the expected hash'}
@@ -310,6 +331,27 @@ def audit_report(root, job_id, expected=None):
             'missing': missing, 'unexpected': unexpected, 'changed': changed}
 
 
+def sync_attempt(attempt):
+    def scan_failed(error):
+        raise error
+
+    for directory, subdirs, files in os.walk(attempt, topdown=False, onerror=scan_failed):
+        folder = Path(directory)
+        if any((folder / name).is_symlink() for name in subdirs):
+            raise JobError('Attempt contains a symbolic link')
+        for name in files:
+            with open_input(folder / name, None) as handle:
+                sync_file(handle)
+        sync_directory(folder)
+
+
+def acknowledge_result(queue, message, job, parent):
+    for directory in (parent, parent.parent, queue.root):
+        sync_directory(directory)
+    queue.finish(message, job)
+    return job
+
+
 def run_job(queue, message, fields):
     job = queue.status(fields['id'])
     if job['state'] in ('completed', 'failed'):
@@ -319,12 +361,22 @@ def run_job(queue, message, fields):
     parent.mkdir(parents=True, exist_ok=True)
     marker = parent / 'result.json'
     if marker.exists():
-        # The filesystem publish completed before Redis acknowledged this delivery.
+        # A previous attempt published the marker before Redis acknowledged the delivery.
         recovered, _ = read_job_record(marker)
-        if any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at')):
+        if (recovered.get('state') not in ('completed', 'failed')
+                or any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at'))):
             raise JobError('Existing job result belongs to a different submission')
-        queue.finish(message, recovered)
-        return recovered
+        attempt = result_attempt(queue.root, job['id'], recovered)
+        if recovered['state'] == 'completed':
+            audit = audit_report(queue.root, job['id'])
+            if audit['status'] == 'mismatch':
+                raise JobError(f'Pending job report did not verify for {job["id"]}')
+            if audit['status'] == 'legacy' and not (attempt / 'report/summary.json').is_file():
+                raise JobError(f'Pending legacy job report is missing for {job["id"]}')
+        sync_attempt(attempt)
+        with open_input(marker, None) as handle:
+            sync_file(handle)
+        return acknowledge_result(queue, message, recovered, parent)
     job.update(state='running', attempts=job['attempts'] + 1, started_at=now())
     queue.save(job)
     attempt = parent / f"attempt-{job['attempts']}-{uuid4().hex[:8]}"
@@ -356,9 +408,10 @@ def run_job(queue, message, fields):
     job.update(finished_at=now(), artifacts=str(attempt.relative_to(queue.root)))
     staged = attempt / 'result.json'
     staged.write_text(json.dumps(job, indent=2) + '\n', encoding='utf-8')
+    sync_attempt(attempt)
     staged.replace(marker)
-    queue.finish(message, job)
-    return job
+    sync_directory(attempt)
+    return acknowledge_result(queue, message, job, parent)
 
 
 def work(queue, *, once=False, before_next=None):

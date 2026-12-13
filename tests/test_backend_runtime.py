@@ -8,7 +8,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from test_fees import fee_record
@@ -19,7 +19,7 @@ except ImportError:
     Redis = None
 else:
     from apps.backend.worker import CONFIG, GROUP, MAX_CAPTURE_BYTES, JobError, Queue, digest
-    from apps.backend.worker import audit_report, implementation_hash, run_job, worker_active, worker_lock
+    from apps.backend.worker import audit_report, implementation_hash, run_job, sync_directory, worker_active, worker_lock
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -51,6 +51,36 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue((self.root / result['report']).is_file())
         self.assertEqual(self.queue.save.call_count, 1)
         self.assertEqual(len(list((self.root / 'runs/first').glob('attempt-*'))), 1)
+
+    def test_sync_failure_before_result_marker_leaves_a_retryable_attempt(self):
+        self.queue.save.side_effect = self.job.update
+
+        def fail_at_report(path):
+            if path.name == 'report':
+                raise OSError('synthetic report sync failure')
+            sync_directory(path)
+
+        with patch('apps.backend.worker.sync_directory', side_effect=fail_at_report):
+            with self.assertRaisesRegex(OSError, 'report sync failure'):
+                run_job(self.queue, '1-0', {'id': 'first'})
+        self.queue.finish.assert_not_called()
+        self.assertFalse((self.root / 'runs/first/result.json').exists())
+        result = run_job(self.queue, '1-0', {'id': 'first'})
+        self.assertEqual((result['state'], result['attempts']), ('completed', 2))
+        self.assertEqual(len(list((self.root / 'runs/first').glob('attempt-*'))), 2)
+
+    def test_recovery_can_acknowledge_a_legacy_report_without_a_manifest(self):
+        self.queue.finish.side_effect = ConnectionError
+        with self.assertRaises(ConnectionError):
+            run_job(self.queue, '1-0', {'id': 'first'})
+        marker = self.root / 'runs/first/result.json'
+        legacy = json.loads(marker.read_bytes())
+        legacy.pop('report_manifest_sha256')
+        (self.root / legacy['artifacts'] / 'report-manifest.json').unlink()
+        marker.write_text(json.dumps(legacy))
+        self.queue.finish.side_effect = None
+        self.assertEqual(run_job(self.queue, '1-0', {'id': 'first'}), legacy)
+        self.assertEqual(self.queue.save.call_count, 1)
 
     def test_input_change_is_recorded_as_failure(self):
         self.capture.write_text('changed')
@@ -156,6 +186,49 @@ class WorkerTests(unittest.TestCase):
 
 @unittest.skipUnless(Redis is not None and os.environ.get('KQ_TEST_REDIS_PORT'), 'Local Redis integration is opt-in')
 class RedisWorkerTests(unittest.TestCase):
+    def test_recovery_retries_result_directory_sync_before_acknowledging(self):
+        port = int(os.environ['KQ_TEST_REDIS_PORT'])
+        namespace = 'test-' + uuid4().hex
+        with TemporaryDirectory() as directory, Redis(host='127.0.0.1', port=port,
+                                                        decode_responses=True) as redis:
+            root = Path(directory).resolve()
+            (root / 'inputs').mkdir()
+            shutil.copyfile(PROJECT / 'examples/maker-capture.jsonl', root / 'inputs/example.jsonl')
+            queue = Queue(redis, namespace, root)
+            self.addCleanup(self.delete_namespace, port, queue.stream, queue.jobs)
+            queue.submit('example.jsonl', 'one')
+            queue.start()
+            delivery = queue.next_job()
+            marker = root / 'runs/one/result.json'
+
+            def fail_at_result_parent(path):
+                if path == marker.parent:
+                    self.assertTrue(marker.is_file())
+                    raise OSError('synthetic result directory sync failure')
+                sync_directory(path)
+
+            with patch('apps.backend.worker.sync_directory', side_effect=fail_at_result_parent):
+                with self.assertRaisesRegex(OSError, 'result directory sync failure'):
+                    run_job(queue, *delivery)
+                self.assertEqual(queue.status('one')['state'], 'running')
+                self.assertEqual(queue.health()['pending_deliveries'], 1)
+                restarted = Queue(redis, namespace, root)
+                self.assertEqual(restarted.next_job(), delivery)
+                with self.assertRaisesRegex(OSError, 'result directory sync failure'):
+                    run_job(restarted, *delivery)
+            recorded = json.loads(marker.read_bytes())
+            report = root / recorded['report']
+            original = report.read_bytes()
+            report.write_bytes(b'changed')
+            with self.assertRaisesRegex(JobError, 'report did not verify'):
+                run_job(restarted, *delivery)
+            self.assertEqual(queue.health()['pending_deliveries'], 1)
+            report.write_bytes(original)
+            self.assertEqual(run_job(restarted, *delivery), recorded)
+            self.assertEqual((recorded['state'], recorded['attempts']), ('completed', 1))
+            self.assertEqual(queue.status('one'), recorded)
+            self.assertEqual(queue.health()['pending_deliveries'], 0)
+
     def test_concurrent_submissions_share_one_delivery(self):
         port = int(os.environ['KQ_TEST_REDIS_PORT'])
         with TemporaryDirectory() as directory, Redis(host='127.0.0.1', port=port,

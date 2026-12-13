@@ -13,7 +13,7 @@ from redis.exceptions import RedisError, WatchError
 
 from .worker import (CONFIG, IDENTIFIER, JOB_INPUTS, JOB_STATES, MAX_CONFIG_BYTES, SHA256, JobError,
                      Queue, digest, implementation_hash, namespace_keys, now, open_input,
-                     read_job_record, worker_lock)
+                     read_job_record, sync_directory, sync_file, worker_lock)
 
 MANIFEST = 'checkpoint.json'
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -33,19 +33,6 @@ def inside(root, path):
     if candidate.resolve() != candidate:
         raise JobError('Checkpoint paths must be regular files under their directory')
     return candidate
-
-
-def sync_file(handle):
-    handle.flush()
-    os.fsync(handle.fileno())
-
-
-def sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def copy_hash(source, destination=None, *, reserve=None):

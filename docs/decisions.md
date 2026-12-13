@@ -1226,3 +1226,16 @@ and the 16 MiB limit. A local synthetic workload with 200 completed
 copy took about three seconds under the worker lock. A large queue with
 shared inputs approached the limit more slowly. Monitor completed report
 growth as well as the number of queued jobs when sizing a runtime.
+
+## ADR-059 — Flush job attempts before acknowledging deliveries
+
+Accepted 2026-12-13. Synchronize attempt files and directories before
+publishing the result marker. Flush the rename and run directory entries
+before setting terminal state and acknowledging the Redis delivery. A sync
+failure leaves the delivery pending. A restart checks the saved report
+manifest, flushes the attempt and marker again, and acknowledges the same
+result. A missing marker allows another attempt and preserves prior evidence.
+Pending legacy reports remain readable with their original summary. Keep the
+existing report and job formats and Redis persistence configuration.
+In 30 paired local runs of a synthetic comparison, median job processing
+time increased from 28.4 ms to 30.0 ms with these flushes.

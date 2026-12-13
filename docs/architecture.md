@@ -78,11 +78,12 @@ The [replay worker](development.md#redis-replay-worker) accepts a saved maker
 capture from its local input directory. A Redis transaction creates both the
 versioned job status and its stream entry. One worker per artifact directory
 uses a stable consumer and reads pending deliveries before new work. Every
-attempt gets a separate directory. A terminal result is published on disk
-before the worker updates status and acknowledges the Redis entry. A restart
-can reuse that result after an interruption between publication and
-acknowledgement. Redis holds job state and delivery messages. Raw inputs,
-simulator reports and result records stay on disk.
+attempt gets a separate directory. The worker flushes the attempt files and
+publishes and flushes the terminal result before updating Redis status and
+acknowledging the delivery. A restart reuses a valid result after an
+interruption between publication and acknowledgement. Redis holds job state
+and delivery messages. Raw inputs, simulator reports and result records stay
+on disk.
 
 A job can name a validated experiment configuration and recorded fee file
 under the runtime input directory. Its identity includes their hashes. The

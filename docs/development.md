@@ -193,6 +193,12 @@ isolated test. One worker can hold the artifact-directory lock at a time.
 An interrupted delivery resumes before new jobs. A finished report is
 reused if the process stopped immediately before acknowledging it. An
 unfinished attempt stays on disk and gets a new attempt directory.
+The worker flushes each attempt and its published result before acknowledging
+the delivery. If flushing fails, the delivery remains pending. On restart,
+the worker verifies a published report with a manifest and retries the flush
+before acknowledging it. A damaged published report leaves the delivery
+pending for inspection. Use `jobs --state running` to locate that job and
+`verify JOB_ID` to check the files before restarting the worker.
 
 Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
