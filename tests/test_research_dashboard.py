@@ -5,8 +5,59 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from apps.research.server import load_runs
+
+try:
+    import redis
+except ImportError:
+    redis = None
+else:
+    from apps.research.job_view import JobView
+
+
+@unittest.skipIf(redis is None, 'Install the backend extra')
+class DashboardJobViewTests(unittest.TestCase):
+    def test_invalid_filters_do_not_contact_redis(self):
+        view = JobView(Path('/example'), 'research', 6379)
+        for query in ('state=all', 'cursor=-1', 'cursor=18446744073709551616',
+                      'state=queued&state=failed', 'file=.env', 'cursor='):
+            with self.subTest(query=query), patch('apps.research.job_view.Redis') as connection:
+                self.assertEqual(view.page(query)[0], 400)
+                connection.assert_not_called()
+
+    def test_projects_jobs_without_changing_the_queue(self):
+        with tempfile.TemporaryDirectory() as directory, patch('apps.research.job_view.Redis') as connection:
+            root = Path(directory).resolve()
+            client = connection.return_value.__enter__.return_value
+            client.get.return_value = str(root)
+            client.pipeline.return_value.__enter__.return_value.execute.return_value = [
+                1, {'pending': 1}, 1,
+            ]
+            client.hscan.return_value = (91, {'synthetic': json.dumps({
+                'id': 'synthetic', 'state': 'running', 'queued_at': '2026-12-13T02:00:00+00:00',
+                'input_sha256': 'omit', 'capture': 'omit',
+            })})
+            view = JobView(root, 'research', 6379)
+            status, page = view.page('state=running&cursor=7')
+            self.assertEqual(status, 200)
+            self.assertEqual(page['queue']['pending_deliveries'], 1)
+            self.assertFalse(page['queue']['worker_lock_held'])
+            self.assertEqual(page['next_cursor'], '91')
+            self.assertEqual(page['jobs'][0]['id'], 'synthetic')
+            self.assertNotIn('omit', json.dumps(page))
+            client.hscan.assert_called_once_with('kq:research:jobs:v1:states', cursor=7, count=25)
+            client.set.assert_not_called()
+
+    def test_no_namespace_is_an_unavailable_read_and_leaves_redis_untouched(self):
+        view = JobView(Path('/example'), 'research', 6379)
+        client = Mock()
+        client.get.return_value = None
+        with patch('apps.research.job_view.Redis') as connection:
+            connection.return_value.__enter__.return_value = client
+            self.assertEqual(view.page('')[0], 503)
+            client.set.assert_not_called()
 
 
 class DashboardArtifactsTests(unittest.TestCase):

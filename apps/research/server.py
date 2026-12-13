@@ -16,8 +16,10 @@ import stat
 MAX_BYTES = 1024 * 1024
 ASSETS = {
     '/': ('index.html', 'text/html; charset=utf-8'),
+    '/jobs': ('jobs.html', 'text/html; charset=utf-8'),
     '/dashboard.css': ('dashboard.css', 'text/css; charset=utf-8'),
     '/dashboard.js': ('dashboard.js', 'text/javascript; charset=utf-8'),
+    '/jobs.js': ('jobs.js', 'text/javascript; charset=utf-8'),
 }
 HERE = Path(__file__).resolve().parent
 HASH = re.compile(r'[a-f0-9]{64}')
@@ -169,8 +171,9 @@ def load_runs(config):
 
 
 class DashboardServer(HTTPServer):
-    def __init__(self, port, config):
+    def __init__(self, port, config, job_view=None):
         self.config = config.resolve()
+        self.job_view = job_view
         super().__init__(('127.0.0.1', port), DashboardHandler)
 
     def get_request(self):
@@ -204,12 +207,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         port = self.server.server_port
         hosts = [f'127.0.0.1:{port}', f'localhost:{port}']
         host_headers = self.headers.get_all('Host', [])
+        path, _, query = self.path.partition('?')
         if (len(host_headers) != 1 or host_headers[0] not in hosts
                 or self.headers.get('Sec-Fetch-Site') == 'cross-site'
                 or self.headers.get('Origin') not in (None, *(f'http://{host}' for host in hosts))):
             self.json_response(403, {'error': 'Local browser access only'})
         elif self.path == '/healthz':
             self.json_response(200, {'status': 'ok'})
+        elif path == '/api/jobs':
+            if self.server.job_view is None:
+                self.json_response(503, {'error': 'Job view disabled. Start the dashboard with KQ_DASHBOARD_BACKEND=1.'})
+            else:
+                self.json_response(*self.server.job_view.page(query))
         elif self.path == '/api/runs':
             try:
                 runs = load_runs(self.server.config)
@@ -232,11 +241,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=Path('data/research-dashboard.json'))
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--jobs', action='store_true', default=os.environ.get('KQ_DASHBOARD_BACKEND') == '1',
+                        help='Enable the read-only Redis job view')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('Port must be between 0 and 65535')
+    view = None
+    if args.jobs:
+        try:
+            from apps.research.job_view import JobView
+        except ImportError:
+            parser.error('Job view needs the backend extra and the repository on PYTHONPATH')
+        try:
+            redis_port = int(os.environ.get('KQ_BACKEND_REDIS_PORT', '6379'))
+            if not 1 <= redis_port <= 65535:
+                raise ValueError
+        except ValueError:
+            parser.error('Redis port must be between 1 and 65535')
+        view = JobView(Path(os.environ.get('KQ_BACKEND_ROOT', 'data/backend')),
+                       os.environ.get('KQ_BACKEND_NAMESPACE', 'research'), redis_port)
     try:
-        with DashboardServer(args.port, args.config) as server:
+        with DashboardServer(args.port, args.config, view) as server:
             print(f'Research dashboard at http://127.0.0.1:{server.server_port}', flush=True)
             server.serve_forever()
     except KeyboardInterrupt:

@@ -14,6 +14,7 @@ kalshiquant = "kalshiquant.cli:main"
 
 [project.optional-dependencies]
 execution = ["cryptography>=51.0.1,<52"]
+backend = ["redis>=6.4,<7"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

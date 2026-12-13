@@ -1,6 +1,6 @@
 # Architecture and operation
 
-Last updated: 2026-12-12. Working implementation, not a production trading system.
+Last updated: 2026-12-13. Working implementation, not a production trading system.
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
@@ -31,7 +31,8 @@ See [project status](status.md) for the current handoff.
 | `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees; the pure exit-floor rule |
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
-| `apps/research/` | Loopback HTTP API and browser dashboard for explicitly configured replay summaries and matching settlement scores |
+| `apps/research/` | Loopback API and browser dashboard for paired replays and optional read-only Redis job inspection |
+| `apps/backend/` | Local Redis jobs, offline comparison worker, report integrity and portable queue checkpoints |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
@@ -72,6 +73,42 @@ summaries into a read-only API. Optional settlement scores must match the exact
 summary hash, event and case totals. It preserves capture status and refreshes
 from disk on each API request. The HTTP listener and its PM2 definition use a
 separate process from collection and execution. See [dashboard setup](development.md#paired-replay-dashboard).
+
+The [replay worker](development.md#redis-replay-worker) accepts a saved maker
+capture from its local input directory. A Redis transaction creates both the
+versioned job status and its stream entry. One worker per artifact directory
+uses a stable consumer and reads pending deliveries before new work. Every
+attempt gets a separate directory. A terminal result is published on disk
+before the worker updates status and acknowledges the Redis entry. A restart
+can reuse that result after an interruption between publication and
+acknowledgement. Redis holds job state and delivery messages. Raw inputs,
+simulator reports and result records stay on disk.
+
+A job can name a validated experiment configuration and recorded fee file
+under the runtime input directory. Its identity includes their hashes. The
+worker checks the hashes reported by the simulator against the queued inputs
+before publishing success. Existing jobs without file names use the original
+default configuration. Job inspection reports the worker lock and delivery
+counts separately from stored job records.
+
+The optional dashboard Jobs view uses the same queue health and paging logic
+as the CLI. Its response limits fields to status, timing and report paths.
+The viewer requires an existing namespace and never binds one. Redis
+unavailability affects the Jobs route independently of the replay artifacts.
+
+Completed jobs write a versioned report manifest before publishing the
+terminal result. The manifest records SHA-256 hashes of the report files.
+The result stores the manifest hash both on disk and in Redis. Offline
+verification uses the disk result and can check a separately saved hash.
+Older jobs without a manifest remain identifiable as legacy.
+
+A [queue checkpoint](development.md#back-up-and-restore-a-queue) acquires the
+worker lock and snapshots Redis job records and stream entries in one read
+transaction. It copies referenced inputs and known jobs' run directories,
+then publishes a local manifest with per-file hashes. Restore verifies the
+copied bytes before publishing a fresh artifact directory and creating a new
+namespace. Outstanding deliveries re-enter the stream in order. Previously
+published result markers remain available for acknowledgement recovery.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
@@ -328,8 +365,9 @@ the model backtest's forecast hash against the generated scoring input.
 The [settlement comparison](results/cross-venue-windows.md) uses the verified Kalshi
 week plus a separate plan, raw Gamma responses and receipts. The optional
 [PM2 job](development.md#offline-btc-report-under-pm2) runs the offline report in a single Python process.
-PM2 also supervises the separate dashboard. Redis and EC2 are deferred (ADR-043,
-ADR-049).
+PM2 also supervises the separate dashboard and local Redis replay worker.
+Live feed distribution and EC2 deployment are deferred (ADR-043, ADR-049,
+ADR-050, ADR-051).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets

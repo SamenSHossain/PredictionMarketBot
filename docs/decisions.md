@@ -1073,3 +1073,79 @@ The run list requires manual edits and the viewer handles paired replay
 reports only. Revisit report indexing when multiple writers need to publish
 completed work. Revisit Redis when there is shared mutable state or a live
 stream with multiple consumers. EC2 deployment remains a separate decision.
+
+## ADR-050 — Queue offline comparisons on a single host
+
+Accepted 2026-12-12. Add a Python worker and Redis Streams delivery for a
+saved capture, using the existing maker comparison. Use a transaction to
+bind an idempotent job ID to its input and enqueue it. A stable consumer
+and a filesystem lock allow one worker to recover pending deliveries.
+Archive reports in separate attempt directories and publish a terminal
+result on disk before acknowledgement. Reuse the published record after
+an interruption in that window. Other interruptions may replay the same
+offline comparison. PM2 supervises only the worker.
+
+Keep Redis loopback with a local append-only file and the evidence on
+disk. This first job type fixes the maker experiment configuration.
+Terminal state has no automatic retention limit. Revisit storage,
+backups and claim fencing before introducing multiple hosts or live feed
+consumers. The public capture, strategy, and authenticated demo paths are
+separate from this worker.
+
+## ADR-051 — Bind configurable comparisons to input hashes
+
+Accepted 2026-12-12. Let researchers submit one saved capture with an optional
+validated experiment JSON and, in recorded-fee mode, one fee JSON. All named
+files resolve inside the runtime inputs directory. Preserve the default spec
+for jobs submitted before this change. Hash the exact configuration bytes
+consumed by validation and check the simulator's capture, implementation and
+fee hashes before declaring success. Preserve any report that fails the check
+inside its attempt directory.
+
+Expose paged job history and a queue health snapshot through the CLI. Use
+Redis scan cursors for browsing rather than maintaining a second index.
+A scan page supports filtering and local ordering. It can show duplicates
+while the hash changes. Use the filesystem lock to report worker ownership
+and pending delivery count to diagnose interrupted work. This keeps the
+first operations surface local and avoids a write-enabled web interface.
+
+## ADR-052 — Inspect the worker through the local dashboard
+
+Accepted 2026-12-12. Add an explicitly enabled Jobs page to the loopback
+dashboard. Reuse the CLI's queue health and paged scans. Require an existing
+namespace bound to the same artifact directory. Return status fields and
+relative report locations without serving job files. Keep submission,
+worker control and artifact access in the local CLI and filesystem.
+
+Use a short Redis timeout and return an unavailable state if the job view
+cannot connect. The file-backed replay view stays independently usable.
+
+## ADR-053 — Verify completed report files offline
+
+Accepted 2026-12-12. Hash the published report files, including the archived
+source, as part of completing a job. Write a versioned manifest in the same
+attempt directory, and record its SHA-256 in the durable result and Redis
+status. The worker publishes success only after the manifest exists.
+
+The verifier compares the local report with its manifest without a Redis
+connection. An independently retained manifest hash lets a teammate check
+a transferred copy. Skip generated Python bytecode caches. Keep old reports
+available with an explicit legacy status when there is no manifest. This
+adds a sequential read of the report and keeps backup policy separate.
+
+## ADR-054 — Checkpoint one research queue for portable recovery
+
+Accepted 2026-12-13. With the worker paused under its normal lock, read the
+job records and stream entries together in a Redis transaction. Copy
+referenced inputs and each recorded job's run files. Record a SHA-256 for
+every copied file and verify any existing completed report manifest.
+Preserve jobs with published results even when their original inputs have
+been removed. Require matching input bytes for jobs still awaiting work.
+
+Restore into a new directory and empty namespace. Check all copied bytes
+before making the queue visible. Preserve attempts and restore outstanding
+deliveries in order as queued work. The existing result marker handles an
+interruption after disk publication and before acknowledgment. Use the same
+implementation and configuration for unfinished work. This checkpoint
+covers one namespace and needs a separate copy outside the source disk
+for disk-loss recovery. Scheduling and retention stay separate.

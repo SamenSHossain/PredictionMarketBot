@@ -1,6 +1,6 @@
 # Development and local operations
 
-[Setup](#setup) · [Public data](#public-market-listings) · [Dashboard](#paired-replay-dashboard) · [PM2 replay](#offline-btc-report-under-pm2) · [Venues](#venue-list-from-the-team) · [Checks](#checks)
+[Setup](#setup) · [Public data](#public-market-listings) · [Dashboard](#paired-replay-dashboard) · [Redis worker](#redis-replay-worker) · [Venues](#venue-list-from-the-team) · [Checks](#checks)
 
 ## Setup
 
@@ -122,10 +122,170 @@ with PM2 6.0.14 returned the same 664 pairs and four disagreements as the
 direct Python command and exited zero. There is no background collector,
 credential loader or order route in this configuration.
 
-## When additional infrastructure helps
+## Redis replay worker
 
-- Introduce [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)
-  when independent consumers need the same live events. Each strategy needing
+The backend queues offline maker comparisons of saved captures. It runs the
+existing simulator and defaults to `experiments/maker.json`. Redis holds the queue and
+job status. The worker saves reports and attempt history locally. Install the
+optional Python dependency and start a dedicated loopback Redis instance.
+
+```bash
+.venv/bin/python -m pip install -e '.[backend]'
+mkdir -p data/backend/redis data/backend/inputs
+redis-server --bind 127.0.0.1 --protected-mode yes --port 6379 \
+  --appendonly yes --appendfsync everysec --dir "$PWD/data/backend/redis"
+```
+
+In another terminal at the repository root:
+
+```bash
+export PYTHONPATH=src
+cp examples/maker-capture.jsonl data/backend/inputs/synthetic.jsonl
+.venv/bin/python apps/backend/worker.py health
+.venv/bin/python apps/backend/worker.py submit synthetic.jsonl --job-id synthetic-01
+.venv/bin/python apps/backend/worker.py worker --once
+.venv/bin/python apps/backend/worker.py status synthetic-01
+```
+
+The sample creates 30 comparison cases. Use the `report` path from completed
+status to open its summary under `data/backend/`. Status is one of `queued`,
+`running`, `completed`, or `failed`. A failed job retains an artifact path.
+Reusing a job ID returns its existing status when all input and implementation
+hashes match. Use a fresh ID for an intentional rerun. Keep input files
+immutable after submission. The worker accepts one JSONL capture up to 128 MiB.
+
+Queue a different experiment by copying its JSON into `data/backend/inputs/`.
+For a configuration in recorded-fee mode, put the matching saved fee file
+there too and supply `--fees FEE_FILE.json`. The worker checks that the
+configuration, capture and fee hashes match the submission, and the existing
+simulator validates the fee metadata against the capture.
+
+```bash
+cp experiments/maker.json data/backend/inputs/comparison.json
+.venv/bin/python apps/backend/worker.py submit synthetic.jsonl \
+  --config comparison.json --job-id comparison-01
+.venv/bin/python apps/backend/worker.py jobs --state queued
+.venv/bin/python apps/backend/worker.py health
+```
+
+`jobs` scans one Redis page and sorts that page by submission time. Pass the
+returned `next_cursor` to `--cursor` until it is null. A filter can return an
+empty page with a cursor. Redis scans can return duplicates while jobs are
+changing, so match rows by ID. `--count` is a Redis scan hint.
+
+`health` reports queued deliveries, pending deliveries, saved job records
+and whether a worker holds the local lock. A pending delivery with the lock
+free indicates interrupted work. A held lock confirms the worker is running.
+It does not measure progress within an individual comparison.
+
+To process jobs continuously, run `worker` without `--once`, or use PM2:
+
+```bash
+pm2 start ecosystem.backend.config.js
+pm2 logs kq-research-worker --nostream
+pm2 stop kq-research-worker
+```
+
+The CLI and PM2 share `KQ_BACKEND_ROOT`, `KQ_BACKEND_NAMESPACE`, and
+`KQ_BACKEND_REDIS_PORT`. Set the port if your dedicated Redis instance uses
+a different one. Use a distinct artifact directory and namespace for an
+isolated test. One worker can hold the artifact-directory lock at a time.
+An interrupted delivery resumes before new jobs. A finished report is
+reused if the process stopped immediately before acknowledging it. An
+unfinished attempt stays on disk and gets a new attempt directory.
+
+Keep the Redis instance and job directory local to one host. Retain both
+the AOF and artifact directory across restarts. The tested recovery covers
+worker process interruptions and Redis restarts with persisted state.
+Use a [queue checkpoint](#back-up-and-restore-a-queue) for portable recovery.
+Automatic checkpoint scheduling and job retention are open work.
+
+### Jobs in the dashboard
+
+After initializing the queue with `worker.py health` or starting the worker,
+launch the dashboard with the same backend environment:
+
+```bash
+KQ_DASHBOARD_BACKEND=1 make dashboard
+# Or start the supervised viewer
+KQ_DASHBOARD_BACKEND=1 pm2 start ecosystem.dashboard.config.js
+```
+
+Open `http://127.0.0.1:8765/jobs`. The Jobs view displays queue health, state
+filters, pending deliveries and the relative path of a finished report.
+Refresh to read a new snapshot. Queues remain CLI-managed. The optional
+view reads Redis without creating a namespace and only serves status
+fields. The paired replay page still uses its own local run list.
+
+To run the Redis integration test against a dedicated test instance:
+
+```bash
+KQ_TEST_REDIS_PORT=6379 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p 'test_backend*.py' -v
+```
+
+### Verify a saved report
+
+New completed jobs include a report manifest. Verify one with the same
+artifact root used by the worker:
+
+```bash
+PYTHONPATH=src .venv/bin/python apps/backend/worker.py verify synthetic-01
+```
+
+Verification reads the published result and report directory on disk, so
+Redis can be stopped. It checks each report file and lists missing,
+modified or unexpected files. Python bytecode caches from replays are
+ignored. Save the `report_manifest_sha256` from `status` at completion and
+pass it with `--expected-sha256` when checking a transferred report.
+Older jobs with no manifest return `legacy` and exit nonzero. A match
+establishes file integrity against the manifest. Keep the original capture
+and fee records separately when preserving a reproducible dataset.
+
+### Back up and restore a queue
+
+Stop the worker for this artifact root. Leave Redis up to create the
+checkpoint. Submissions made after the queue snapshot stay in the original
+queue. The destination must be a new directory outside the active runtime root.
+
+```bash
+export PYTHONPATH=src
+pm2 stop kq-research-worker
+.venv/bin/python -m apps.backend.checkpoint create data/checkpoints/research-20261213
+.venv/bin/python -m apps.backend.checkpoint verify data/checkpoints/research-20261213
+```
+
+The checkpoint contains job status, queued and pending deliveries, referenced
+inputs and run artifacts. It verifies existing completed report manifests,
+reports unavailable inputs for jobs with a published result, and requires
+original inputs for unfinished work. Keep the directory private because it
+contains capture data. Store a copy on independent storage when planning for
+disk loss. Save the returned `manifest_sha256` separately and use
+`--expected-sha256` when verifying or restoring a transferred checkpoint.
+
+Point to an available dedicated Redis instance when restoring. Use a new
+namespace and directory. This example uses the existing local Redis server
+to verify recovery in isolation:
+
+```bash
+.venv/bin/python -m apps.backend.checkpoint --namespace research-drill \
+  --root data/backend-drill restore data/checkpoints/research-20261213
+.venv/bin/python apps/backend/worker.py --namespace research-drill --root data/backend-drill health
+.venv/bin/python apps/backend/worker.py --namespace research-drill --root data/backend-drill worker --once
+```
+
+Restore requeues outstanding deliveries in saved order and preserves all
+attempt artifacts. A job with a published result can reuse that result.
+Use the same implementation and default experiment configuration as the
+snapshot before starting unfinished jobs. Historical report paths inside
+saved summaries remain as originally recorded. Report locations in job
+status stay relative to the new root. If Redis changes during publication,
+the command fails and leaves the copied tree for inspection. Checkpoint
+verification itself runs without Redis.
+
+## Future infrastructure
+
+- For live distribution with [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/),
+  each strategy needing
   every event needs its own consumer group. Keep raw captures and timestamps
   on disk. Record sequence gaps, deduplicate redelivery, and reject stale books
   after reconnect. Keep the existing execution journal and single-writer lock.
@@ -134,8 +294,7 @@ credential loader or order route in this configuration.
   disconnect rate and disk growth by venue from candidate locations. Compare
   them to quote expiry and observed edge decay. A single host adds a failure
   point. Test recovery from a stopped process before considering longer runs.
-- Redis and EC2 remain unconfigured. The current research workload needs
-  neither. No cloud resources were created.
+- EC2 deployment remains deferred.
 
 ## Venue list from the team
 
@@ -202,6 +361,7 @@ for commit authorization.
 
 GitHub Actions is configured to run offline tests, a synthetic maker comparison,
 and a synthetic forecast evaluation on Linux/macOS and Python 3.11/3.14.
+It also runs the backend integration test against a disposable Redis service on Linux.
 Actions use release commit pins and read-only permissions.
 CI needs no account secrets, collects no live data and sends no orders. The matrix
 is configured here; hosted success is unverified until actual Actions runs pass.

@@ -39,4 +39,4 @@ compare:
 	PYTHONPATH=src $(RUN) -m kalshiquant.cli research-compare $(CAPTURES) --config $(CONFIG) --output-dir $(OUTPUT)
 
 dashboard:
-	$(RUN) apps/research/server.py --config "$(DASHBOARD_CONFIG)" --port "$(DASHBOARD_PORT)"
+	PYTHONPATH=src:. $(RUN) apps/research/server.py --config "$(DASHBOARD_CONFIG)" --port "$(DASHBOARD_PORT)"

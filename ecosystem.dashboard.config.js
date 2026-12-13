@@ -8,7 +8,7 @@ module.exports = {
     args: ["--port", process.env.KQ_DASHBOARD_PORT || "8765",
            "--config", process.env.KQ_DASHBOARD_CONFIG || "data/research-dashboard.json"],
     interpreter: path.join(__dirname, ".venv/bin/python"),
-    env: { PYTHONUNBUFFERED: "1" },
+    env: { PYTHONUNBUFFERED: "1", PYTHONPATH: [path.join(__dirname, "src"), __dirname].join(path.delimiter) },
     exec_mode: "fork",
     instances: 1,
     watch: false,
