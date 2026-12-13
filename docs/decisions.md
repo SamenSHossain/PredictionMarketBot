@@ -988,3 +988,82 @@ replay, and the live-readiness controls (a per-event exposure cap, a stale-feed
 stand-down, a daily loss stop). None of this is a profitability claim. A and C stay
 design-only by the user's own choice; D (Polymarket program income) was never requested
 and stays out of scope.
+
+### Review, 2026-12-13
+
+Two rounds of review ran before any real tape was replayed.
+
+**First round.** It reviewed commit 38c0166 with two reviewers and one verifier. Of ten
+findings, the verifier confirmed four, naming three issues (two reviewers found the same
+one), and refuted six. Re-reading the code against the review found two more issues. Each
+code fix has a test that fails on 38c0166 and passes now:
+- **Prints of one instant** (confirmed). `_fair_track` sorted the two tapes by time alone.
+  So of two prints at the same instant on different legs, the first tape's updated the fair
+  value the second leg's print was judged on: whether a fill counted as an entry depended
+  on which tape was passed first. Every print of one instant, on either leg, is now judged
+  on the prices from before that instant. That includes a sweep of several prints at one
+  instant on one leg, since all of its fills hit quotes resting before it.
+- **Exit fills** (found on re-reading). The exit counted prints at exactly `delay` seconds
+  after the entry, and with `delay` 0 a print of the entry's own instant could fill it. It
+  now counts only prints strictly later, as `round_trips.replay` does: its baseline when
+  the exit is placed includes prints up to and including that time.
+- **Settlement** (found on re-reading). A filled pair was booked as the locked margin,
+  which holds only when exactly one leg settles YES. It is now valued at the two legs'
+  recorded settlements. That changes nothing when they are complementary, and books what
+  the pair actually paid when a tie or void settles both legs alike.
+- **Malformed prints** (confirmed). A price outside [0, 1] raised `round_trips.TripError`
+  from inside `maker_fee`, and a size that is not positive or a time that is not finite
+  raised nothing. All three now raise `PairError` before any print is read.
+- **The buy side's fill rules** (confirmed). Only `through` was tested there; its at-level,
+  touch and queue rules now are.
+
+Of the six refuted findings:
+- four were coverage gaps on behaviour the verifier confirmed correct, now tested: fee
+  rounding at $0.0001 and at a cent, a lot smaller than a print, both legs entering in one
+  call (one print filling the other leg's exit and entering on its own), and the gate's
+  boundary;
+- one was input outside the function's contract: the same tape passed for both legs;
+- one was an unordered tape. It changes no entry or fill, because the fair value sorts by
+  time itself and the exit reads every print.
+
+**Second round.** It reviewed those fixes, with one reviewer and one mutation tester, which
+ran 142 single-point mutants and killed 89. The reviewer found the code right for the
+rules it states. An independent brute force agreed with it on 60,000 random cases, and
+20,000 random checks of the exit against `replay` all agreed; 38c0166 failed 6,374 of
+them. The reviewer raised four kinds of problem:
+- **The gate assumed instant quotes.** Only a print of the same instant went unseen. A
+  quote stays stale for a moment after the other leg moves, and a real maker would be
+  filled on it. Such a fill was judged on the new fair value and dropped, and whether it
+  counted depended on whether two timestamps matched exactly. These are the fills a move
+  against the quote brings, so dropping them can flatter the result. `replay_pair` now
+  takes `lag`, by default 0.25 seconds (the default `delay`): a fill is judged on prints
+  strictly more than `lag` seconds before it. With `lag` 0 the rule is the first round's.
+- **Inputs `replay` refuses were accepted.** These were:
+  - no thresholds, or one named twice, which double-counted its rows;
+  - a settlement that is not a number in [0, 1], which after the settlement fix silently
+    corrupted filled pairs;
+  - two queues whose rule names coincide, such as 10.00001 and 10.000049, both
+    `queue_10`. They shared one row and booked each entry twice.
+
+  Each is refused now, as is a negative or infinite `lag`.
+- **Docstrings overstated.**
+  - The rows hold four values, not `replay`'s fifteen, so `all_markets.py`'s fold cannot
+    read them as they are.
+  - The prose about `pair_net` did not give its own formulas.
+  - A pair keeps exactly theta, and the exit locks a margin, only when exactly one leg
+    settles YES.
+  - Which tape is passed first changes no entry or fill, but the results agree only to
+    float rounding.
+- **Tests did not pin what they claimed.** These were the gate's boundary (0.50 − 0.48 is
+  above 0.02 in floats, so the tolerance never mattered), the last print of an instant,
+  unequal fee rates, prices of 0 and 1, an infinite size, and the exit price's tolerance.
+
+Of the 53 surviving mutants:
+- one is equivalent: it sorts whole tuples;
+- two are equivalent in effect: one reorders the queue rules, which changes only the
+  order of keys, and one moves the gate's edge to exactly `half_spread` - 1e-9;
+- the other 50 were test gaps.
+
+The 19 tests the mutation tester proposed, a test for the queue-name collision, and 13
+tests for the reviewer's points are in the suite: 61 tests, up from 28. On the final code,
+31 targeted mutants of each change and each class of survivor are all killed.
