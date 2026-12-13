@@ -26,7 +26,9 @@ CONSUMER = 'local-worker'
 MAX_CAPTURE_BYTES = 128 * 1024 * 1024
 MAX_CONFIG_BYTES = 100_000
 MAX_FEE_BYTES = 5_000_000
+MAX_MANIFEST_BYTES = 1_000_000
 IDENTIFIER = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 JOB_STATES = ('queued', 'running', 'completed', 'failed')
 JOB_INPUTS = ('schema_version', 'id', 'kind', 'capture', 'input_sha256', 'config', 'config_sha256',
               'fees', 'fee_records_sha256', 'implementation_sha256')
@@ -46,13 +48,15 @@ def open_input(path, limit):
         metadata = os.fstat(source.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise JobError('Expected a regular input file')
-        if metadata.st_size > limit:
+        if limit is not None and metadata.st_size > limit:
             raise JobError('Input file exceeds the job size limit')
         yield source
 
 
 def digest(path, limit):
     with open_input(path, limit) as source:
+        if limit is None:
+            return hashlib.file_digest(source, 'sha256').hexdigest()
         checksum = hashlib.sha256()
         remaining = limit
         while chunk := source.read(min(65536, remaining + 1)):
@@ -227,6 +231,82 @@ def worker_active(root):
     return False
 
 
+def report_files(report):
+    files = {}
+    for path in sorted(report.rglob('*')):
+        relative = path.relative_to(report)
+        if '__pycache__' in relative.parts:
+            continue
+        if path.is_symlink():
+            raise JobError('Report contains a symbolic link')
+        if not path.is_dir():
+            files[relative.as_posix()] = digest(path, None)
+    return files
+
+
+def write_report_manifest(attempt, report):
+    files = report_files(report)
+    if 'summary.json' not in files:
+        raise JobError('The report summary is missing')
+    manifest = {'schema_version': 1, 'files': files}
+    raw = (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode()
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise JobError('Report manifest exceeds 1 MB')
+    (attempt / 'report-manifest.json').write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_job_record(path):
+    if path.resolve() != path:
+        raise JobError('Job record paths must stay in the run directory')
+    with open_input(path, MAX_MANIFEST_BYTES) as handle:
+        raw = handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise JobError('Job record exceeds 1 MB')
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise JobError('Invalid job record')
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def audit_report(root, job_id, expected=None):
+    if not IDENTIFIER.fullmatch(job_id):
+        raise JobError('Invalid job ID')
+    directory = root.resolve() / 'runs' / job_id
+    job, _ = read_job_record(directory / 'result.json')
+    if job.get('id') != job_id or type(job.get('schema_version')) is not int or job['schema_version'] != 1:
+        raise JobError('Result does not identify this job')
+    if job.get('state') != 'completed':
+        raise JobError('Only completed comparison reports can be verified')
+    fingerprint = job.get('report_manifest_sha256')
+    if fingerprint is None:
+        return {'id': job_id, 'status': 'legacy', 'reason': 'No report manifest was recorded'}
+    artifact = Path(job['artifacts'])
+    if (len(artifact.parts) != 3 or artifact.parts[:2] != ('runs', job_id)
+            or not artifact.name.startswith('attempt-')
+            or job.get('report') != (artifact / 'report/summary.json').as_posix()):
+        raise JobError('Report paths do not match the published attempt')
+    attempt = root.resolve() / artifact
+    manifest, actual = read_job_record(attempt / 'report-manifest.json')
+    if actual != fingerprint or (expected is not None and actual != expected):
+        return {'id': job_id, 'status': 'mismatch', 'reason': 'Manifest hash differs from the expected hash'}
+    if (type(manifest.get('schema_version')) is not int or manifest['schema_version'] != 1
+            or not isinstance(manifest.get('files'), dict) or 'summary.json' not in manifest['files']
+            or not all(isinstance(value, str) and SHA256.fullmatch(value) for value in manifest['files'].values())):
+        raise JobError('Invalid report manifest')
+    report = attempt / 'report'
+    if report.resolve() != report:
+        raise JobError('Report path must stay in the run directory')
+    saved = manifest['files']
+    observed = report_files(report)
+    missing = sorted(saved.keys() - observed.keys())
+    unexpected = sorted(observed.keys() - saved.keys())
+    changed = sorted(name for name in saved.keys() & observed.keys() if saved[name] != observed[name])
+    return {'id': job_id, 'status': 'mismatch' if missing or unexpected or changed else 'verified',
+            'manifest_sha256': actual, 'files_checked': len(observed),
+            'missing': missing, 'unexpected': unexpected, 'changed': changed}
+
+
 def run_job(queue, message, fields):
     job = queue.status(fields['id'])
     if job['state'] in ('completed', 'failed'):
@@ -237,7 +317,7 @@ def run_job(queue, message, fields):
     marker = parent / 'result.json'
     if marker.exists():
         # The filesystem publish completed before Redis acknowledged this delivery.
-        recovered = json.loads(marker.read_text(encoding='utf-8'))
+        recovered, _ = read_job_record(marker)
         if any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at')):
             raise JobError('Existing job result belongs to a different submission')
         queue.finish(message, recovered)
@@ -267,7 +347,7 @@ def run_job(queue, message, fields):
         if not summary['cases']:
             raise JobError('The capture did not produce any comparison cases')
         job.update(state='completed', report=str((report / 'summary.json').relative_to(queue.root)),
-                   cases=summary['cases'])
+                   cases=summary['cases'], report_manifest_sha256=write_report_manifest(attempt, report))
     except (ValueError, OSError, ArithmeticError) as error:
         job.update(state='failed', error=str(error) if isinstance(error, JobError) else type(error).__name__)
     job.update(finished_at=now(), artifacts=str(attempt.relative_to(queue.root)))
@@ -291,6 +371,9 @@ def main():
     submit.add_argument('--fees', help='Recorded fee JSON relative to the runtime inputs directory')
     status = commands.add_parser('status', help='Show job status and artifact paths')
     status.add_argument('job_id')
+    verify = commands.add_parser('verify', help='Verify a completed report on disk without Redis')
+    verify.add_argument('job_id')
+    verify.add_argument('--expected-sha256', help='Previously saved manifest SHA-256')
     jobs = commands.add_parser('jobs', help='Scan the job history one Redis page at a time')
     jobs.add_argument('--cursor', default=0, type=int)
     jobs.add_argument('--count', default=25, type=int, help='Redis scan size hint')
@@ -303,6 +386,15 @@ def main():
         parser.error('Redis port must be between 1 and 65535')
     if args.command == 'jobs' and (not 0 <= args.cursor < 2**64 or not 1 <= args.count <= 100):
         jobs.error('Use an unsigned 64-bit cursor and a count from 1 to 100')
+    if args.command == 'verify':
+        if args.expected_sha256 is not None and not SHA256.fullmatch(args.expected_sha256):
+            verify.error('Use a lowercase SHA-256 digest')
+        try:
+            result = audit_report(args.root, args.job_id, args.expected_sha256)
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+            parser.exit(1, f'Verification failed. {error if isinstance(error, JobError) else type(error).__name__}\n')
+        print(json.dumps(result))
+        return int(result['status'] != 'verified')
     try:
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
             queue = Queue(redis, args.namespace, args.root)

@@ -96,6 +96,12 @@ as the CLI. Its response limits fields to status, timing and report paths.
 The viewer requires an existing namespace and never binds one. Redis
 unavailability affects the Jobs route independently of the replay artifacts.
 
+Completed jobs write a versioned report manifest before publishing the
+terminal result. The manifest records SHA-256 hashes of the report files.
+The result stores the manifest hash both on disk and in Redis. Offline
+verification uses the disk result and can check a separately saved hash.
+Older jobs without a manifest remain identifiable as legacy.
+
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
 Strategies consume normalized

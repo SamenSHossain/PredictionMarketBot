@@ -17,7 +17,7 @@ except ImportError:
     Redis = None
 else:
     from apps.backend.worker import CONFIG, GROUP, MAX_CAPTURE_BYTES, JobError, Queue, digest
-    from apps.backend.worker import implementation_hash, run_job, worker_active, worker_lock
+    from apps.backend.worker import audit_report, implementation_hash, run_job, worker_active, worker_lock
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -27,11 +27,11 @@ class WorkerTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         (self.root / 'inputs').mkdir()
         self.capture = self.root / 'inputs' / 'synthetic.jsonl'
         shutil.copyfile(PROJECT / 'examples/maker-capture.jsonl', self.capture)
-        self.job = {'id': 'first', 'state': 'queued', 'capture': self.capture.name, 'attempts': 0,
+        self.job = {'id': 'first', 'schema_version': 1, 'state': 'queued', 'capture': self.capture.name, 'attempts': 0,
                     'queued_at': '2026-12-12T23:00:00Z', 'input_sha256': digest(self.capture, MAX_CAPTURE_BYTES),
                     'config_sha256': digest(CONFIG, 100000), 'implementation_sha256': implementation_hash()}
         self.queue = Mock(root=self.root)
@@ -103,6 +103,42 @@ class WorkerTests(unittest.TestCase):
         result = run_job(self.queue, '1-0', {'id': 'first'})
         self.assertEqual(result['state'], 'failed')
         self.assertIn('changed after submission', result['error'])
+
+    def test_audit_verifies_completed_files_and_detects_report_changes(self):
+        result = run_job(self.queue, '1-0', {'id': 'first'})
+        manifest_hash = result['report_manifest_sha256']
+        audit = audit_report(self.root, 'first', manifest_hash)
+        self.assertEqual(audit['status'], 'verified')
+        self.assertGreater(audit['files_checked'], result['cases'])
+        self.assertEqual(audit_report(self.root, 'first', '0' * 64)['status'], 'mismatch')
+        report = (self.root / result['report']).parent
+        (report / 'config.json').write_text('{}')
+        (report / 'summary.json').unlink()
+        (report / 'unexpected.txt').write_text('extra')
+        cache = report / 'source' / '__pycache__'
+        cache.mkdir()
+        (cache / 'ignore.pyc').write_bytes(b'cache')
+        audit = audit_report(self.root, 'first')
+        self.assertEqual(audit['status'], 'mismatch')
+        self.assertEqual(audit['changed'], ['config.json'])
+        self.assertEqual(audit['missing'], ['summary.json'])
+        self.assertEqual(audit['unexpected'], ['unexpected.txt'])
+
+    def test_legacy_results_and_manifest_substitution(self):
+        result = run_job(self.queue, '1-0', {'id': 'first'})
+        path = self.root / result['artifacts'] / 'report-manifest.json'
+        path.write_text('{}')
+        self.assertEqual(audit_report(self.root, 'first')['status'], 'mismatch')
+        result.pop('report_manifest_sha256')
+        (self.root / 'runs/first/result.json').write_text(json.dumps(result))
+        self.assertEqual(audit_report(self.root, 'first')['status'], 'legacy')
+
+    def test_verification_rejects_paths_that_escape_the_run(self):
+        result = run_job(self.queue, '1-0', {'id': 'first'})
+        report = (self.root / result['report']).parent
+        (report / 'alias.txt').symlink_to(self.capture)
+        with self.assertRaisesRegex(JobError, 'symbolic link'):
+            audit_report(self.root, 'first')
 
     def test_capture_path_cannot_escape_inputs(self):
         redis = Mock()

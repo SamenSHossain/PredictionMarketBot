@@ -223,6 +223,24 @@ To run the Redis integration test against a dedicated test instance:
 KQ_TEST_REDIS_PORT=6379 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p test_backend_runtime.py -v
 ```
 
+### Verify a saved report
+
+New completed jobs include a report manifest. Verify one with the same
+artifact root used by the worker:
+
+```bash
+PYTHONPATH=src .venv/bin/python apps/backend/worker.py verify synthetic-01
+```
+
+Verification reads the published result and report directory on disk, so
+Redis can be stopped. It checks each report file and lists missing,
+modified or unexpected files. Python bytecode caches from replays are
+ignored. Save the `report_manifest_sha256` from `status` at completion and
+pass it with `--expected-sha256` when checking a transferred report.
+Older jobs with no manifest return `legacy` and exit nonzero. A match
+establishes file integrity against the manifest. Keep the original capture
+and fee records separately when preserving a reproducible dataset.
+
 ## Future infrastructure
 
 - For live distribution with [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/),

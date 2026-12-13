@@ -1119,3 +1119,16 @@ worker control and artifact access in the local CLI and filesystem.
 
 Use a short Redis timeout and return an unavailable state if the job view
 cannot connect. The file-backed replay view stays independently usable.
+
+## ADR-053 — Verify completed report files offline
+
+Accepted 2026-12-12. Hash the published report files, including the archived
+source, as part of completing a job. Write a versioned manifest in the same
+attempt directory, and record its SHA-256 in the durable result and Redis
+status. The worker publishes success only after the manifest exists.
+
+The verifier compares the local report with its manifest without a Redis
+connection. An independently retained manifest hash lets a teammate check
+a transferred copy. Skip generated Python bytecode caches. Keep old reports
+available with an explicit legacy status when there is no manifest. This
+adds a sequential read of the report and keeps backup policy separate.
