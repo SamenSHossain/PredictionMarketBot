@@ -335,8 +335,12 @@ the same format and verification command as manual ones.
 ### Inspect the archive and plan retention
 
 The inventory reports checkpoint ages, logical bytes listed in the manifests,
-and free disk space. It reads metadata by default. Use `--verify` to read all
-listed files and check their contents.
+and free disk space. Compare each `manifest_bytes` with `manifest_limit_bytes`
+to track how much metadata the checkpoint can still hold. The 16 MiB limit
+covers job records and file hashes. A checkpoint over that limit fails before
+publication, and the worker continues processing the queue. Inventory reads
+metadata by default. Use `--verify` to read all listed files and check their
+contents.
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m apps.backend.archive "$KQ_BACKEND_CHECKPOINT_DIR"

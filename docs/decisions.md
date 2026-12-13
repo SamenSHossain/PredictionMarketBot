@@ -1216,3 +1216,13 @@ the checkout against saved implementation hashes and the default experiment
 configuration used by unfinished jobs. A job with a verified published
 result only needs acknowledgement. Keep ordinary restore available for
 archiving when the matching checkout is elsewhere.
+
+## ADR-058 — Report checkpoint manifest size and capacity
+
+Accepted 2026-12-13. Report actual manifest bytes per archived copy and the
+current reader limit in the archive inventory. Keep the archive data format
+and the 16 MiB limit. A local synthetic workload with 200 completed
+30-case reports used a 2.0 MB manifest and 95 MB of listed bytes. The full
+copy took about three seconds under the worker lock. A large queue with
+shared inputs approached the limit more slowly. Monitor completed report
+growth as well as the number of queued jobs when sizing a runtime.

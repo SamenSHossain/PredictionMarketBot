@@ -54,6 +54,8 @@ class ArchiveTests(unittest.TestCase):
         size = sum(file.stat().st_size for file in checkpoint.rglob('*') if file.is_file())
         report = inventory(self.archive)
         self.assertEqual(report['listed_bytes'], size)
+        self.assertEqual(report['manifest_limit_bytes'], 16 * 1024 * 1024)
+        self.assertEqual(report['checkpoints'][0]['manifest_bytes'], (checkpoint / 'checkpoint.json').stat().st_size)
         self.assertEqual(report['checkpoints'][0]['state'], 'present')
         (checkpoint / 'inputs' / 'first.jsonl').write_text('modified')
         self.assertEqual(inventory(self.archive)['checkpoints'][0]['state'], 'present')

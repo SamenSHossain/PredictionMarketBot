@@ -9,24 +9,21 @@ import re
 import shutil
 import stat
 
-from .checkpoint import MANIFEST, inside, read_checkpoint, relative, verify_files
+from .checkpoint import MANIFEST, MAX_MANIFEST_BYTES, inside, read_checkpoint, relative, verify_files
 from .worker import IDENTIFIER, JOB_INPUTS, JobError
 
 SCHEDULED_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}-\d{8}T\d{6}Z-[0-9a-f]{8}')
 CHECKPOINT_ERRORS = (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError)
 
 
-def listed_size(root, files):
-    size = 0
-    for name in (MANIFEST, *files):
-        try:
-            metadata = inside(root, relative(name)).stat(follow_symlinks=False)
-        except FileNotFoundError:
-            raise JobError(f'Missing listed file {name}') from None
-        if not stat.S_ISREG(metadata.st_mode):
-            raise JobError('Expected a regular file in the checkpoint')
-        size += metadata.st_size
-    return size
+def listed_file_size(root, name):
+    try:
+        metadata = inside(root, relative(name)).stat(follow_symlinks=False)
+    except FileNotFoundError:
+        raise JobError(f'Missing listed file {name}') from None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise JobError('Expected a regular file in the checkpoint')
+    return metadata.st_size
 
 
 def unlisted_entries(root, names):
@@ -51,7 +48,8 @@ def read_entry(directory, *, verify):
     created = datetime.fromisoformat(manifest['created_at'])
     if created.tzinfo is None:
         raise JobError('Checkpoint creation time must be timezone aware')
-    size = listed_size(root, manifest['files'])
+    manifest_bytes = listed_file_size(root, MANIFEST)
+    size = manifest_bytes + sum(listed_file_size(root, name) for name in manifest['files'])
     if verify:
         verify_files(manifest, root)
     view = {
@@ -63,6 +61,7 @@ def read_entry(directory, *, verify):
         'deliveries': len(manifest['deliveries']),
         'omitted_inputs': len(manifest['omitted_inputs']),
         'listed_bytes': size,
+        'manifest_bytes': manifest_bytes,
         'manifest_sha256': checksum,
     }
     if verify:
@@ -138,6 +137,7 @@ def inventory(archive, *, verify=False, keep_last=None):
     entries.sort(key=lambda entry: (entry[0], entry[1]['name']), reverse=True)
     result = {'verified_contents': verify, 'checkpoints': [view for _, view, _ in entries],
               'invalid': invalid, 'ignored_entries': ignored, 'archive_free_bytes': shutil.disk_usage(archive).free,
+              'manifest_limit_bytes': MAX_MANIFEST_BYTES,
               'listed_bytes': sum(view['listed_bytes'] for _, view, _ in entries)}
     if keep_last is not None:
         candidates = retention_plan(entries, keep_last)
