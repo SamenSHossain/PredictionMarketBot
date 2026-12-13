@@ -911,3 +911,28 @@ the reviewer's example (100 contracts filled at 0.51 by ten prints), at $0.0001 
 confirmatory cell overstates the result by 0.0006 cents per entry contract; at the cent
 the overstatement is 0.06 cents. The cent stress therefore understates the fee and is not
 a conservative bound.
+
+### Amendment, 2026-12-13, places frozen
+
+Both planned book sessions are read, finished and counted under the rule. Session 1 ran
+2026-12-12 20:19:29–20:35:05 UTC (10 reads, 3,882 rows, 391 markets chosen, 0 failures,
+no statuses recorded: it ran before `books` recorded them). Session 2 ran 2026-12-13
+00:02:30–00:19:38 UTC (10 reads, 3,718 rows, 376 markets chosen, 0 failures, all 376
+with a recorded status, all "active"). They fall on different UTC days at least three
+hours apart, so the rule counts both. `rows_unreadable` is 0 and
+`rows_of_unfinished_sessions` is 0: no session appended rows without a finished record,
+and no row failed to parse.
+
+Of the 145 drawn series, a book with a chosen market came from 91 in session 1 and 89 in
+session 2. 76 had enough books between 10 and 90 cents (`>= LEAST_BOOK_ROWS` rows from
+`>= LEAST_BOOK_MARKETS` markets, in both counted sessions) to place a new one-cent exit
+by queue position: 34 of the 57 series-stratum series, 26 of the 34 pooled-stratum
+series, 16 of the 54 context-stratum series. Places by rule, over all 145: touch 45,
+10 contracts ahead 2, 30 ahead 0, 100 ahead 6, 300 ahead 4, 1,000 ahead 19, through 69
+(the 69 without enough books, placed through the book with no resting size ahead
+counted). `places.json`'s SHA-256 is
+`dfecb7adaac94926367f626b1f23ebe1ca952e89ecd13fd64f0bfcc9bdf976f0`, recorded here before
+any tape is replayed, as the rule requires. `data/` stays untracked; this entry is the
+record of what was frozen.
+
+Fetch is not complete and the report has not been run. Nothing here reads the replay.
