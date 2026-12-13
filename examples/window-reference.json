@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "ticker": "TEST",
+  "source": "Synthetic index demonstration",
+  "rule_source": "Synthetic hourly point-fixing contract; not an actual market rule",
+  "sigma": "0.0001",
+  "sigma_as_of": "2026-12-08T11:59:00+00:00",
+  "start_times": ["2026-12-08T12:00:00+00:00"],
+  "end_times": ["2026-12-08T13:00:00+00:00"],
+  "observations": [
+    {"observed_at": "2026-12-08T12:00:00+00:00", "available_at": "2026-12-08T12:00:00+00:00", "price": "100"},
+    {"observed_at": "2026-12-08T12:00:01+00:00", "available_at": "2026-12-08T12:00:01+00:00", "price": "100.01"},
+    {"observed_at": "2026-12-08T12:00:05+00:00", "available_at": "2026-12-08T12:00:05+00:00", "price": "100.05"},
+    {"observed_at": "2026-12-08T12:00:15+00:00", "available_at": "2026-12-08T12:00:15+00:00", "price": "99.99"}
+  ]
+}

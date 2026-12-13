@@ -1,0 +1,83 @@
+"""Dashboard projection tests using synthetic replay and settlement artifacts."""
+
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from apps.research.server import load_runs
+
+
+class DashboardArtifactsTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.config = self.root / 'dashboard.json'
+        self.event = 'KXTESTGAME-TEAM1TEAM2'
+        self.tickers = [self.event + suffix for suffix in ('-TEAM1', '-TEAM2')]
+        self.entry = {'label': 'Synthetic game', 'summary': 'summary.json', 'score': 'score.json'}
+        self.write('dashboard.json', {'runs': [self.entry]})
+        self.summary = {
+            'plan': {'event': self.event, 'started_at': '2026-12-12T23:00:00+00:00', 'private': 'omit me'},
+            'implementation_sha256': 'a' * 64, 'complete': False, 'rounds': 3,
+            'capture_quality': dict.fromkeys(self.tickers, {'complete': False, 'attempted': 3, 'failed': 1, 'missing': 1}),
+            'prints_after_initial_round': 40, 'late_excluded': 0,
+            'cases': [{
+                'stress': 'base', 'mode': 'join', 'contracts': '2', 'fees': '0.02', 'absolute_contract_seconds': '2',
+                'peak_exposure': '1', 'end_exposure': '0', 'worst_winner_pnl': '-0.06',
+                'marked_contracts': '0', 'mean_markout_per_contract': None, 'counts': {'valid': 2},
+            }],
+        }
+        digest = self.write('summary.json', self.summary)
+        self.score = {
+            'summary_sha256': digest, 'event': self.event, 'complete': False, 'winner': self.tickers[0],
+            'outcome_sha256': 'b' * 64,
+            'cases': [{
+                'stress': 'base', 'mode': 'join', 'contracts': '2', 'fees': '0.02', 'settled_pnl': '-0.06',
+                'net_cents_per_contract': '-3', 'break_even_credit_cents_per_contract': '3',
+            }],
+        }
+
+    def write(self, name, data):
+        raw = json.dumps({'schema_version': 1, **data}).encode()
+        (self.root / name).write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    def test_partial_results_remain_flagged_after_settlement(self):
+        self.write('score.json', self.score)
+        run, = load_runs(self.config)
+        self.assertEqual(run['state'], 'partial')
+        self.assertEqual(run['settlement'], 'verified')
+        self.assertEqual(run['usable_pairs'], 2)
+        self.assertEqual(run['cases'][0]['break_even_credit_cents_per_contract'], '3')
+        self.assertNotIn('omit me', json.dumps(run))
+
+    def test_pending_score_can_arrive_then_become_stale(self):
+        self.assertEqual(load_runs(self.config)[0]['settlement'], 'pending')
+        self.write('score.json', self.score)
+        self.assertEqual(load_runs(self.config)[0]['settlement'], 'verified')
+        self.write('summary.json', {**self.summary, 'prints_after_initial_round': 41})
+        run = load_runs(self.config)[0]
+        self.assertEqual(run['settlement'], 'mismatch')
+        self.assertNotIn('settled_pnl', run['cases'][0])
+
+    def test_pending_and_corrupt_replays_are_isolated(self):
+        self.write('dashboard.json', {'runs': [
+            self.entry, {'label': 'Later', 'summary': 'later.json'}, {'label': 'Broken', 'summary': 'broken.json'},
+        ]})
+        self.write('broken.json', {**self.summary, 'cases': [{**self.summary['cases'][0], 'counts': []}]})
+        self.assertEqual([r['state'] for r in load_runs(self.config)], ['partial', 'pending', 'unavailable'])
+
+    def test_paths_stay_inside_configuration_directory(self):
+        (self.root / 'alias.json').symlink_to('/nonexistent/outside.json')
+        for path in ('../outside.json', '/outside.json', 'alias.json'):
+            self.write('dashboard.json', {'runs': [{**self.entry, 'summary': path}]})
+            with self.subTest(path=path):
+                self.assertEqual(load_runs(self.config)[0]['state'], 'unavailable')
+
+    def test_matching_hash_cannot_supply_wrong_case(self):
+        self.score['cases'][0]['contracts'] = '4'
+        self.write('score.json', self.score)
+        self.assertEqual(load_runs(self.config)[0]['settlement'], 'mismatch')

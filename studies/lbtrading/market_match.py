@@ -98,7 +98,9 @@ class MarketMatcher:
         self.reference = _validated_reference(reference if reference is not None else load_reference())
         self._reasons: dict[tuple[str, str], str] = {}
         self._parsed: dict[tuple[str, str], _Parsed] = {}
-        self._aliases: dict[tuple[str, str], tuple[str, str]] = {}
+        self._aliases: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        self._duplicates: set[tuple[str, str]] = set()
+        token_owners: dict[str, set[str]] = {}
         by_key: dict[tuple[str, GameKey], list[_Parsed]] = {}
 
         for event in kalshi_events:
@@ -108,12 +110,21 @@ class MarketMatcher:
                     self._record(KALSHI, ticker, _parse_kalshi(event, market, self.reference), by_key)
         for market in polymarket_markets:
             condition = market.get("conditionId")
-            if not isinstance(condition, str):
+            if not isinstance(condition, str) or not condition.strip():
                 continue
-            for alias in (market.get("slug"), str(market.get("id")) if market.get("id") is not None else None):
-                if isinstance(alias, str):
-                    self._aliases[(POLYMARKET, alias)] = (POLYMARKET, condition)
-            self._record(POLYMARKET, condition, _parse_polymarket(market, self.reference), by_key)
+            for alias in (condition, market.get("slug"), market.get("id")):
+                if type(alias) in (str, int) and str(alias).strip():
+                    self._aliases.setdefault((POLYMARKET, str(alias)), set()).add((POLYMARKET, condition))
+            parsed = _parse_polymarket(market, self.reference)
+            self._record(POLYMARKET, condition, parsed, by_key)
+            if isinstance(parsed, list):
+                for outcome in parsed:
+                    if outcome.token_id is not None:
+                        token_owners.setdefault(outcome.token_id, set()).add(condition)
+        self._duplicates.update(key for key, owners in self._aliases.items() if len(owners) > 1)
+        for owners in token_owners.values():
+            if len(owners) > 1:
+                self._duplicates.update((POLYMARKET, condition) for condition in owners)
         self._by_key = by_key
 
     def match(self, venue: str, market_id: str) -> Match | bool:
@@ -134,7 +145,14 @@ class MarketMatcher:
     def _resolve(self, venue: str, market_id: str) -> tuple[Match | bool, str]:
         if venue not in (KALSHI, POLYMARKET) or not isinstance(market_id, str):
             return False, "unknown venue or market id type"
-        source = self._aliases.get((venue, market_id), (venue, market_id))
+        source = (venue, market_id)
+        aliases = self._aliases.get(source)
+        if aliases:
+            if len(aliases) != 1:
+                return False, "ambiguous market alias"
+            source = next(iter(aliases))
+        if source in self._duplicates:
+            return False, "ambiguous market or token id"
         parsed = self._parsed.get(source)
         if parsed is None:
             return False, self._reasons.get(source, "market id not in the supplied snapshot")
@@ -146,6 +164,9 @@ class MarketMatcher:
         if len(candidates) != 1:
             return False, f"{len(candidates)} {other} markets share this key"
         target = candidates[0]
+        identity = (other, target.market_id)
+        if identity in self._duplicates:
+            return False, "ambiguous counterpart market or token id"
         if target.family != parsed.family:
             return False, "counterpart belongs to a different audited family"
         differences = tuple(self.reference["families"][parsed.family]["known_differences"])
@@ -153,6 +174,9 @@ class MarketMatcher:
                      differences), "matched"
 
     def _record(self, venue: str, market_id: str, outcome: "_Parsed | list[_Parsed] | str", by_key: dict) -> None:
+        identity = (venue, market_id)
+        if identity in self._parsed or identity in self._reasons:
+            self._duplicates.add(identity)
         if isinstance(outcome, str):
             self._reasons[(venue, market_id)] = outcome
             return
@@ -308,7 +332,10 @@ def _parse_polymarket(market: Mapping, reference: Mapping) -> list[_Parsed] | st
     stated = _LONG_WHEN.search(str(market.get("description", "")))
     if not stated:
         return "Polymarket rule text has no scheduled time"
-    scheduled = date(int(stated.group(3)), _LONG_MONTHS[stated.group(1)], int(stated.group(2)))
+    try:
+        scheduled = date(int(stated.group(3)), _LONG_MONTHS[stated.group(1)], int(stated.group(2)))
+    except ValueError:
+        return "Polymarket rule text date is invalid"
     start = _polymarket_time(market.get("gameStartTime"))
     if start is None or start.astimezone(_EASTERN).date() != scheduled:
         return "Polymarket start time has moved off the originally scheduled date"
@@ -320,8 +347,11 @@ def _parse_polymarket(market: Mapping, reference: Mapping) -> list[_Parsed] | st
             for i in range(2)]
 
 
-def _short_date(found: re.Match) -> date:
-    return date(int(found.group(3)), _MONTHS[found.group(1).upper()], int(found.group(2)))
+def _short_date(found: re.Match) -> date | None:
+    try:
+        return date(int(found.group(3)), _MONTHS[found.group(1).upper()], int(found.group(2)))
+    except ValueError:
+        return None
 
 
 def _polymarket_time(value: object) -> datetime | None:

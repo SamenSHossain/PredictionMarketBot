@@ -4,6 +4,7 @@ Last updated: 2026-12-12. Working implementation, not a production trading syste
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
+See [project status](status.md) for the current handoff.
 
 ## Module boundaries
 
@@ -30,6 +31,7 @@ examples to stay aligned with future code changes.
 | `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees; the pure exit-floor rule |
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
+| `apps/research/` | Loopback HTTP API and browser dashboard for explicitly configured replay summaries and matching settlement scores |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
@@ -64,6 +66,12 @@ not pool datasets or claim statistical independence. JSON/CSV summaries accompan
 the complete per-window reports.
 Evaluation follows replay -> point-in-time forecasts -> entry rule -> next-observation
 fill checks -> cash and settlement-scenario report. It is also entirely offline.
+
+The research dashboard reads a small manifest and projects version 1 paired replay
+summaries into a read-only API. Optional settlement scores must match the exact
+summary hash, event and case totals. It preserves capture status and refreshes
+from disk on each API request. The HTTP listener and its PM2 definition use a
+separate process from collection and execution. See [dashboard setup](development.md#paired-replay-dashboard).
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
@@ -101,11 +109,11 @@ PYTHONPATH=src python3 -m kalshiquant.cli evaluate examples/threshold-recording.
 ```
 
 The first four commands use `.env` from the current working directory; existing
-environment variables win. Defaults select demo. See the [README](../README.md)
+environment variables win. Defaults select demo. See the [development guide](development.md#public-market-listings)
 for explicit real-market public-data endpoint overrides. Research commands do not
 use API keys. Authenticated demo commands require separate demo credentials.
-See [research workflow](research-workflow.md) for forecast schemas, fee assumptions,
-simulation rules, and an executable synthetic example.
+See [threshold paper entry](forecasts.md#threshold-paper-entry) for the forecast
+schema, fee assumptions, simulation rules and a synthetic example.
 
 Recorder limits: 1–10,000 attempts; a finite pause of 1–3,600 seconds between
 attempts. Default: 10 attempts and a 5-second pause. The pause starts after each
@@ -204,7 +212,8 @@ into open buys and refuses a floor.
 Ten-second markouts require a valid read within five further seconds and no intervening
 recorded gap. Missed, gap-affected and still-pending checks stay null and are counted
 separately, preventing stale observations from looking like timely measurements.
-See [maker research](maker-research.md) for exact defaults and known fill-model biases.
+See [maker fill assumptions](experiments.md#how-the-maker-simulator-fills-orders)
+for defaults and known biases.
 
 REST polling misses changes between samples. Recorded quotes do not establish
 queue priority, executable volume, fills, trade direction, or realized returns.
@@ -248,24 +257,43 @@ stored in these docs; the private report is referenced in [demo-execution.md](de
 
 `studies/lbtrading/` holds research that is deliberately not part of the package
 (ADR-033). Nothing under `src/kalshiquant` imports it, it is not installed, and it
-cannot place orders. Each file runs on the standard library alone, except the two of
-experiment 5 (ADR-035), which import the package to write and read its captures.
+cannot place orders. Each file runs on the standard library alone. The capture and
+comparison scripts of experiment 5 (ADR-035), the reference-forecast bridge,
+evaluator, volatility study and paired game scripts also import the local package
+for research formats.
 
 | File | Purpose |
 | --- | --- |
 | `window_binary.py` | Fair YES for "price at the end of a window is at least the price at its start", with point or averaged fixings |
-| `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that answers false unless every structural and rule-text check passes |
+| `window_volatility.py` | Estimates fractional volatility from seven UTC days of public BTC settlement averages. Stores raw markets, request, estimate or failure, verifies offline and prepares later reference files (ADR-041) |
+| `window_basis.py` | Pairs verified BTC windows by time for a settlement disagreement study only. Checks rule hashes, retains exclusions, isolates earlier wording (ADR-042) |
+| `window_forecasts.py` | Converts index observations available at each recorded decision into forecast files for the offline maker, requiring exact due fixings and fresh reference prices |
+| `window_evaluate.py` | Scores one forecast per labelled market at a fixed horizon, compares paired makers with matching lifetimes, retains failed windows, and archives study/package source |
+| `market_match.py`, `match_reference.json` | Exact Kalshi/Polymarket game-winner matching that rejects ambiguous aliases, repeated market IDs, shared outcome tokens and failed structural or rule checks |
+| `event_capture.py` | Validates one game against the matcher reference and records public event metadata, fee records and both books in one round-robin collection |
+| `event_replay.py` | Replays the common time intervals with separate queues and joint funding and exposure limits. Saves seven policies under four stresses with source, orders, fills, markouts and both winner scenarios |
+| `event_score.py` | Reconciles frozen ledgers against a separate finalized event response and calculates net return and break-even credit per filled contract |
 | `complement_quotes.py` | Event-level YES offers compared with per-market quotes under YES-biased taker flow (synthetic arrivals) |
+| `quote_routes.py` | Synthetic comparison of shared inventory, keeping bids and taker rerouting with a common edge floor and flat cost stresses (ADR-044) |
 | `taker_flow.py` | Time-stratified sample of Kalshi's public tape: taker direction by book structure, pair margins, result to settlement |
 | `window_tape.py` | On the same sample, how often averaged and point-fixed 15-minute contracts are still undecided late in the window, against the window model |
 | `round_trips.py` | Micro round trips, a resting exit a set distance from each maker fill (ADR-034): fee and completion arithmetic, the exit as a rule, a replay on complete public tapes of 15-minute markets under queue assumptions with an optional maker fee, how far past each exit the market first traded, and a sample of resting size at the best prices |
 | `all_markets.py` | The same replay, with each market's maker fee, on a frozen sample of every other Kalshi series that settled markets in a week (ADR-036, rule in `all_markets_rule.json`): lists the period's settled markets in chunks that can be retried, draws markets by volume from strata of series and category pools with anchored close hours as clusters, saves their complete tapes, the fee history and drawn events' fee overrides, reads book sessions that freeze each series' place in the queue, checks the reading on results with no edge, and reads each stratum's confirmatory cell on joint draws of anchored hours |
-| `stats_gauge.py` | Recomputes LB Trading's published per-venue figures from its public files |
+| `stats_gauge.py` | Recomputes daily metrics and separates lifetime rebates, bonuses and incentives per reported contract. Repeat `--venue` to select venues (ADR-040) |
 | `window_capture.py` | Records consecutive windows of the 15-minute crypto series with the package's `collect_markets`, paced by the venue's rate headers, and reads each market's result (ADR-035) |
 | `exit_compare.py` | Runs `backtest_maker` on those captures with and without the exit floor under both queue models, sets the results against settlement, and saves the same markets' complete tapes for `round_trips.py report` (ADR-035) |
 
+The [paired game workflow](event-replay.md) uses the existing capture schema.
+Its study-specific JSON files are local to a recording or replay directory.
+Each book keeps its own trade window. Both must be usable to quote. An
+incomplete collection requires explicit diagnostic mode and retains a failing
+exit status through scoring. The outcome file is read only after simulation
+by a separate command. See ADR-046 through ADR-048.
+
 ```bash
 python3 studies/lbtrading/stats_gauge.py data/lbtrading/stats --fetch --monthly
+python3 studies/lbtrading/quote_routes.py > data/quote-routes.json
+PYTHONPATH=src python3 studies/lbtrading/window_volatility.py verify data/btc-volatility-20261212-observed
 python3 studies/lbtrading/taker_flow.py fetch data/lbtrading/tape --hours 168
 python3 studies/lbtrading/taker_flow.py report data/lbtrading/tape
 python3 studies/lbtrading/window_tape.py fetch data/lbtrading/tape
@@ -294,6 +322,14 @@ python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
+See [window forecasts](forecasts.md#reference-index-window-forecasts) for volatility
+collection, explicit gap handling, forecast generation and archived evaluation. The evaluator checks
+the model backtest's forecast hash against the generated scoring input.
+The [settlement comparison](results/cross-venue-windows.md) uses the verified Kalshi
+week plus a separate plan, raw Gamma responses and receipts. The optional
+[PM2 job](development.md#offline-btc-report-under-pm2) runs the offline report in a single Python process.
+PM2 also supervises the separate dashboard. Redis and EC2 are deferred (ADR-043,
+ADR-049).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets
@@ -368,7 +404,7 @@ report: drawn as the same kind of stratum, read with a lower quantile above zero
 same `places.json`, and Holm over all of the period's leads at 0.025, a lead not read
 there entering with p = 1.
 Results, verification status and limits are in
-[the 2026-12-10 research note](research-2026-12-10.md).
+[the 2026-12-10 research note](results/research-2026-12-10.md).
 
 ## Next implementation boundaries
 

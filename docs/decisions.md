@@ -252,7 +252,7 @@ Validation update 2026-12-09: two 120-frame public captures completed with no re
 errors, producing 1,093 trades on one market and none on the other. Sixty configured
 comparisons and sixty retrospective zero-maker-fee comparisons found insufficient
 evidence; the tighter candidate lost in the later active-market period. Exact
-settings/results are in [the research note](research-2026-12-09.md). Capture hashes
+settings/results are in [the research note](results/research-2026-12-09.md). Capture hashes
 now cover bytes actually consumed and comparisons reject input mutation. The
 experiment gross paper cap was raised from ten to 100 after this run so thirty
 whole-contract fills are reachable; the original run's cap remains in its plan.
@@ -290,7 +290,7 @@ collection/research workflow; further pricing hypotheses should use a separate P
 Validation update 2026-12-09: the bounded live follow-up completed thirty frames on
 each of two markets, recording 551 trades with no request errors or late exclusions.
 All sixty comparisons completed; none met the evidence screen. The local suite passes
-136 tests. See [the research note](research-2026-12-09.md) for the local artifact path.
+136 tests. See [the research note](results/research-2026-12-09.md) for the local artifact path.
 
 ## ADR-023 — Compare queue assumptions and bound markout timing
 
@@ -421,7 +421,7 @@ for exact matching, not a second venue adapter. Costs: a small public GET helper
 duplicated, the pinned team and rule-text reference must be re-audited whenever either
 venue rewords its rules, and study results are not covered by experiment archives.
 Move a model into the package only together with an experiment that uses it through
-the existing forecast or quote interfaces. See [the research note](research-2026-12-10.md).
+the existing forecast or quote interfaces. See [the research note](results/research-2026-12-10.md).
 
 ## ADR-034 — Measure reported round-trip exits before adopting them
 
@@ -474,12 +474,12 @@ under the git-ignored `data/lbtrading/trips/` (the other series under `trips_oth
 result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and limits: a
 tape has prints only, with no books and no cancellations; replayed entries are fills
 that went to other traders; the sample is one week; and the description of the mechanism
-has no published source. See section 6 of [the research note](research-2026-12-10.md).
+has no published source. See section 6 of [the research note](results/research-2026-12-10.md).
 
 ## ADR-035 — Offer a per-fill exit floor in the offline maker only
 
 Accepted 2026-12-11; amended 2026-12-12 (below). Experiment 5 of
-[the research note](research-2026-12-10.md) runs rule 3 of F, the threshold as a floor
+[the research note](results/research-2026-12-10.md) runs rule 3 of F, the threshold as a floor
 under the exit, through the package's own maker on recorded books, as ADR-034
 required. `QuotePolicy` gains `exit_floor` (θ; zero, the default, turns it off) and
 `exit_release` (one, the default, never releases); `backtest-maker` takes
@@ -862,4 +862,214 @@ reuse ten captures from one UTC day. All fail the evidence screen. Midpoint wors
 the current-default mean under each stress. It improves the tighter policy under
 normal timing but reverses under slow execution. Retain the microprice default.
 The next pricing change needs new events/days recorded after its hypothesis and
-settings are fixed. See [the result and reproduction command](research-2026-12-12.md).
+settings are fixed. See [the result and reproduction command](results/research-2026-12-12.md).
+
+## ADR-038 — Connect the window model through causal forecast files
+
+Accepted 2026-12-12. Reuse the study's `WindowContract` math in a standalone forecast
+exporter. Match one capture's ticker and closing time to explicit fixing schedules,
+require the exact already-due fixing observations and a fresh index tick available
+at every successful book observation, and require volatility to have been declared
+by that decision. Missing inputs fail export. Never fill missing fixings from later
+prices. Keep the model outside the installed package and use its existing forecast
+interface for offline replay. Record exact input and study-source hashes.
+
+Reference prices and independently estimated volatility can supply information
+beyond the contract's own book. Their real predictive value remains unmeasured.
+The current recordings lack aligned resolution-index observations. Source freshness,
+forecast lifetime and placement latency need separate assumptions. Tests cover
+future-data independence, delayed observations, point and averaged fixings, failure
+before export, exclusive output creation and a fill through the existing backtester.
+See [the schema, example and data requirements](forecasts.md#reference-index-window-forecasts).
+
+## ADR-039 — Evaluate reference forecasts at a fixed horizon and match execution timing
+
+Accepted 2026-12-12. Add an offline window evaluator using the existing forecast
+bridge and maker backtester. Score at most one forecast per unique market, selected
+by a declared time-to-close horizon before reading its book quality or result. Pair
+the model's Brier score and calibration bins with raw midpoint probabilities. Retain
+unlabelled markets, missing horizons and invalid inputs explicitly. Keep settlement
+labels separate from model inputs and require their availability after final fixing.
+
+Give model and book maker comparisons equal quote lifetimes and latency assumptions.
+Report both settlement and hypothetical book-exit P&L with each window's own bankroll.
+Freeze the manifest and settings, copy reference inputs, check capture hashes across
+passes, and archive package plus study sources. Failed windows preserve artifacts and
+return a nonzero CLI status while other windows continue. Counts of closing times
+and UTC days expose repeated/correlated samples; summaries remain descriptive.
+
+The runnable synthetic example is also exercised in CI. Real calibration and returns
+await aligned, honestly timestamped index data and settlement evidence. Current
+Kalshi documentation provides an authenticated CF Benchmarks data path requiring
+account entitlement; prospective collection or as-published history is needed to
+address receipt timing and revisions. See [evaluation and data access](forecasts.md#reference-index-window-forecasts).
+
+## ADR-040 — Separate published rebate coverage from total program income
+
+Accepted 2026-12-12. Use each venue's lifetime JSON for both the income split and
+volume denominator. Leave missing components unknown. Show the gap to daily profit
+because the CSV totals can differ and daily residual income cannot identify rebates.
+Keep rebates out of simulated fills until venue, tier and eligibility are evidenced.
+See [the comparison](results/research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses).
+
+## ADR-041 — Estimate prior BTC volatility from published fixing pairs
+
+Accepted 2026-12-12. Use a bounded public listing for the preceding seven UTC
+days of KXBTC15M openings. Require consistent finalized settlements, compare
+adjacent fixings, and scale mean squared fractional moves by the discrete
+variance time of two sixty-sample averages. Default to complete weeks. After
+the [first observation](results/research-2026-12-12.md#bitcoin-volatility-from-settled-windows),
+add explicit exploratory gap handling and corroborate numeric targets against
+both the strike and preceding settlement. Report missing closes. No return spans
+a gap. Short samples and changing volatility limit the estimate.
+
+Preserve the raw response, receipt and computation times. Verify the estimate
+before preparing an ordinary later reference and keep the preparation hash
+with the upstream history. Existing version-1 references remain valid. Freeze
+bounded evaluator reference inputs before validation and compare the generated
+forecast hash with the backtest's loaded bytes. Revisit the volatility estimator
+once timestamped index history and held-out calibration results are available.
+
+## ADR-042 — Measure settlement disagreement before considering cross-venue hedges
+
+Accepted 2026-12-12. For challenges 1 and 2 compare all 672 UTC quarter hours
+opening December 5–11. The Kalshi side was examined in ADR-041. Before retrieving
+Polymarket results for that week, fix the primary measure as the fraction of
+validated pairs with opposite outcomes, counting each window once. Show both
+directions, days by UTC open, and absolute Kalshi moves of up to 1, (1,5],
+(5,10] and over 10 basis points. Also record absolute differences between fractional
+moves, missing evidence and the possible range if all unpaired Kalshi observations
+agreed or disagreed. Two Polymarket schema probes used the following day.
+Never insert these pairs into the equivalence matcher. Separate indices can
+disagree, close windows can be correlated, and this retrospective comparison
+has no trading prices. Revisit with other weeks and point-in-time prices.
+
+Follow-up fixed after seeing 4 disagreements in 664 pairs, all within 1 basis
+point, and before reading either venue for November 28–December 4. Repeat on
+the immediately preceding UTC week with the same checks and bins. Use the same
+explicit missing-window policy. Report whether disagreements also occur beyond
+1 basis point. The cutoff uses final prices and cannot be a live trading signal.
+
+Result, 2026-12-12. The earlier week had only 29 pairs under the original
+wording. Preserve this failed coverage check. After inspecting the earlier
+outcomes add a separate diagnostic for a second pinned text and legacy
+resolution field. Keep it outside primary counts. See [results](results/cross-venue-windows.md).
+
+## ADR-043 — Target Python workers with optional PM2 supervision
+
+Accepted 2026-12-12. Exercise a bounded offline Python job under PM2 in fork
+mode with one instance and no automatic restart. Preserve direct Python commands.
+Redis Streams become useful when multiple independent consumers share a live
+feed. Defer that operational dependency and EC2 deployment until timing,
+recovery and storage needs are measured. See [offline replay under PM2](development.md#offline-btc-report-under-pm2).
+
+## ADR-044 — Separate event inventory from removing bids
+
+Accepted 2026-12-12 before the comparison. For challenge 3 add a four-quote
+control using event inventory. Compare independent four-quote books, event
+inventory with both routes, and event offers alone with zero, half and full
+rerouting. All use the same 0.25-cent minimum edge, one-cent half spread,
+0.0005 skew, 50% fair probability, 3,000 synthetic arrivals, elasticity 60,
+no position cap, seeds 0–11 and identical random draws. YES buyer shares are
+50%, 72.8% (the earlier two-market tape share of prints) and 90%. Report
+fill counts, modeled edge, worst settlement and peak imbalance, with flat
+per-fill cost sensitivities of 0, 0.5 and 1 cent. These illustrate mechanisms.
+Actual rerouting, queues, adverse selection and venue costs remain unknown.
+
+Result, 2026-12-12. Event inventory with bids and offers increased fills at
+72.8% YES demand. A flat cost of half a cent reversed the ranking by modeled
+expected settlement value. Retain both routes for the next recorded-book
+comparison and leave the demo unchanged. See [the follow-up](results/research-2026-12-12.md#challenge-3-follow-up-on-inventory-and-routing).
+
+## ADR-045 — Reject ambiguous identifiers in both matching directions
+
+Accepted 2026-12-12. Challenge 2's original slug and numeric-ID aliases could
+overwrite one another in input order. A condition ID could also name two
+different games without either canonical game key having two candidates.
+Track all owners of each alias. Reject ambiguous lookups, repeated primary
+IDs and tokens shared across parsed conditions, including on the return path.
+An ambiguous numeric alias alone leaves distinct canonical conditions usable.
+Impossible calendar dates in audited slots reject that market locally.
+Synthetic tests cover both directions and reversed input order. Live game
+coverage has not been remeasured after these changes.
+
+## ADR-046 — Replay complementary game books at shared decision times
+
+Accepted 2026-12-12 before paired collection. Among the audited NBA, NHL and NFL
+families on one public page of 1,000 prints, select KXNHLGAME-26DEC12PITTB
+(59 PIT and 53 TB prints). Its public rules and two-market structure were
+checked before this plan. Record 90 rounds two seconds apart with public fee
+metadata. Freeze two-second orders at the later recorded frame time. Rebuild
+queues each round, use no prints past the next common cutoff and skip gaps.
+Use one-contract bids with $100, a gross cap of 80 contracts and at most four
+contracts of net event exposure, including all simultaneous same-direction fills.
+
+Compare best-price joining, separate book inventory, shared inventory on both
+routes, shared offers only, and the shorter queue at the best shared quote
+per economic outcome. Use the mean of the complementary midpoints, 0.5-cent
+half spread, 0.25-cent skew per unit, minimum 0.25-cent edge after estimated
+maker fee, whole cents and no crossing. Compare strict queues with 250 ms
+latency, price-level queues, one-second latency with double queue, and a fee
+stress adding 0.0175 to the effective maker rate. Report exposure, fees, fills
+and both ordinary winner payouts. No assumptions about cancellation settlement.
+This is one activity-selected pilot, with no automatic parameter changes.
+
+Amendment before running any simulated fills. The first collection reached 84
+successful rounds on both books, then three public read failures on each.
+The strict reader refused the incomplete collection. Preserve it and permit
+an explicitly requested diagnostic replay on the common recorded rounds,
+including errors and reporting missing rounds. No mark is carried through a
+missing final book. Attempt a separate 90-round collection under the same
+settings. Keep the two reports separate. Add a 10–15 second after-fee midpoint
+markout diagnostic to inspect movement after fills.
+
+## ADR-047 — Test a pause on additional event exposure
+
+Accepted 2026-12-12 after the first partial replay, while recording the repeat
+and before inspecting its books or replaying it. Independent and shared skew
+each filled 54 contracts and finished four contracts net short Pittsburgh
+in the base case. First comparison only. Test two exploratory controls at
+two contracts of event exposure, half the existing cap. At a decision with
+absolute exposure at or above two, stop new risk until flat. Share a single
+reducing quantity across both books. Keep normal shared quotes in one version,
+join the best passive price when reducing in the other. Both resume the original
+shared policy when flat. Reserve and charge fees as before. A burst can reach
+the original four-contract cap before the next decision. Compare absolute
+exposure integrated over time, peak and final risk, fills and both ordinary
+settlement values under every stress. Lower activity alone is no evidence
+of an edge. No demo change.
+
+Result on 2026-12-12. The pause reduced absolute contract-seconds in all
+eight comparisons against shared skew, but the base reduction fell from
+about 65% in the partial recording to 5% in the complete one. Joining
+throughout did better per contract on the repeat. Keep both controls
+exploratory. Revisit with independent games and explicit late-game coverage.
+
+## ADR-048 — Score finalized games separately from quote replay
+
+Accepted 2026-12-12 after examining both replays and retrieving the public
+Pittsburgh result. Keep the finalized event outside every quote decision.
+A separate offline scorer requires a matching audited game, one final winner
+and the corresponding $1 and $0 payouts. Reject fills at or after the
+earlier close and reconcile cash, fees, exposure and both payouts from
+the ledger. Retain the collection quality flags. Report the hypothetical
+uniform credit per filled contract needed to cover any loss. Attribute
+no incentive income. Exceptional settlements require their own payout model.
+
+All 56 cases lost after fees on this one game. Both base recordings showed
+losses before fees in every mode. No strategy promotion. See the
+[paired study](event-replay.md) for timing discrepancies and results.
+
+## ADR-049 — Serve local research reports through a read-only dashboard
+
+Accepted 2026-12-12. Start with the paired replay and settlement artifacts.
+Use an explicit list of local files and a loopback Python HTTP service. Keep
+pending, incomplete and unavailable runs visible. Only display settlement
+figures when the score matches the report hash and case totals. Use the same
+files as the offline CLI so the dashboard can recover after a process restart.
+PM2 supervises a single viewer process with delayed restarts.
+
+The run list requires manual edits and the viewer handles paired replay
+reports only. Revisit report indexing when multiple writers need to publish
+completed work. Revisit Redis when there is shared mutable state or a live
+stream with multiple consumers. EC2 deployment remains a separate decision.
