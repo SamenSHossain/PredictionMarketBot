@@ -110,6 +110,12 @@ copied bytes before publishing a fresh artifact directory and creating a new
 namespace. Outstanding deliveries re-enter the stream in order. Previously
 published result markers remain available for acknowledgement recovery.
 
+An opt-in schedule creates checkpoints between jobs under the worker's
+existing lock. It persists the latest attempt and the last successful
+checkpoint in an atomic status file per namespace. A failed checkpoint
+does not stop job processing. The Jobs page reads a summary of the
+status without exposing the archive directory.
+
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
 Strategies consume normalized

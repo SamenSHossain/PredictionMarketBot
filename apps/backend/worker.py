@@ -361,6 +361,20 @@ def run_job(queue, message, fields):
     return job
 
 
+def work(queue, *, once=False, before_next=None):
+    with worker_lock(queue.root):
+        queue.start()
+        while True:
+            if before_next is not None:
+                before_next()
+            message = queue.next_job()
+            result = run_job(queue, *message) if message else None
+            if result:
+                print(json.dumps(result), flush=True)
+            if once:
+                return int(result is not None and result['state'] == 'failed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=os.environ.get('KQ_BACKEND_ROOT', 'data/backend'))
@@ -411,15 +425,7 @@ def main():
             elif args.command == 'health':
                 print(json.dumps(queue.health()))
             else:
-                with worker_lock(queue.root):
-                    queue.start()
-                    while True:
-                        message = queue.next_job()
-                        result = run_job(queue, *message) if message else None
-                        if result:
-                            print(json.dumps(result), flush=True)
-                        if args.once:
-                            return int(result is not None and result['state'] == 'failed')
+                return work(queue, once=args.once)
     except KeyboardInterrupt:
         return 130
     except (RedisError, JobError, OSError) as error:

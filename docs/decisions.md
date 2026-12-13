@@ -1149,3 +1149,18 @@ interruption after disk publication and before acknowledgment. Use the same
 implementation and configuration for unfinished work. This checkpoint
 covers one namespace and needs a separate copy outside the source disk
 for disk-loss recovery. Scheduling and retention stay separate.
+
+## ADR-055 — Schedule backups at worker job boundaries
+
+Accepted 2026-12-13. Enable scheduled checkpoints only with an explicit
+archive directory. Reuse the worker's existing lock and the manual
+checkpoint format. Attempt the first checkpoint at startup and check again
+between jobs. A long comparison or backup can delay later work.
+
+Persist the latest attempt alongside the last successful receipt. Record
+an attempt before copying so an interrupted worker leaves visible status.
+Resume the cadence after restart and retry a failed backup within a minute.
+Failure stays separate from job processing. Expose status through the
+local CLI and Jobs page without sharing archive paths in the dashboard.
+Each successful checkpoint is a full copy. Archive location and retention
+remain operator choices.

@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 from tempfile import TemporaryDirectory
 
 from redis import Redis
@@ -167,14 +166,20 @@ def copy_inputs(root, stage, jobs, published):
 
 def create_checkpoint(redis, namespace, root, destination):
     queue = Queue(redis, namespace, root, bind=False)
+    with worker_lock(queue.root):
+        return create_locked_checkpoint(queue, namespace, destination)
+
+
+def create_locked_checkpoint(queue, namespace, destination):
+    """Create a checkpoint while the caller holds the worker lock."""
     destination = fresh_directory(destination)
     if destination.is_relative_to(queue.root):
         raise JobError('Place the checkpoint outside the active artifact directory')
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with worker_lock(queue.root), TemporaryDirectory(dir=destination.parent, prefix='.checkpoint-') as scratch:
+    with TemporaryDirectory(dir=destination.parent, prefix='.checkpoint-') as scratch:
         stage = Path(scratch).resolve() / 'snapshot'
         stage.mkdir(mode=0o700)
-        with redis.pipeline() as tx:
+        with queue.redis.pipeline() as tx:
             tx.hgetall(queue.jobs)
             tx.xrange(queue.stream)
             records, stream = tx.execute()

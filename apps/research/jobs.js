@@ -2,6 +2,14 @@
 
 const $ = (id) => document.getElementById(id);
 const stateNames = { queued: "Queued", running: "Running", completed: "Completed", failed: "Failed" };
+const checkpointStates = {
+  running: "Checkpoint in progress",
+  success: "Checkpoint current",
+  failed: "Latest checkpoint failed",
+  overdue: "Checkpoint overdue",
+  interrupted: "Checkpoint interrupted",
+  unavailable: "Checkpoint status unavailable",
+};
 let cursor = null;
 let nextCursor = null;
 let requesting = false;
@@ -54,6 +62,21 @@ function setJobs(jobs) {
   }
 }
 
+function setCheckpoint(checkpoint) {
+  const status = $("checkpoint-status");
+  if (!checkpoint || checkpoint.state === "unrecorded") {
+    status.hidden = true;
+    return;
+  }
+  const last = checkpoint.last_success_at;
+  const detail = last ? "Last successful checkpoint " + last.replace("T", " ").slice(0, 19) + " UTC"
+    : "No successful checkpoint recorded";
+  status.textContent = checkpointStates[checkpoint.state] + " · " + detail;
+  status.className = ["failed", "overdue", "interrupted", "unavailable"].includes(checkpoint.state)
+    ? "notice" : "footnote";
+  status.hidden = false;
+}
+
 async function load(page) {
   if (requesting) return;
   requesting = true;
@@ -69,6 +92,7 @@ async function load(page) {
     cursor = page;
     nextCursor = payload.next_cursor;
     setMetrics(payload.queue);
+    setCheckpoint(payload.checkpoint);
     setJobs(payload.jobs);
     $("load-status").textContent = payload.jobs.length
       ? payload.jobs.length + (payload.jobs.length === 1 ? " job on this page." : " jobs on this page.")

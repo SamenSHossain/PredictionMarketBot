@@ -198,7 +198,8 @@ Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
 worker process interruptions and Redis restarts with persisted state.
 Use a [queue checkpoint](#back-up-and-restore-a-queue) for portable recovery.
-Automatic checkpoint scheduling and job retention are open work.
+An optional [local schedule](#schedule-checkpoints) automates creation.
+Retention stays operator-managed.
 
 ### Jobs in the dashboard
 
@@ -281,6 +282,37 @@ saved summaries remain as originally recorded. Report locations in job
 status stay relative to the new root. If Redis changes during publication,
 the command fails and leaves the copied tree for inspection. Checkpoint
 verification itself runs without Redis.
+
+### Schedule checkpoints
+
+Choose an existing archive directory outside the worker root. Use independent
+storage for recovery from disk loss. The PM2 worker checks the schedule between
+comparisons and during idle polling. It holds the worker lock during the copy,
+so a large checkpoint can delay the next job. The first launch attempts a
+checkpoint. Restarts resume the saved schedule. Later attempts are due one
+hour after the previous success by default. A failed
+attempt is logged and retried within the configured interval or 60 seconds,
+whichever is shorter. The worker continues running jobs in the meantime.
+
+```bash
+export KQ_BACKEND_CHECKPOINT_DIR="$PWD/data/checkpoints/scheduled"
+export KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS=3600
+mkdir -p "$KQ_BACKEND_CHECKPOINT_DIR"
+pm2 start ecosystem.backend.config.js
+PYTHONPATH=src .venv/bin/python -m apps.backend.scheduled_worker --status
+```
+
+When enabling or disabling scheduling on an existing PM2 registration, use
+`pm2 delete kq-research-worker` and start the ecosystem again with the desired
+environment. For an interval change within scheduled mode, use
+`pm2 restart ecosystem.backend.config.js --update-env`. Keep the existing
+Redis port, queue namespace, and worker root when changing the schedule.
+
+The Jobs page shows the last successful checkpoint time and reports failed,
+interrupted, or overdue attempts separately from queue health. The
+`--status` command reads the saved details without Redis. Successful
+checkpoints use the same format and verification command as manual ones.
+The worker leaves prior checkpoints in place. It does not prune old backups.
 
 ## Future infrastructure
 
