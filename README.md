@@ -29,6 +29,7 @@ These checks need no account or `.env`. See the [development guide](docs/develop
 | Compare timed window forecasts with market prices | `studies/lbtrading/window_evaluate.py` | [Window forecasts](docs/forecasts.md#reference-index-window-forecasts) |
 | Record, replay and score both sides of a game | `studies/lbtrading/event_capture.py`, `event_replay.py`, `event_score.py` | [Paired game replay](docs/event-replay.md) |
 | Browse paired replay reports | `make dashboard` after configuring the local run list | [Dashboard setup](docs/development.md#paired-replay-dashboard) |
+| Queue offline comparisons | `apps/backend/worker.py` with local Redis | [Backend setup](docs/development.md#redis-replay-worker) |
 | Preview quotes or run bounded demo sessions | `python -m kalshiquant.cli quote-plan`, `demo-make` | [Market making](docs/market-making.md), [demo execution](docs/demo-execution.md) |
 
 For direct Python commands, activate `.venv` or use `.venv/bin/python`.

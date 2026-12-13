@@ -1,6 +1,6 @@
 # Development and local operations
 
-[Setup](#setup) · [Public data](#public-market-listings) · [Dashboard](#paired-replay-dashboard) · [PM2 replay](#offline-btc-report-under-pm2) · [Venues](#venue-list-from-the-team) · [Checks](#checks)
+[Setup](#setup) · [Public data](#public-market-listings) · [Dashboard](#paired-replay-dashboard) · [Redis worker](#redis-replay-worker) · [Venues](#venue-list-from-the-team) · [Checks](#checks)
 
 ## Setup
 
@@ -122,10 +122,71 @@ with PM2 6.0.14 returned the same 664 pairs and four disagreements as the
 direct Python command and exited zero. There is no background collector,
 credential loader or order route in this configuration.
 
-## When additional infrastructure helps
+## Redis replay worker
 
-- Introduce [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)
-  when independent consumers need the same live events. Each strategy needing
+The backend queues offline maker comparisons of saved captures. It runs the
+existing simulator with `experiments/maker.json`. Redis holds the queue and
+job status. The worker saves reports and attempt history locally. Install the
+optional Python dependency and start a dedicated loopback Redis instance.
+
+```bash
+.venv/bin/python -m pip install -e '.[backend]'
+mkdir -p data/backend/redis data/backend/inputs
+redis-server --bind 127.0.0.1 --protected-mode yes --port 6379 \
+  --appendonly yes --appendfsync everysec --dir "$PWD/data/backend/redis"
+```
+
+In another terminal at the repository root:
+
+```bash
+export PYTHONPATH=src
+cp examples/maker-capture.jsonl data/backend/inputs/synthetic.jsonl
+.venv/bin/python apps/backend/worker.py health
+.venv/bin/python apps/backend/worker.py submit synthetic.jsonl --job-id synthetic-01
+.venv/bin/python apps/backend/worker.py worker --once
+.venv/bin/python apps/backend/worker.py status synthetic-01
+```
+
+The sample creates 30 comparison cases. Use the `report` path from completed
+status to open its summary under `data/backend/`. Status is one of `queued`,
+`running`, `completed`, or `failed`. A failed job retains an artifact path.
+Reusing a job ID returns its existing status when all input and implementation
+hashes match. Use a fresh ID for an intentional rerun. Keep input files
+immutable after submission. The worker accepts one JSONL capture up to 128 MiB.
+
+To process jobs continuously, run `worker` without `--once`, or use PM2:
+
+```bash
+pm2 start ecosystem.backend.config.js
+pm2 logs kq-research-worker --nostream
+pm2 stop kq-research-worker
+```
+
+The CLI and PM2 share `KQ_BACKEND_ROOT`, `KQ_BACKEND_NAMESPACE`, and
+`KQ_BACKEND_REDIS_PORT`. Set the port if your dedicated Redis instance uses
+a different one. Use a distinct artifact directory and namespace for an
+isolated test. One worker can hold the artifact-directory lock at a time.
+An interrupted delivery resumes before new jobs. A finished report is
+reused if the process stopped immediately before acknowledging it. An
+unfinished attempt stays on disk and gets a new attempt directory.
+
+Keep the Redis instance and job directory local to one host. Retain both
+the AOF and artifact directory across restarts. The tested recovery covers
+worker process interruptions and Redis restarts with persisted state.
+Host or disk-loss recovery and automatic cleanup of terminal job status
+and reports are open work. The dashboard continues to render saved paired
+game reports through its own run list.
+
+To run the Redis integration test against a dedicated test instance:
+
+```bash
+KQ_TEST_REDIS_PORT=6379 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p test_backend_runtime.py -v
+```
+
+## Future infrastructure
+
+- For live distribution with [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/),
+  each strategy needing
   every event needs its own consumer group. Keep raw captures and timestamps
   on disk. Record sequence gaps, deduplicate redelivery, and reject stale books
   after reconnect. Keep the existing execution journal and single-writer lock.
@@ -134,8 +195,7 @@ credential loader or order route in this configuration.
   disconnect rate and disk growth by venue from candidate locations. Compare
   them to quote expiry and observed edge decay. A single host adds a failure
   point. Test recovery from a stopped process before considering longer runs.
-- Redis and EC2 remain unconfigured. The current research workload needs
-  neither. No cloud resources were created.
+- EC2 deployment remains deferred.
 
 ## Venue list from the team
 
@@ -202,6 +262,7 @@ for commit authorization.
 
 GitHub Actions is configured to run offline tests, a synthetic maker comparison,
 and a synthetic forecast evaluation on Linux/macOS and Python 3.11/3.14.
+It also runs the backend integration test against a disposable Redis service on Linux.
 Actions use release commit pins and read-only permissions.
 CI needs no account secrets, collects no live data and sends no orders. The matrix
 is configured here; hosted success is unverified until actual Actions runs pass.

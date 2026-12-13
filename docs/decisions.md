@@ -1073,3 +1073,21 @@ The run list requires manual edits and the viewer handles paired replay
 reports only. Revisit report indexing when multiple writers need to publish
 completed work. Revisit Redis when there is shared mutable state or a live
 stream with multiple consumers. EC2 deployment remains a separate decision.
+
+## ADR-050 — Queue offline comparisons on a single host
+
+Accepted 2026-12-12. Add a Python worker and Redis Streams delivery for a
+saved capture, using the existing maker comparison. Use a transaction to
+bind an idempotent job ID to its input and enqueue it. A stable consumer
+and a filesystem lock allow one worker to recover pending deliveries.
+Archive reports in separate attempt directories and publish a terminal
+result on disk before acknowledgement. Reuse the published record after
+an interruption in that window. Other interruptions may replay the same
+offline comparison. PM2 supervises only the worker.
+
+Keep Redis loopback with a local append-only file and the evidence on
+disk. This first job type fixes the maker experiment configuration.
+Terminal state has no automatic retention limit. Revisit storage,
+backups and claim fencing before introducing multiple hosts or live feed
+consumers. The public capture, strategy, and authenticated demo paths are
+separate from this worker.

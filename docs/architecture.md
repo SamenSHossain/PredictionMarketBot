@@ -32,6 +32,7 @@ See [project status](status.md) for the current handoff.
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
 | `apps/research/` | Loopback HTTP API and browser dashboard for explicitly configured replay summaries and matching settlement scores |
+| `apps/backend/` | Local Redis job submission and status, plus one offline comparison worker with crash recovery |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
 Offline path: CLI -> replay -> recorded raw order books -> normalization -> JSON report.
@@ -72,6 +73,16 @@ summaries into a read-only API. Optional settlement scores must match the exact
 summary hash, event and case totals. It preserves capture status and refreshes
 from disk on each API request. The HTTP listener and its PM2 definition use a
 separate process from collection and execution. See [dashboard setup](development.md#paired-replay-dashboard).
+
+The [replay worker](development.md#redis-replay-worker) accepts a saved maker
+capture from its local input directory. A Redis transaction creates both the
+versioned job status and its stream entry. One worker per artifact directory
+uses a stable consumer and reads pending deliveries before new work. Every
+attempt gets a separate directory. A terminal result is published on disk
+before the worker updates status and acknowledges the Redis entry. A restart
+can reuse that result after an interruption between publication and
+acknowledgement. Redis holds job state and delivery messages. Raw inputs,
+simulator reports and result records stay on disk.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
@@ -328,8 +339,9 @@ the model backtest's forecast hash against the generated scoring input.
 The [settlement comparison](results/cross-venue-windows.md) uses the verified Kalshi
 week plus a separate plan, raw Gamma responses and receipts. The optional
 [PM2 job](development.md#offline-btc-report-under-pm2) runs the offline report in a single Python process.
-PM2 also supervises the separate dashboard. Redis and EC2 are deferred (ADR-043,
-ADR-049).
+PM2 also supervises the separate dashboard and local Redis replay worker.
+Live feed distribution and EC2 deployment are deferred (ADR-043, ADR-049,
+ADR-050).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets
