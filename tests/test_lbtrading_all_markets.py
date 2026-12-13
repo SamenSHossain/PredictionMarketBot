@@ -102,7 +102,8 @@ class FrozenRuleTests(TestCase):
         phrases = [(reading["interval"], "1.25% and 98.75% quantiles"), (reading["lead"], "q = 0.10"), (rule["confirmation"]["rule"], "at 0.025"),
                    (rule["fees"]["evidence"], "the first 60 drawn events"), (rule["fees"]["rounding"], "$0.0001"), (rule["fees"]["rounding"], "a cent per fill"),
                    (rule["universe"]["listing"], "limit=1000"), (rule["universe"]["listing"], "chunks of 10,800 seconds"),
-                   (rule["universe"]["kept"], "linear_cent or tapered_deci_cent"), (rule["fetch"]["trades"], "limit 1000")]
+                   (rule["universe"]["kept"], "linear_cent or tapered_deci_cent"), (rule["fetch"]["trades"], "limit 1000"),
+                   (rule["fetch"]["trades"], "GET " + all_markets.TRADE_SOURCES[0] + " by ticker")]
         phrases += [(reading["gate"], phrase) for phrase in ("at least 20 anchored hours", "is at least 10", "at most 25%", "at least 3 hours",
                                                              "at most 10% of its hits")]
         phrases += [(booked["books"], phrase) for phrase in ("at least 2 sessions", "at least 3 hours apart", "up to 5 open markets", "then 10 reads",
@@ -156,7 +157,10 @@ class FrozenRuleTests(TestCase):
             unflagged = seen.pop("report")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["report", "x", "--still-failing-lost"]), 0)
-            flagged, seen["report"] = seen.pop("report"), unflagged
+            flagged = seen.pop("report")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["report", "x", "--live-only"]), 0)
+            live, seen["report"] = seen.pop("report"), unflagged
         finally:
             for name, function in kept.items():
                 setattr(all_markets, name, function)
@@ -164,10 +168,11 @@ class FrozenRuleTests(TestCase):
             self.assertEqual({key: seen[name][key] for key in want if key in seen[name]},
                              {key: value for key, value in want.items() if key in seen[name]}, name)
         self.assertEqual((seen["report"]["workers"], seen["draw"]["only"]), (1, ()))
-        self.assertEqual(set(seen["report"]) - {"progress", "workers", "still_failing_lost"},
+        self.assertEqual(set(seen["report"]) - {"progress", "workers", "still_failing_lost", "live_only"},
                          {"thresholds", "lot", "delay", "queues", "resamples", "marks"})
-        self.assertEqual((seen["scan"]["size"], seen["report"]["still_failing_lost"]), (all_markets.CHUNK, False))
-        self.assertIs(flagged["still_failing_lost"], True)
+        self.assertEqual((seen["scan"]["size"], seen["report"]["still_failing_lost"], seen["report"]["live_only"]), (all_markets.CHUNK, False, False))
+        self.assertEqual((flagged["still_failing_lost"], flagged["live_only"]), (True, False))
+        self.assertEqual((live["still_failing_lost"], live["live_only"]), (False, True))
 
 
 class ScanTests(TestCase):
@@ -450,8 +455,9 @@ class FetchTests(TestCase):
     def drawn(self, ticker, volume, event="AAA-E"):
         return {"ticker": ticker, "event": event, "series": "AAA", "close_ts": FIRST + 60, "volume_fp": volume}
 
-    def handler(self, tapes, events, failures=None, history=True):
+    def handler(self, tapes, events, failures=None, history=True, archive=None):
         failures = failures if failures is not None else {}
+        archive = archive if archive is not None else {}
 
         def answer(path, params):
             if path == "/series/fee_changes":
@@ -463,8 +469,8 @@ class FetchTests(TestCase):
                     failures[name] -= 1
                     return FlowError("request kept failing")
                 return {"event": events[name], "markets": []}
-            assert path == "/markets/trades" and "is_block_trade" not in params and params["limit"] == 1000, (path, params)
-            tape = tapes[params["ticker"]]
+            assert path in all_markets.TRADE_SOURCES and "is_block_trade" not in params and params["limit"] == 1000, (path, params)
+            tape = tapes[params["ticker"]] if path == "/markets/trades" else archive.get(params["ticker"], [])
             start = int(params.get("cursor") or 0)
             return {"trades": tape[start:start + 2], "cursor": str(start + 2) if start + 2 < len(tape) else ""}
         return answer
@@ -512,10 +518,14 @@ class FetchTests(TestCase):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             self.sample(folder, [self.drawn("AAA-1", "4.00")])
-            meta = fetch(FakeReader(self.handler(tapes, events, history=False)), folder)
+            reader = FakeReader(self.handler(tapes, events, history=False))
+            meta = fetch(reader, folder)
             self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (0, 1))
+            self.assertEqual([(path, params["ticker"]) for path, params in reader.calls if path in all_markets.TRADE_SOURCES],
+                             [("/markets/trades", "AAA-1"), ("/markets/trades", "AAA-1"), ("/historical/trades", "AAA-1")])
             log = [json.loads(line) for line in (folder / "fetch_log.jsonl").read_text().splitlines()]
             self.assertIn("the prints add up to 3.00 contracts and the listing to 4.00", [line.get("reason") for line in log])
+            self.assertEqual([(line["pages"], line["historical_pages"]) for line in log if line.get("status") == "failed"], [(3, 1)])
             self.assertEqual([line["fee_history"] for line in log if "fee_history" in line], ["failed", "failed"])
             self.assertFalse((folder / "fee_changes.jsonl").exists())
             # Tried once more, then left.
@@ -632,6 +642,88 @@ class FetchTests(TestCase):
             self.assertEqual((fee_changes(folder), all_markets._fee_history(folder)[1]), (HISTORY, 1))
             fetch(FakeReader(self.handler({"AAA-1": [trade("AAA-1", FIRST, True, 1, 0.5, "t0")]}, {"AAA-E": {"event_ticker": "AAA-E"}})), folder)
             self.assertEqual((fee_changes(folder), all_markets._fee_history(folder)[1]), (HISTORY, 3))   # saved when the run started and ended
+
+    def test_prints_only_the_archive_holds_complete_a_short_tape_and_a_print_both_hold_counts_once(self):
+        live = [trade("AAA-1", FIRST - 10 * index, True, 1 + index, 0.5, f"t{index}") for index in range(3)]       # t0 (newest) to t2
+        older = [trade("AAA-1", FIRST - 10 * index, True, 1 + index, 0.5, f"t{index}") for index in range(2, 6)]    # t2, held by both, to t5
+        older.insert(2, {**trade("AAA-1", FIRST - 35, False, 50, 0.4, "block"), "is_block_trade": True})
+        tapes = {"AAA-1": live, "AAA-2": [trade("AAA-2", FIRST, True, 1, 0.5, "u0")]}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            # AAA-1's listed volume: 1 + 2 + ... + 6, t2 once, and the archived block trade's 50.
+            self.sample(folder, [self.drawn("AAA-1", "71.00"), self.drawn("AAA-2", "1.00")])
+            reader = FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older}))
+            meta = fetch(reader, folder)
+            self.assertEqual((meta["saved_this_run"], meta["tapes_saved"], meta["tapes_with_archived_prints"]), (2, 2, 1))
+            self.assertEqual([(path, params["ticker"]) for path, params in reader.calls if path in all_markets.TRADE_SOURCES],
+                             [("/markets/trades", "AAA-1")] * 2 + [("/historical/trades", "AAA-1")] * 3 + [("/markets/trades", "AAA-2")])
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["t5", "t4", "t3", "t2", "t1", "t0"])
+            log = [json.loads(line) for line in (folder / "fetch_log.jsonl").read_text().splitlines()]
+            saved = {line["ticker"]: line for line in log if line.get("status") == "saved"}
+            self.assertEqual({key: saved["AAA-1"][key] for key in ("prints", "block_trades_left_out", "block_contracts_left_out", "pages",
+                                                                   "historical_pages", "historical_prints")},
+                             {"prints": 6, "block_trades_left_out": 1, "block_contracts_left_out": "50.00", "pages": 5, "historical_pages": 3,
+                              "historical_prints": 4})
+            self.assertEqual((saved["AAA-2"]["historical_pages"], saved["AAA-2"]["historical_prints"]), (0, 0))
+            self.assertEqual(all_markets._archived(folder), {"AAA-1"})
+
+    def test_an_archived_print_later_than_a_live_one_is_saved_in_time_order(self):
+        live = [trade("AAA-1", FIRST - 10 * index, True, 1, 0.5, f"t{index}") for index in (0, 2)]
+        older = [trade("AAA-1", FIRST - 10 * index, True, 1, 0.5, f"t{index}") for index in (1, 3)]
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "4.00")])
+            fetch(FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older})), folder)
+            with open(tape_path(folder, "AAA-1"), newline="") as handle:
+                self.assertEqual([row["trade_id"] for row in csv.DictReader(handle)], ["t3", "t2", "t1", "t0"])
+
+    def test_live_prints_beyond_the_listed_volume_are_not_read_from_the_archive(self):
+        tapes = {"AAA-1": [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(3)]}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn("AAA-1", "2.00")])
+            reader = FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": tapes["AAA-1"]}))
+            meta = fetch(reader, folder)
+            self.assertEqual((meta["saved_this_run"], meta["failed_this_run"]), (0, 1))
+            self.assertFalse([path for path, params in reader.calls if path == "/historical/trades"])
+            failed = [json.loads(line) for line in (folder / "fetch_log.jsonl").read_text().splitlines() if '"failed"' in line][0]
+            self.assertEqual((failed["reason"], failed["historical_pages"]), ("the prints add up to 3.00 contracts and the listing to 2.00", 0))
+
+    def test_the_page_cap_counts_both_endpoints_pages(self):
+        live = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(4)]               # two pages
+        older = [trade("AAA-1", FIRST - index, True, 1, 0.5, f"t{index}") for index in range(4, 8)]           # two pages
+        expected = {2: ("over the page cap", 2, 0), 3: ("over the page cap", 3, 1), 4: ("saved", 4, 2)}
+        for cap, (status, pages, archived) in expected.items():
+            with self.subTest(cap=cap), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                self.sample(folder, [self.drawn("AAA-1", "8.00")])
+                reader = FakeReader(self.handler({"AAA-1": live}, {"AAA-E": {"event_ticker": "AAA-E"}}, archive={"AAA-1": older}))
+                fetch(reader, folder, max_pages=cap)
+                line = [json.loads(text) for text in (folder / "fetch_log.jsonl").read_text().splitlines() if '"ticker"' in text][0]
+                self.assertEqual((line["status"], line["pages"], line["historical_pages"]), (status, pages, archived))
+                self.assertEqual(len([path for path, params in reader.calls if path == "/historical/trades"]), archived)
+                self.assertEqual(all_markets._settled_failures(folder, cap), {} if status == "saved" else {"AAA-1": "over the page cap"})
+
+    def test_a_mismatch_from_a_run_that_did_not_read_the_archive_does_not_leave_a_market(self):
+        mismatch = {"status": "failed", "reason": "the prints add up to 2.00 contracts and the listing to 3.00", "pages": 1}
+        refused = {"status": "failed", "reason": "request refused with status 404", "pages": 0}
+        tapes = {ticker: [trade(ticker, FIRST - index, True, 1, 0.5, f"{ticker}-{index}") for index in range(2)] for ticker in ("AAA-1", "AAA-2", "AAA-3")}
+        archive = {ticker: [trade(ticker, FIRST - 5, True, 1, 0.5, f"{ticker}-old")] for ticker in tapes}
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            self.sample(folder, [self.drawn(ticker, "3.00") for ticker in tapes])
+            lines = [{"ticker": "AAA-1", **mismatch}] * 2                                     # two runs before the amendment
+            lines += [{"ticker": "AAA-2", **refused}] * 2                                      # a refusal is a refusal, whichever run
+            lines += [{"ticker": "AAA-3", **mismatch}, {"ticker": "AAA-3", **mismatch, "historical_pages": 1}]
+            (folder / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+            self.assertEqual(all_markets._settled_failures(folder, 2000), {"AAA-2": "failed twice"})
+            self.assertEqual(all_markets._settled_failures(folder, 2000, live_only=True),
+                             {"AAA-1": "volume did not match twice", "AAA-2": "failed twice", "AAA-3": "volume did not match twice"})
+            reader = FakeReader(self.handler(tapes, {"AAA-E": {"event_ticker": "AAA-E"}}, archive=archive))
+            meta = fetch(reader, folder)
+            self.assertEqual((meta["saved_this_run"], meta["tapes_saved"], meta["markets_left"], meta["tapes_with_archived_prints"]), (2, 2, 1, 2))
+            self.assertEqual(sorted({params["ticker"] for path, params in reader.calls if path == "/historical/trades"}), ["AAA-1", "AAA-3"])
 
 
 class FeeTests(TestCase):
@@ -927,7 +1019,7 @@ class ReportTests(TestCase):
 
     AAA (a series stratum, 8 draws over 6 markets, one drawn twice and one lost after failing in two runs), pool:Sports (BBB, which
     pays maker fees, and AAA-B; one market failed once and is not finished) and pool:Economics (context, one market never attempted).
-    One saved tape has no saved line in the log. Anchored hours overlap across strata.
+    One saved tape has no saved line in the log, and one (AAA-3) needed prints only the archive held. Anchored hours overlap across strata.
     """
 
     @classmethod
@@ -972,11 +1064,12 @@ class ReportTests(TestCase):
         cls.events = {"AAA-E0": {"series_ticker": "AAA", "fee_keys": ["fee_multiplier_override", "fee_type_override"],
                                  "fee_type_override": "quadratic_with_maker_fees", "fee_multiplier_override": "1"}}
         (sample / "events.json").write_text(json.dumps(cls.events))
-        log = [{"ticker": item["ticker"], "status": "saved"} for item in drawn if item["ticker"] not in cls.UNSAVED + ("AAA-1",)]
+        log = [{"ticker": item["ticker"], "status": "saved", **({"historical_pages": 1, "historical_prints": 4} if item["ticker"] == "AAA-3" else {})}
+               for item in drawn if item["ticker"] not in cls.UNSAVED + ("AAA-1",)]
         log.insert(3, {"ticker": "AAA-LOST", "status": "failed", "reason": "trade row has an invalid side, size, price or ticker"})
         log.insert(5, {"ticker": "BBB-RETRY", "status": "failed", "reason": "request kept failing"})
         log.insert(7, {"ticker": "BBB-RETRY", "status": "failed", "reason": "request kept failing"})
-        log.insert(9, {"ticker": "AAA-LOST", "status": "failed", "reason": "the prints add up to 3 contracts and the listing to 4"})
+        log.insert(9, {"ticker": "AAA-LOST", "status": "failed", "reason": "the prints add up to 3 contracts and the listing to 4", "historical_pages": 1})
         (sample / "fetch_log.jsonl").write_text("".join(json.dumps(line) + "\n" for line in log) + '{"ticker": "cut off')
         (sample / "fee_changes.jsonl").write_text(json.dumps({"at": 1.0, "changes": []}) + "\n" + '{"at": 2.0, "chan')
         cls.places = {"AAA": (queue_rule(100), queue_rule(300)), "AAA-B": (TOUCH, queue_rule(10)), "BBB": (THROUGH, THROUGH),
@@ -1043,6 +1136,25 @@ class ReportTests(TestCase):
         self.assertEqual(capped["markets"]["lost_by_reason"]["over the page cap"], 1)
         self.assertEqual(capped["markets"]["not finished"], 1)
 
+    def test_read_live_only_a_tape_that_needed_archived_prints_and_mismatches_before_the_archive_are_lost(self):
+        self.assertFalse(self.result["settings"]["live_only"])
+        with tempfile.TemporaryDirectory() as name:
+            copy = Path(name) / "sample"
+            shutil.copytree(self.sample, copy)
+            with open(copy / "fetch_log.jsonl", "a") as handle:      # two runs before the amendment, which read only /markets/trades
+                handle.write("\n")
+                for _ in range(2):
+                    handle.write(json.dumps({"ticker": "CCC-OPEN", "status": "failed", "reason": "the prints add up to 1 contracts and the listing to 2"}) + "\n")
+            amended = report(copy, thresholds=(0.01, 0.02), resamples=60)
+            live = report(copy, thresholds=(0.01, 0.02), resamples=60, live_only=True)
+        self.assertEqual((amended["markets"]["not finished"], amended["markets"]["replayed"], amended["markets"]["lost_by_reason"]),
+                         (2, 13, {"failed twice": 1}))                      # fetch would read CCC-OPEN again, with the archive
+        self.assertTrue(live["settings"]["live_only"])
+        self.assertEqual(live["markets"]["lost_by_reason"], {"failed twice": 1, "volume did not match twice": 1, all_markets.ARCHIVED: 1})
+        self.assertEqual((live["markets"]["replayed"], live["markets"]["not finished"], live["markets"]["replayed_with_archived_prints"]), (12, 1, 0))
+        self.assertIn({"ticker": "AAA-3", "stratum": "AAA", "reason": all_markets.ARCHIVED}, live["markets"]["lost_markets"])
+        self.assertEqual(live["reading"]["strata"]["AAA"]["hits_lost"], 2)
+
     def replayed(self):
         return [item for item in self.drawn if item["ticker"] not in self.UNSAVED]
 
@@ -1088,7 +1200,7 @@ class ReportTests(TestCase):
         self.assertEqual(self.result["markets"], {"drawn": 16, "lost": 1, "not attempted": 1, "not finished": 1, "replayed": 13,
                                                   "lost_by_reason": {"failed twice": 1},
                                                   "lost_markets": [{"ticker": "AAA-LOST", "stratum": "AAA", "reason": "failed twice"}],
-                                                  "placed_through_without_a_frozen_place": {}})
+                                                  "placed_through_without_a_frozen_place": {}, "replayed_with_archived_prints": 1})
         aaa, economics = self.result["reading"]["strata"]["AAA"], self.result["reading"]["strata"]["pool:Economics"]
         sports = self.result["reading"]["strata"]["pool:Sports"]
         self.assertEqual((aaa["hits"], aaa["hits_replayed"], aaa["hits_lost"], aaa["hits_open"]), (8, 7, 1, 0))

@@ -937,6 +937,86 @@ record of what was frozen.
 
 Fetch is not complete and the report has not been run. Nothing here reads the replay.
 
+### Amendment, 2026-12-13, the venue's archive of old prints, before any replay
+
+Recorded before any tape was replayed and before `report` was run; `places.json` was
+already frozen. Nothing of the replay had been seen, only the fetch's progress.
+
+**What the fetch found.** When fetch round 5 reached the long-running markets, 1,689 of
+the 1,762 drawn markets were saved. 14 had failed the volume test: 9 in two runs, so they
+were left, and 5 once. 59 had not been tried. Each of the 14 opened between 2025-08-06
+and 2026-09-10. For each, the prints from `GET /markets/trades` fell short of the listed
+volume, by 0.4% to 49%. No market that opened later had failed the test. The venue keeps
+prints created before a cutoff in a separate archive, `GET /historical/trades`. At 03:03
+UTC on 2026-12-13, `GET /historical/cutoff` gave `trades_created_ts`
+2026-10-13T00:00:00Z. Five of the 14 were read from both endpoints:
+
+| Market | Listed contracts | `/markets/trades` | `/historical/trades` | Prints in both | Both, each print once |
+|---|---|---|---|---|---|
+| KXFED-26DEC-T3.75 | 136,582.76 | 276 prints, 89,604.43 | 1,090 prints, 52,424.59 | 50 | 136,582.76 |
+| KXFEDDECISION-26DEC-C26 | 1,611,470.59 | 695, 1,555,262.39 | 241, 82,710.13 | 14 | 1,611,470.59 |
+| KXRANKLISTGOOGLESEARCHTOP5-26DEC-BAD | 116,685.39 | 1,911, 104,891.12 | 618, 12,801.34 | 23 | 116,685.39 |
+| KXTIME-26-MARK | 612,404.19 | 2,378, 583,433.83 | 652, 32,025.99 | 77 | 612,404.19 |
+| KXHEISMAN-27-BBAC | 1,610,804.37 | 683, 1,374,054.88 | 91, 286,703.11 | 18 | 1,610,804.37 |
+
+In all five, the two endpoints together, a `trade_id` counted once, add up exactly to the
+listed volume. The prints both hold are identical field for field, and both endpoints
+give the same fields. The live endpoint's oldest print was on 2026-10-06 or 10-07, and
+the archive's newest on 2026-10-10 to 10-12. Read from `/markets/trades` alone, every
+market that traded before about 2026-10-06 fails the volume test. That leaves out
+markets by age, which is not what the rule's completeness test was for: it was meant to
+keep tapes complete.
+
+**The change.** This changes the rule's `fetch.trades` line, which names only
+`GET /markets/trades`. The rule file is not edited, and its SHA-256 stays pinned; this
+entry is the change.
+- When a market's prints from `/markets/trades` fall short of the listed volume, `fetch`
+  reads `GET /historical/trades` for the same ticker the same way (limit 1000, every page,
+  without the block-trade filter). A print both endpoints hold counts once. The volume
+  test is unchanged.
+- The archive is not read when the live prints already reach the listed volume or exceed
+  it, which the archive cannot mend.
+- The 2,000-page cap counts both endpoints' pages. A short tape whose live pages already
+  reach the cap is over the cap.
+- Each attempt's line records the archive's pages (`historical_pages`), and a saved
+  tape's line the prints only the archive held (`historical_prints`). A tape with archived
+  prints is saved sorted by print time. A tape read from the live endpoint alone is
+  written exactly as before.
+- A volume mismatch logged by a run that read only `/markets/trades` (a line without
+  `historical_pages`) no longer counts toward leaving a market. The nine left markets,
+  and the others that failed that way, are read again.
+- The 1,689 tapes already saved passed the exact volume test and are complete; they are
+  not read again.
+
+**Which strata it touches.** 22 drawn markets opened before 2026-10-06. When this change
+was made, every one of them was unsaved: the 14 that failed and 8 not yet tried. No saved
+market had opened before then. None of the 22 is in a series stratum:
+- 21 are in context pools, which get point values only: Entertainment 6, Economics 5,
+  Elections 5, Crypto 3, Politics 1, Mentions 1;
+- one, KXHEISMAN-27-BBAC, is in the Sports pool, which is read. It holds 1 of the pool's
+  30 draws.
+
+So the 57 series strata read the same either way. The Sports pool loses at most that
+draw (3.3%) under the live-only reading, below the 10% that would stop it being read.
+The pooled row and the context point values include these markets in the primary reading
+only.
+
+**Two readings.** The reading of complete tapes is primary. `report --live-only` gives
+the reading the rule's one endpoint would have given:
+- a saved tape that needed archived prints is lost;
+- so is a market that failed the volume test in two runs that read only the live
+  endpoint.
+
+Both readings are reported, and the write-up shows which strata they read differently. A
+stratum that loses more than 10% of its draws is not read in either. The choice of
+primary reading is recorded here, before any replay, so it cannot follow the results.
+
+Fetch round 5 was started with the code before this change and was still running when
+the change was made. Its lines lack `historical_pages`, so its mismatches do not count. It
+was stopped at about 03:24 UTC, before the amended fetch ran, while it paged
+KXBTC50VS100-BTC-26DEC31 (13,146,919.63 contracts listed, opened 2026-06-02). Nothing of
+that market was saved, and round 5's log lines stay.
+
 ## ADR-037 — A fair-value-gated cross-leg round trip for complement pairs (Experiment 7)
 
 Accepted 2026-12-13. The user asked that the strategy under development include elements
