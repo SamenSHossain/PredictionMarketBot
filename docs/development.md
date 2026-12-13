@@ -178,6 +178,13 @@ and whether a worker holds the local lock. A pending delivery with the lock
 free indicates interrupted work. A held lock confirms the worker is running.
 It does not measure progress within an individual comparison.
 
+For an existing queue, run `health --check-persistence` to read Redis's
+append-only file status alongside queue health. The command exits nonzero if
+Redis reports AOF disabled, its last AOF write failed, or the server does
+not expose the fields. An `ok` status reports the last write. The server's
+[AOF sync policy](https://redis.io/docs/latest/management/persistence/) still
+sets when Redis flushes its own writes to disk.
+
 To process jobs continuously, run `worker` without `--once`, or use PM2:
 
 ```bash

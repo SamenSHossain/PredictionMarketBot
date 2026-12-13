@@ -1247,3 +1247,11 @@ continuous worker with a five-second pause, including before initial queue
 binding. Keep the worker lock and rebuild the queue and its saved schedule
 on reconnect. Persistent configuration and authentication errors still exit
 through the normal PM2 supervision path. Keep single-job commands fail-fast.
+
+## ADR-061 — Check Redis append-only persistence on demand
+
+Accepted 2026-12-13. Add an opt-in CLI health check that reads Redis's AOF
+configuration and last-write status. Require an existing namespace and exit
+nonzero when AOF is disabled, Redis reports a write error, or the status is
+unavailable. Keep queue connectivity distinct from AOF status and leave
+Redis's sync policy under operator control.

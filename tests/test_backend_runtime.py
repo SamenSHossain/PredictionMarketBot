@@ -17,7 +17,7 @@ from test_fees import fee_record
 
 try:
     from redis import Redis
-    from redis.exceptions import AuthenticationError, AuthorizationError
+    from redis.exceptions import AuthenticationError, AuthorizationError, NoPermissionError
     from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 except ImportError:
     Redis = None
@@ -140,6 +140,20 @@ class WorkerTests(unittest.TestCase):
                   patch('apps.backend.worker.sleep') as sleep, self.assertRaises(error)):
                 serve_worker(Mock(), 'test', self.root)
             sleep.assert_not_called()
+
+    def test_aof_health_distinguishes_enabled_disabled_and_unavailable_status(self):
+        redis = Mock()
+        redis.get.return_value = str(self.root)
+        queue = Queue(redis, 'test', self.root, bind=False)
+        for enabled, last_write, expected in ((1, 'ok', 'ok'), (0, 'ok', 'disabled'),
+                                              (1, 'err', 'write_error'), (1, None, 'unknown'),
+                                              (None, 'ok', 'unknown')):
+            with self.subTest(enabled=enabled, last_write=last_write):
+                redis.info.return_value = {'aof_enabled': enabled, 'aof_last_write_status': last_write}
+                self.assertEqual(queue.aof_status(), expected)
+                redis.info.assert_called_with('persistence')
+        redis.info.side_effect = NoPermissionError
+        self.assertEqual(queue.aof_status(), 'unknown')
         self.assertFalse(worker_active(self.root))
 
     def fee_inputs(self):

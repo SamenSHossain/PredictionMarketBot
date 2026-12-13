@@ -17,7 +17,8 @@ from time import sleep
 from uuid import uuid4
 
 from redis import Redis
-from redis.exceptions import AuthenticationError, AuthorizationError, RedisError, ResponseError, WatchError
+from redis.exceptions import (AuthenticationError, AuthorizationError, NoPermissionError, RedisError,
+                              ResponseError, WatchError)
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from kalshiquant.experiments import compare_captures, implementation_hash, validate_config
@@ -201,6 +202,20 @@ class Queue:
         return {'status': 'ok', 'worker_lock_held': worker_active(self.root),
                 'consumer_group_ready': group_ready, 'queued_deliveries': entries - in_flight,
                 'pending_deliveries': in_flight, 'job_records': records}
+
+    def aof_status(self):
+        try:
+            persistence = self.redis.info('persistence')
+        except NoPermissionError:
+            return 'unknown'
+        enabled = persistence.get('aof_enabled')
+        if enabled == 0:
+            return 'disabled'
+        if enabled == 1:
+            write_status = persistence.get('aof_last_write_status')
+            if write_status in ('ok', 'err'):
+                return 'ok' if write_status == 'ok' else 'write_error'
+        return 'unknown'
 
     def start(self):
         try:
@@ -476,7 +491,9 @@ def main():
     jobs.add_argument('--state', choices=JOB_STATES)
     worker = commands.add_parser('worker', help='Process queued jobs')
     worker.add_argument('--once', action='store_true', help='Process at most one job then exit')
-    commands.add_parser('health', help='Check the Redis connection and directory binding')
+    health = commands.add_parser('health', help='Check the Redis connection and directory binding')
+    health.add_argument('--check-persistence', action='store_true',
+                        help='Check that the existing queue has Redis AOF enabled with a healthy write status')
     args = parser.parse_args()
     if not 1 <= args.redis_port <= 65535:
         parser.error('Redis port must be between 1 and 65535')
@@ -495,7 +512,8 @@ def main():
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
             if args.command == 'worker' and not args.once:
                 return serve_worker(redis, args.namespace, args.root)
-            queue = Queue(redis, args.namespace, args.root)
+            check_persistence = args.command == 'health' and args.check_persistence
+            queue = Queue(redis, args.namespace, args.root, bind=not check_persistence)
             if args.command == 'submit':
                 print(json.dumps(queue.submit(args.capture, args.job_id or uuid4().hex,
                                               config_name=args.config, fees_name=args.fees)))
@@ -504,7 +522,11 @@ def main():
             elif args.command == 'jobs':
                 print(json.dumps(queue.jobs_page(args.cursor, args.count, args.state)))
             elif args.command == 'health':
-                print(json.dumps(queue.health()))
+                result = queue.health()
+                if check_persistence:
+                    result['redis_aof'] = queue.aof_status()
+                print(json.dumps(result))
+                return int(check_persistence and result['redis_aof'] != 'ok')
             else:
                 return work(queue, once=args.once)
     except KeyboardInterrupt:
