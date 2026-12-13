@@ -1101,7 +1101,7 @@ Of the six refuted findings:
 - four were coverage gaps on behaviour the verifier confirmed correct, now tested: fee
   rounding at $0.0001 and at a cent, a lot smaller than a print, both legs entering in one
   call (one print filling the other leg's exit and entering on its own), and the gate's
-  boundary;
+  boundary (though, as the second round found, that test never reached the tolerance);
 - one was input outside the function's contract: the same tape passed for both legs;
 - one was an unordered tape. It changes no entry or fill, because the fair value sorts by
   time itself and the exit reads every print.
@@ -1147,3 +1147,10 @@ Of the 53 surviving mutants:
 The 19 tests the mutation tester proposed, a test for the queue-name collision, and 13
 tests for the reviewer's points are in the suite: 61 tests, up from 28. On the final code,
 31 targeted mutants of each change and each class of survivor are all killed.
+
+A third agent then rechecked, on the code the first two had read, 52 of the 53 survivors
+(all but the equivalent one) and the reviewer's 11 findings. It refuted none. It found
+each handled in the final code except the two survivors that are equivalent in effect,
+which still survive. It advised against pinning those, since a test would freeze an
+arbitrary choice: the order of the queue rules' keys, and the gate's edge at exactly
+`half_spread` - 1e-9.
