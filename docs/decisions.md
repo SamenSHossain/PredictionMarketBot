@@ -252,7 +252,7 @@ Validation update 2026-12-09: two 120-frame public captures completed with no re
 errors, producing 1,093 trades on one market and none on the other. Sixty configured
 comparisons and sixty retrospective zero-maker-fee comparisons found insufficient
 evidence; the tighter candidate lost in the later active-market period. Exact
-settings/results are in [the research note](research-2026-12-09.md). Capture hashes
+settings/results are in [the research note](results/research-2026-12-09.md). Capture hashes
 now cover bytes actually consumed and comparisons reject input mutation. The
 experiment gross paper cap was raised from ten to 100 after this run so thirty
 whole-contract fills are reachable; the original run's cap remains in its plan.
@@ -290,7 +290,7 @@ collection/research workflow; further pricing hypotheses should use a separate P
 Validation update 2026-12-09: the bounded live follow-up completed thirty frames on
 each of two markets, recording 551 trades with no request errors or late exclusions.
 All sixty comparisons completed; none met the evidence screen. The local suite passes
-136 tests. See [the research note](research-2026-12-09.md) for the local artifact path.
+136 tests. See [the research note](results/research-2026-12-09.md) for the local artifact path.
 
 ## ADR-023 — Compare queue assumptions and bound markout timing
 
@@ -421,7 +421,7 @@ for exact matching, not a second venue adapter. Costs: a small public GET helper
 duplicated, the pinned team and rule-text reference must be re-audited whenever either
 venue rewords its rules, and study results are not covered by experiment archives.
 Move a model into the package only together with an experiment that uses it through
-the existing forecast or quote interfaces. See [the research note](research-2026-12-10.md).
+the existing forecast or quote interfaces. See [the research note](results/research-2026-12-10.md).
 
 ## ADR-034 — Measure reported round-trip exits before adopting them
 
@@ -474,12 +474,12 @@ under the git-ignored `data/lbtrading/trips/` (the other series under `trips_oth
 result), `fetch_meta.json` and `depth.csv` (top-of-book samples). Costs and limits: a
 tape has prints only, with no books and no cancellations; replayed entries are fills
 that went to other traders; the sample is one week; and the description of the mechanism
-has no published source. See section 6 of [the research note](research-2026-12-10.md).
+has no published source. See section 6 of [the research note](results/research-2026-12-10.md).
 
 ## ADR-035 — Offer a per-fill exit floor in the offline maker only
 
 Accepted 2026-12-11; amended 2026-12-12 (below). Experiment 5 of
-[the research note](research-2026-12-10.md) runs rule 3 of F, the threshold as a floor
+[the research note](results/research-2026-12-10.md) runs rule 3 of F, the threshold as a floor
 under the exit, through the package's own maker on recorded books, as ADR-034
 required. `QuotePolicy` gains `exit_floor` (θ; zero, the default, turns it off) and
 `exit_release` (one, the default, never releases); `backtest-maker` takes
@@ -862,7 +862,7 @@ reuse ten captures from one UTC day. All fail the evidence screen. Midpoint wors
 the current-default mean under each stress. It improves the tighter policy under
 normal timing but reverses under slow execution. Retain the microprice default.
 The next pricing change needs new events/days recorded after its hypothesis and
-settings are fixed. See [the result and reproduction command](research-2026-12-12.md).
+settings are fixed. See [the result and reproduction command](results/research-2026-12-12.md).
 
 ## ADR-038 — Connect the window model through causal forecast files
 
@@ -880,7 +880,7 @@ The current recordings lack aligned resolution-index observations. Source freshn
 forecast lifetime and placement latency need separate assumptions. Tests cover
 future-data independence, delayed observations, point and averaged fixings, failure
 before export, exclusive output creation and a fill through the existing backtester.
-See [the schema, example and data requirements](window-forecasts.md).
+See [the schema, example and data requirements](forecasts.md#reference-index-window-forecasts).
 
 ## ADR-039 — Evaluate reference forecasts at a fixed horizon and match execution timing
 
@@ -902,7 +902,7 @@ The runnable synthetic example is also exercised in CI. Real calibration and ret
 await aligned, honestly timestamped index data and settlement evidence. Current
 Kalshi documentation provides an authenticated CF Benchmarks data path requiring
 account entitlement; prospective collection or as-published history is needed to
-address receipt timing and revisions. See [evaluation and data access](window-forecasts.md).
+address receipt timing and revisions. See [evaluation and data access](forecasts.md#reference-index-window-forecasts).
 
 ## ADR-040 — Separate published rebate coverage from total program income
 
@@ -910,7 +910,7 @@ Accepted 2026-12-12. Use each venue's lifetime JSON for both the income split an
 volume denominator. Leave missing components unknown. Show the gap to daily profit
 because the CSV totals can differ and daily residual income cannot identify rebates.
 Keep rebates out of simulated fills until venue, tier and eligibility are evidenced.
-See [the comparison](research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses).
+See [the comparison](results/research-2026-12-12.md#do-lb-tradings-reported-rebates-cover-its-trading-losses).
 
 ## ADR-041 — Estimate prior BTC volatility from published fixing pairs
 
@@ -918,7 +918,7 @@ Accepted 2026-12-12. Use a bounded public listing for the preceding seven UTC
 days of KXBTC15M openings. Require consistent finalized settlements, compare
 adjacent fixings, and scale mean squared fractional moves by the discrete
 variance time of two sixty-sample averages. Default to complete weeks. After
-the [first observation](research-2026-12-12.md#bitcoin-volatility-from-settled-windows),
+the [first observation](results/research-2026-12-12.md#bitcoin-volatility-from-settled-windows),
 add explicit exploratory gap handling and corroborate numeric targets against
 both the strike and preceding settlement. Report missing closes. No return spans
 a gap. Short samples and changing volatility limit the estimate.
@@ -953,7 +953,7 @@ explicit missing-window policy. Report whether disagreements also occur beyond
 Result, 2026-12-12. The earlier week had only 29 pairs under the original
 wording. Preserve this failed coverage check. After inspecting the earlier
 outcomes add a separate diagnostic for a second pinned text and legacy
-resolution field. Keep it outside primary counts. See [results](cross-venue-windows.md).
+resolution field. Keep it outside primary counts. See [results](results/cross-venue-windows.md).
 
 ## ADR-043 — Target Python workers with optional PM2 supervision
 
@@ -961,7 +961,7 @@ Accepted 2026-12-12. Exercise a bounded offline Python job under PM2 in fork
 mode with one instance and no automatic restart. Preserve direct Python commands.
 Redis Streams become useful when multiple independent consumers share a live
 feed. Defer that operational dependency and EC2 deployment until timing,
-recovery and storage needs are measured. See [runtime and venues](research-runtime.md).
+recovery and storage needs are measured. See [offline replay under PM2](development.md#offline-btc-report-under-pm2).
 
 ## ADR-044 — Separate event inventory from removing bids
 
@@ -979,7 +979,7 @@ Actual rerouting, queues, adverse selection and venue costs remain unknown.
 Result, 2026-12-12. Event inventory with bids and offers increased fills at
 72.8% YES demand. A flat cost of half a cent reversed the ranking by modeled
 expected settlement value. Retain both routes for the next recorded-book
-comparison and leave the demo unchanged. See [the follow-up](research-2026-12-12.md#challenge-3-follow-up-on-inventory-and-routing).
+comparison and leave the demo unchanged. See [the follow-up](results/research-2026-12-12.md#challenge-3-follow-up-on-inventory-and-routing).
 
 ## ADR-045 — Reject ambiguous identifiers in both matching directions
 

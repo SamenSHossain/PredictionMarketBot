@@ -31,7 +31,7 @@ order, cash, exposure, and activity limits independently of the algorithm.
 An optional `--forecasts` file replaces the raw microprice with an independent
 timestamped YES probability. Smoothing, volatility, inventory, and fee rules still
 apply. A stale/unavailable forecast pauses quoting; it does not silently switch
-back to the book model. See [forecast schema](research-workflow.md).
+back to the book model. See [forecast schema](forecasts.md#supply-actual-model-inputs).
 
 ## Work through an example
 
@@ -126,7 +126,7 @@ information. It may quote behind competitors or attract better-informed traders.
 The next evidence needed is fill rate, inventory paths, fees, and price movement
 after fills, evaluated over a meaningful dataset. Streaming data and independent
 forecasts are improvements motivated by that evidence, not assumptions of profit.
-The [maker research workflow](maker-research.md) now collects real books/trades
+The [maker research workflow](experiments.md#capture-and-replay-one-market) now collects real books/trades
 without credentials and simulates the same quoting policy offline.
 
 ## Verified demo run
@@ -166,45 +166,16 @@ Prints from inside the previous book HTTP read are excluded with `response_overl
 the quote/cancel state for that earlier instant cannot be reconstructed from a later
 decision. Such exclusions count as data-quality limitations, not evidence of no risk.
 
-## A fixed exit per fill (studied; offered offline as an optional floor)
+## Fixed exits in offline research
 
-A variant of market making that was described to us rests an exit for every fill a
-set threshold away: buy at b and at once rest a sale at b + θ, or the mirror image.
-In this maker the opposite quote already is the exit, and by default its price
-follows the reference and the inventory skew, not the entry price. Tying the exit to
-the entry was measured on public tapes in `studies/lbtrading/round_trips.py`
-(ADR-034); the offline maker offers it only as the optional floor described below
-(ADR-035). On 48 settled Ether and Solana 15-minute markets a fixed
-exit one, two or five cents from every maker fill between 10¢ and 90¢ lost money under
-each queue assumption, and for 41% of the contracts whose one-cent exit was reached
-the market had already traded beyond it. On ten Bitcoin markets, which traded far more
-contracts, the result turned on the exit's place in its queue. In the replay's most
-generous case, picked after the single settings had been seen, trips of up to 10
-contracts whose exit was already resting first in its queue when the entry filled made
-+0.48¢ per contract (+0.33 to +0.60). For all entries together, with 100 contracts
-ahead no setting showed a gain that could be told from zero, and from 1,000 contracts
-back the exit lost 0.7¢ to 2.1¢ under every setting. The books read afterwards held a
-median of 6,300 contracts at the best Bitcoin price, which would put a new order near
-the back. On 25 other 15-minute series (metals, energy, currencies, Treasury yields,
-the S&P 500 and six more coins) the same exit lost in every series at the place in its
-queue that the series' books would give a new order, and at the default settings at
-the front of the queue as well. Those were other traders' fills replayed with a blind
-rule, so they say nothing about this maker's own quotes.
+A fixed exit uses each simulated entry price to set an exit target. The regular
+maker instead uses its reference price and inventory skew. The optional
+[per-fill exit floor](experiments.md#optional-per-fill-exit-floor) covers the
+offline settings and accounting (ADR-035). The demo runner only supports the
+regular maker policy.
 
-The offline maker now offers that threshold as an optional floor on risk-reducing
-quotes, off by default (`exit_floor`, `exit_release`; ADR-035). It is the opposite of
-`inventory_edge_relief`: the relief accepts a worse exit to shorten the time at risk,
-the floor waits for a better one. The exit of an open simulated buy at b is priced at
-b + θ or beyond while fair value is no more than the release distance below b; past
-that the exit follows the planner, and the test is repeated every round, so the floor
-returns if fair value recovers. The exit leg closes only the buys its price clears and
-no more than they hold; a close by an order the floor never priced, such as a buy
-opened and closed between two planning rounds, is reported as `unchecked` and can lock
-less. The demo runner refuses a floor because it does not pair its
-fills into open buys. Its comparison with the inventory-skew exit on recorded books,
-experiment 5, is section 7 of the [2026-12-10 research note](research-2026-12-10.md): on
-48 markets of one evening the floor could not be told from the skew exit, and with
-quotes at the best bid and ask it lost about half a dollar a market less than without
-it; neither made money. Section 6's blind exit, replayed on the same markets, lost too
-at the places in the queue where most of the maker's exits stood, and none of the seven
-maker cases of section 7 beat it by a margin the data can show.
+The [round-trip tape study](results/research-2026-12-10.md#6-micro-round-trips-added-2026-12-11)
+found that the results depended on queue position. The subsequent
+[recorded-book comparison](results/research-2026-12-10.md#7-experiment-5-the-exit-floor-on-recorded-books-added-2026-12-12)
+tested it against the inventory-skew exit on 48 markets. Neither configuration
+made money on that sample.

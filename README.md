@@ -24,11 +24,11 @@ These checks need no account or `.env`. See the [development guide](docs/develop
 | Task | Entry point | Guide |
 | --- | --- | --- |
 | Record and compare active Kalshi markets | `make research SAMPLES=120 MARKETS=2` | [Maker experiments](docs/experiments.md) |
-| Replay a book capture | `python -m kalshiquant.cli backtest-maker` | [Maker research](docs/maker-research.md) |
-| Evaluate threshold forecasts | `python -m kalshiquant.cli evaluate` | [Threshold workflow](docs/research-workflow.md) |
-| Compare timed window forecasts with market prices | `studies/lbtrading/window_evaluate.py` | [Window forecasts](docs/window-forecasts.md) |
+| Replay a book capture | `python -m kalshiquant.cli backtest-maker` | [Maker research](docs/experiments.md#capture-and-replay-one-market) |
+| Evaluate threshold forecasts | `python -m kalshiquant.cli evaluate` | [Threshold workflow](docs/forecasts.md#threshold-paper-entry) |
+| Compare timed window forecasts with market prices | `studies/lbtrading/window_evaluate.py` | [Window forecasts](docs/forecasts.md#reference-index-window-forecasts) |
 | Record, replay and score both sides of a game | `studies/lbtrading/event_capture.py`, `event_replay.py`, `event_score.py` | [Paired game replay](docs/event-replay.md) |
-| Browse paired replay reports | `make dashboard` after configuring the local run list | [Dashboard setup](docs/research-runtime.md#paired-replay-dashboard) |
+| Browse paired replay reports | `make dashboard` after configuring the local run list | [Dashboard setup](docs/development.md#paired-replay-dashboard) |
 | Preview quotes or run bounded demo sessions | `python -m kalshiquant.cli quote-plan`, `demo-make` | [Market making](docs/market-making.md), [demo execution](docs/demo-execution.md) |
 
 For direct Python commands, activate `.venv` or use `.venv/bin/python`.
@@ -39,7 +39,7 @@ The shorter run above requests 120 observations per market.
 The dashboard listens at `http://127.0.0.1:8765/`. Its run list selects saved
 replay summaries and optional settlement scores. The viewer shows capture
 quality, exposure, simulated P&L and break-even credit by stress. Use PM2
-for local supervision. See the [runtime and venue guide](docs/research-runtime.md).
+for local supervision. See the [runtime and venue guide](docs/development.md#paired-replay-dashboard).
 
 ## Project map
 

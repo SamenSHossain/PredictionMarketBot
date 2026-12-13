@@ -67,8 +67,8 @@ remove that directory's `STOP` file locally only when resuming is intended. A st
 cannot retract a request already in flight; cancellation and broker-side expiry
 remain necessary. Cancellation stays available during a stop or fill-read failure.
 
-The forecast bridge uses the [forecast schema](research-workflow.md). It reads one
-demo book, uses a forecast available at that observation time, applies the research
+The forecast bridge uses the [forecast schema](forecasts.md#supply-actual-model-inputs).
+It reads one demo book, uses a forecast available at that observation time, applies the research
 fee/slippage policy, and submits at most one one-contract IOC order. The five-second
 book-observation lifetime and 300-second forecast lifetime are checked again just
 before submission, after preflight. It does not run in the background. REST reads

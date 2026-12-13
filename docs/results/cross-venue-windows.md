@@ -61,7 +61,7 @@ No matching rule was widened. See ADR-042 for the order of decisions.
 
 ## Reproduce
 
-The [Kalshi snapshot](window-forecasts.md#btc-volatility-from-public-settlements)
+The [Kalshi snapshot](../forecasts.md#btc-volatility-from-public-settlements)
 and [Polymarket Gamma](https://docs.polymarket.com/api-reference/markets/list-markets)
 snapshots were retrieved with keyless HTTPS reads. All 28 Gamma requests
 succeeded. Local data is ignored by Git. To replay a saved week run the last

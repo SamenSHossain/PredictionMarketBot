@@ -71,7 +71,7 @@ The research dashboard reads a small manifest and projects version 1 paired repl
 summaries into a read-only API. Optional settlement scores must match the exact
 summary hash, event and case totals. It preserves capture status and refreshes
 from disk on each API request. The HTTP listener and its PM2 definition use a
-separate process from collection and execution. See [dashboard setup](research-runtime.md#paired-replay-dashboard).
+separate process from collection and execution. See [dashboard setup](development.md#paired-replay-dashboard).
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
@@ -112,8 +112,8 @@ The first four commands use `.env` from the current working directory; existing
 environment variables win. Defaults select demo. See the [development guide](development.md#public-market-listings)
 for explicit real-market public-data endpoint overrides. Research commands do not
 use API keys. Authenticated demo commands require separate demo credentials.
-See [research workflow](research-workflow.md) for forecast schemas, fee assumptions,
-simulation rules, and an executable synthetic example.
+See [threshold paper entry](forecasts.md#threshold-paper-entry) for the forecast
+schema, fee assumptions, simulation rules and a synthetic example.
 
 Recorder limits: 1–10,000 attempts; a finite pause of 1–3,600 seconds between
 attempts. Default: 10 attempts and a 5-second pause. The pause starts after each
@@ -212,7 +212,8 @@ into open buys and refuses a floor.
 Ten-second markouts require a valid read within five further seconds and no intervening
 recorded gap. Missed, gap-affected and still-pending checks stay null and are counted
 separately, preventing stale observations from looking like timely measurements.
-See [maker research](maker-research.md) for exact defaults and known fill-model biases.
+See [maker fill assumptions](experiments.md#how-the-maker-simulator-fills-orders)
+for defaults and known biases.
 
 REST polling misses changes between samples. Recorded quotes do not establish
 queue priority, executable volume, fills, trade direction, or realized returns.
@@ -321,12 +322,12 @@ python3 studies/lbtrading/all_markets.py confirm data/exp6/report.json data/exp6
 ```
 
 The scripts use keyless GETs only and write under the Git-ignored `data/` folder.
-See [window forecasts](window-forecasts.md) for volatility collection, explicit gap
-handling, forecast generation and archived evaluation. The evaluator checks
+See [window forecasts](forecasts.md#reference-index-window-forecasts) for volatility
+collection, explicit gap handling, forecast generation and archived evaluation. The evaluator checks
 the model backtest's forecast hash against the generated scoring input.
-The [settlement comparison](cross-venue-windows.md) uses the verified Kalshi
+The [settlement comparison](results/cross-venue-windows.md) uses the verified Kalshi
 week plus a separate plan, raw Gamma responses and receipts. The optional
-[PM2 job](research-runtime.md) runs its offline report in a single Python process.
+[PM2 job](development.md#offline-btc-report-under-pm2) runs the offline report in a single Python process.
 PM2 also supervises the separate dashboard. Redis and EC2 are deferred (ADR-043,
 ADR-049).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
@@ -403,7 +404,7 @@ report: drawn as the same kind of stratum, read with a lower quantile above zero
 same `places.json`, and Holm over all of the period's leads at 0.025, a lead not read
 there entering with p = 1.
 Results, verification status and limits are in
-[the 2026-12-10 research note](research-2026-12-10.md).
+[the 2026-12-10 research note](results/research-2026-12-10.md).
 
 ## Next implementation boundaries
 
