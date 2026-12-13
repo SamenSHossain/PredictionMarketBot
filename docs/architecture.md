@@ -114,7 +114,15 @@ An opt-in schedule creates checkpoints between jobs under the worker's
 existing lock. It persists the latest attempt and the last successful
 checkpoint in an atomic status file per namespace. A failed checkpoint
 does not stop job processing. The Jobs page reads a summary of the
-status without exposing the archive directory.
+status without exposing the archive directory. The checkpoint status stays
+visible in the Jobs view when Redis is unavailable.
+
+The [archive inventory](development.md#inspect-the-archive-and-plan-retention)
+reads saved checkpoint metadata without Redis. Its optional retention plan
+compares verified checkpoints within each namespace and requires a newer
+retained copy of every listed path, file hash and job submission in a
+candidate. The plan protects backups that contain unlisted files or have
+no single newer copy. Inventory and planning leave the archive untouched.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.

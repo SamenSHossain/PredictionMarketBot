@@ -82,17 +82,18 @@ async function load(page) {
   requesting = true;
   for (const id of ["refresh", "state", "first", "next"]) $(id).disabled = true;
   $("load-status").textContent = "Loading jobs…";
+  setCheckpoint(null);
   try {
     const params = new URLSearchParams();
     if (page) params.set("cursor", page);
     if ($("state").value) params.set("state", $("state").value);
     const response = await fetch("/api/jobs?" + params, { cache: "no-store" });
     const payload = await response.json();
+    setCheckpoint(payload.checkpoint);
     if (!response.ok) throw new Error(payload.error ?? "Job view unavailable.");
     cursor = page;
     nextCursor = payload.next_cursor;
     setMetrics(payload.queue);
-    setCheckpoint(payload.checkpoint);
     setJobs(payload.jobs);
     $("load-status").textContent = payload.jobs.length
       ? payload.jobs.length + (payload.jobs.length === 1 ? " job on this page." : " jobs on this page.")

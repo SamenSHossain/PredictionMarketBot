@@ -1164,3 +1164,18 @@ Failure stays separate from job processing. Expose status through the
 local CLI and Jobs page without sharing archive paths in the dashboard.
 Each successful checkpoint is a full copy. Archive location and retention
 remain operator choices.
+
+## ADR-056 — Inventory checkpoint storage before selecting retention candidates
+
+Accepted 2026-12-13. Provide read-only archive inventory and an optional
+retention plan. A metadata scan measures logical bytes from manifest files.
+Retention verifies their hashes before comparing snapshots. Preserve the
+requested newest verified restore points per namespace. Only list an older
+checkpoint as a candidate when one newer retained copy contains all of its
+listed bytes and original job submissions. Preserve checkpoints with extra
+files or failed verification. This protects evidence that may have been
+removed from the live runtime. Deletion remains an operator decision.
+
+Keep the saved checkpoint status visible in the Jobs page during Redis
+failures. Retain the HTTP unavailable status for the queue and project
+only the local checkpoint timing and state.

@@ -7,7 +7,7 @@ from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 from redis.retry import Retry
 
-from apps.backend.worker import JOB_STATES, Queue
+from apps.backend.worker import JOB_STATES, Queue, worker_active
 from apps.backend.scheduled_worker import display_status
 
 VISIBLE_FIELDS = ('id', 'state', 'queued_at', 'started_at', 'finished_at', 'attempts', 'cases', 'report', 'error')
@@ -45,7 +45,12 @@ class JobView:
                 health = queue.health()
                 page = queue.jobs_page(cursor, 25, state)
         except (RedisError, OSError, ValueError, KeyError, TypeError):
-            return 503, {'error': 'Research queue unavailable. Check Redis and the worker settings.'}
+            try:
+                running = worker_active(self.root.resolve())
+            except OSError:
+                running = None
+            return 503, {'error': 'Research queue unavailable. Check Redis and the worker settings.',
+                         'checkpoint': display_status(self.root, self.namespace, running)}
         jobs = [{key: job[key] for key in VISIBLE_FIELDS if key in job} for job in page['jobs']]
         return 200, {**page, 'jobs': jobs, 'queue': health,
                      'checkpoint': display_status(self.root, self.namespace, health['worker_lock_held'])}

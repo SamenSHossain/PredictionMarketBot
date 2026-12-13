@@ -82,7 +82,7 @@ def display_status(root, namespace, worker_running, *, now=None):
     success = record['last_success']
     attempt = record['last_attempt']
     state = attempt['state']
-    if state == 'running' and not worker_running:
+    if state == 'running' and worker_running is False:
         state = 'interrupted'
     if state == 'success' and now > datetime.fromisoformat(success['finished_at']) + timedelta(
             seconds=record['interval_seconds']):

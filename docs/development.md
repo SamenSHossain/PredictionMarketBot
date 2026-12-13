@@ -309,10 +309,31 @@ environment. For an interval change within scheduled mode, use
 Redis port, queue namespace, and worker root when changing the schedule.
 
 The Jobs page shows the last successful checkpoint time and reports failed,
-interrupted, or overdue attempts separately from queue health. The
-`--status` command reads the saved details without Redis. Successful
-checkpoints use the same format and verification command as manual ones.
-The worker leaves prior checkpoints in place. It does not prune old backups.
+interrupted, or overdue attempts separately from queue health. The page
+still shows saved checkpoint status during a Redis outage. The `--status`
+command reads the full receipt without Redis. Successful checkpoints use
+the same format and verification command as manual ones.
+
+### Inspect the archive and plan retention
+
+The inventory reports checkpoint ages, logical bytes listed in the manifests,
+and free disk space. It reads metadata by default. Use `--verify` to read all
+listed files and check their contents.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m apps.backend.archive "$KQ_BACKEND_CHECKPOINT_DIR"
+PYTHONPATH=src .venv/bin/python -m apps.backend.archive "$KQ_BACKEND_CHECKPOINT_DIR" --keep-last 3
+```
+
+`--keep-last` verifies the archive and prepares a dry-run plan. Keep an
+archive directory dedicated to one runtime. The plan keeps at least the
+requested number of recent verified checkpoints per namespace. It only
+marks an older checkpoint as a candidate if a newer retained checkpoint
+contains every listed file with the same bytes and the same job submissions.
+It preserves checkpoints with unique inputs, extra files, or failed
+verification. Invalid checkpoints are listed separately and cause a nonzero
+exit. The command changes no files. Review the candidate list, recovery
+dates and your off-host copies before managing retention.
 
 ## Future infrastructure
 
