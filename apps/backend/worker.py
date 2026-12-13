@@ -76,7 +76,7 @@ def read_configuration(path):
 
 
 class Queue:
-    def __init__(self, redis, namespace, root):
+    def __init__(self, redis, namespace, root, *, bind=True):
         if not IDENTIFIER.fullmatch(namespace):
             raise JobError('Invalid queue namespace')
         self.redis = redis
@@ -84,8 +84,12 @@ class Queue:
         self.stream = f'kq:{namespace}:jobs:v1'
         self.jobs = f'{self.stream}:states'
         root_key = f'{self.stream}:root'
-        redis.set(root_key, str(self.root), nx=True)
-        if redis.get(root_key) != str(self.root):
+        if bind:
+            redis.set(root_key, str(self.root), nx=True)
+        current_root = redis.get(root_key)
+        if current_root is None:
+            raise JobError('The queue namespace has not been initialized')
+        if current_root != str(self.root):
             raise JobError('Queue namespace is bound to another local artifact directory')
 
     def path(self, name, suffix='.jsonl'):

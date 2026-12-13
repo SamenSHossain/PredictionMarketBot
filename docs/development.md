@@ -198,8 +198,24 @@ Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
 worker process interruptions and Redis restarts with persisted state.
 Host or disk-loss recovery and automatic cleanup of terminal job status
-and reports are open work. The dashboard continues to render saved paired
-game reports through its own run list.
+and reports are open work.
+
+### Jobs in the dashboard
+
+After initializing the queue with `worker.py health` or starting the worker,
+launch the dashboard with the same backend environment:
+
+```bash
+KQ_DASHBOARD_BACKEND=1 make dashboard
+# Or start the supervised viewer
+KQ_DASHBOARD_BACKEND=1 pm2 start ecosystem.dashboard.config.js
+```
+
+Open `http://127.0.0.1:8765/jobs`. The Jobs view displays queue health, state
+filters, pending deliveries and the relative path of a finished report.
+Refresh to read a new snapshot. Queues remain CLI-managed. The optional
+view reads Redis without creating a namespace and only serves status
+fields. The paired replay page still uses its own local run list.
 
 To run the Redis integration test against a dedicated test instance:
 

@@ -1108,3 +1108,14 @@ A scan page supports filtering and local ordering. It can show duplicates
 while the hash changes. Use the filesystem lock to report worker ownership
 and pending delivery count to diagnose interrupted work. This keeps the
 first operations surface local and avoids a write-enabled web interface.
+
+## ADR-052 — Inspect the worker through the local dashboard
+
+Accepted 2026-12-12. Add an explicitly enabled Jobs page to the loopback
+dashboard. Reuse the CLI's queue health and paged scans. Require an existing
+namespace bound to the same artifact directory. Return status fields and
+relative report locations without serving job files. Keep submission,
+worker control and artifact access in the local CLI and filesystem.
+
+Use a short Redis timeout and return an unavailable state if the job view
+cannot connect. The file-backed replay view stays independently usable.

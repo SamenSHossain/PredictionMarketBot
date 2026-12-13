@@ -31,7 +31,7 @@ See [project status](status.md) for the current handoff.
 | `market_maker.py` | Pure two-sided quotes: external liquidity, smoothed reference, volatility, inventory, fees; the pure exit-floor rule |
 | `maker_runner.py` | Finite demo quote sessions, replacement, exclusive writer lease, telemetry, and cleanup |
 | `cli.py` | Arguments, settings, command dispatch, JSON output, exit status |
-| `apps/research/` | Loopback HTTP API and browser dashboard for explicitly configured replay summaries and matching settlement scores |
+| `apps/research/` | Loopback API and browser dashboard for paired replays and optional read-only Redis job inspection |
 | `apps/backend/` | Local Redis job submission and status, plus one offline comparison worker with crash recovery |
 
 Online path: CLI -> configuration -> public market-data adapter -> normalization -> local storage.
@@ -90,6 +90,11 @@ worker checks the hashes reported by the simulator against the queued inputs
 before publishing success. Existing jobs without file names use the original
 default configuration. Job inspection reports the worker lock and delivery
 counts separately from stored job records.
+
+The optional dashboard Jobs view uses the same queue health and paging logic
+as the CLI. Its response limits fields to status, timing and report paths.
+The viewer requires an existing namespace and never binds one. Redis
+unavailability affects the Jobs route independently of the replay artifacts.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.

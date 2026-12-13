@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Research Jobs · KalshiQuant</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/jobs.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="wordmark">Kalshi<span>Quant</span></span>
+      <nav class="view-switcher" aria-label="Console">
+        <a href="/">Replays</a>
+        <a href="/jobs" aria-current="page">Jobs</a>
+      </nav>
+      <span class="local"><span aria-hidden="true"></span>Local · Read only</span>
+    </div>
+  </header>
+  <main>
+    <div class="page-header">
+      <div>
+        <h1>Research jobs</h1>
+        <p>Inspect the worker, queue and offline comparison results.</p>
+      </div>
+      <button id="refresh" type="button">Refresh data</button>
+    </div>
+    <p id="load-status" role="status">Loading jobs…</p>
+    <section class="job-panel" id="jobs-panel" aria-label="Job history" hidden>
+      <dl class="metrics" id="queue-metrics"></dl>
+      <p class="notice" id="queue-notice" hidden></p>
+      <div class="results-header">
+        <h2>Job history</h2>
+        <label for="state">State
+          <select id="state">
+            <option value="">All</option>
+            <option value="queued">Queued</option>
+            <option value="running">Running</option>
+            <option value="completed">Completed</option>
+            <option value="failed">Failed</option>
+          </select>
+        </label>
+      </div>
+      <div class="table-scroll" role="region" tabindex="0" aria-label="Job history table">
+        <table class="job-table">
+          <thead><tr>
+            <th scope="col">Job ID</th><th scope="col">State</th><th scope="col">Submitted (UTC)</th>
+            <th scope="col">Attempts</th><th scope="col">Result</th>
+          </tr></thead>
+          <tbody id="jobs"></tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <button id="first" type="button">First page</button>
+        <button id="next" type="button">Next page</button>
+      </div>
+      <p class="footnote">Pages follow the Redis scan. Rows are ordered by submission time within each page.</p>
+    </section>
+  </main>
+</body>
+</html>
