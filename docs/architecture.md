@@ -111,9 +111,11 @@ namespace. Outstanding deliveries re-enter the stream in order. Previously
 published result markers remain available for acknowledgement recovery.
 The manifest includes attempt directories so empty failed attempts survive
 restore. Earlier manifests remain readable.
-Checkpoint creation and restore flush copied files and directory entries
-before reporting a successful publication. Restore publishes Redis state
-after the copied artifact directory has been flushed.
+Checkpoint creation and restore flush copied files and directory entries,
+including any newly created destination ancestors, before reporting a
+successful publication. Restore publishes Redis state after the copied
+artifact directory has been flushed. Redis rejects publication if another
+process initializes the destination namespace during the copy.
 Operators can require an implementation and default-configuration match for
 unfinished work before restore publishes the queue. Already-published jobs
 can be acknowledged independently of the current implementation.

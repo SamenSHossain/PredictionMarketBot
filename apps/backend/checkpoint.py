@@ -71,6 +71,18 @@ def fresh_directory(path):
     return path
 
 
+def prepare_destination_parent(path):
+    """Persist the entries for destination parents created by this operation."""
+    missing = []
+    ancestor = path
+    while not ancestor.exists():
+        missing.append(ancestor)
+        ancestor = ancestor.parent
+    path.mkdir(parents=True, exist_ok=True)
+    for directory in missing:
+        sync_directory(directory.parent)
+
+
 def publish(stage, destination):
     def scan_failed(error):
         raise error
@@ -266,7 +278,7 @@ def create_locked_checkpoint(queue, namespace, destination, *, previous=None, re
         reused = reuse_checkpoint(queue, snapshot, destination.parent, previous)
         if reused is not None:
             return reused
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    prepare_destination_parent(destination.parent)
     reserve = archive_space_budget(destination.parent, reserve_bytes) if reserve_bytes else None
     with TemporaryDirectory(dir=destination.parent, prefix='.checkpoint-') as scratch:
         stage = Path(scratch).resolve() / 'snapshot'
@@ -377,7 +389,7 @@ def restore_checkpoint(redis, namespace, destination, source, expected=None, *, 
         raise JobError('Restore outside the checkpoint directory')
     if redis.exists(stream, states, binding):
         raise JobError('Choose a new Redis namespace for restore')
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    prepare_destination_parent(destination.parent)
     with TemporaryDirectory(dir=destination.parent, prefix='.restore-') as scratch:
         stage = Path(scratch).resolve() / 'artifacts'
         stage.mkdir(mode=0o700)

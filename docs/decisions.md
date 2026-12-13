@@ -1207,6 +1207,9 @@ reporting success. Publish restored Redis keys only after filesystem
 publication and synchronization. Test an injected sync failure and
 retain the copied files if it happens after the rename. This does not
 change the Redis service's own persistence settings.
+Flush newly created destination ancestors as well so a successful copy can
+be reached through a newly created archive path. A restore racing with a
+new live queue preserves that queue and keeps the copied files for inspection.
 
 Provide an explicit resume preflight before operational restore. Validate
 the checkout against saved implementation hashes and the default experiment

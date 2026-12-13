@@ -19,7 +19,7 @@ except ImportError:
     Redis = None
 else:
     from apps.backend.checkpoint import copy_runs, create_checkpoint, create_locked_checkpoint, read_checkpoint, restore_checkpoint
-    from apps.backend.checkpoint import resume_readiness, verify_files
+    from apps.backend.checkpoint import publish, resume_readiness, sync_directory, verify_files
     from apps.backend.worker import JobError, Queue, audit_report, namespace_keys, run_job, worker_lock
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -204,6 +204,51 @@ class RedisCheckpointTests(unittest.TestCase):
                 self.restore()
         self.assertTrue(self.destination.is_dir())
         self.assertEqual(self.redis.exists(*namespace_keys(self.target)), 0)
+
+    def test_new_destination_ancestors_are_synced_before_publication(self):
+        self.queue.submit(self.capture.name, 'queued')
+        self.create()
+
+        def fail_at_existing_ancestor(path):
+            if path == self.base:
+                raise OSError('synthetic ancestor sync failure')
+            sync_directory(path)
+
+        archive = self.base / 'new-archive' / 'nested' / 'backup'
+        recovery = self.base / 'new-recovery' / 'nested' / 'artifacts'
+        with patch('apps.backend.checkpoint.sync_directory', side_effect=fail_at_existing_ancestor):
+            with self.assertRaisesRegex(OSError, 'ancestor sync failure'):
+                create_checkpoint(self.redis, self.namespace, self.root, archive)
+            with self.assertRaisesRegex(OSError, 'ancestor sync failure'):
+                restore_checkpoint(self.redis, self.target, recovery, self.snapshot)
+        self.assertFalse(archive.exists())
+        self.assertFalse(recovery.exists())
+        self.assertEqual(self.redis.exists(*namespace_keys(self.target)), 0)
+        restore_checkpoint(self.redis, self.target, recovery, self.snapshot, require_resumable=True)
+        self.assertEqual(Queue(self.redis, self.target, recovery, bind=False).health()['queued_deliveries'], 1)
+
+    def test_restore_preserves_a_live_queue_initialized_during_publication(self):
+        self.queue.submit(self.capture.name, 'archived')
+        self.create()
+        live_root = self.base / 'live'
+        (live_root / 'inputs').mkdir(parents=True)
+        shutil.copyfile(EXAMPLE, live_root / 'inputs/synthetic.jsonl')
+
+        def publish_with_competing_submission(stage, destination):
+            publish(stage, destination)
+            live_queue = Queue(self.redis, self.target, live_root)
+            live_queue.submit(self.capture.name, 'live')
+
+        with patch('apps.backend.checkpoint.publish', side_effect=publish_with_competing_submission):
+            with self.assertRaisesRegex(JobError, 'namespace changed'):
+                self.restore()
+        self.assertTrue((self.destination / 'inputs' / self.capture.name).is_file())
+        live_queue = Queue(self.redis, self.target, live_root, bind=False)
+        self.assertEqual(live_queue.health()['job_records'], 1)
+        self.assertEqual(live_queue.health()['queued_deliveries'], 1)
+        live_queue.start()
+        completed = run_job(live_queue, *live_queue.next_job())
+        self.assertEqual((completed['id'], completed['state']), ('live', 'completed'))
 
     def test_strict_restore_refuses_code_mismatch_and_preserves_archival_restore(self):
         job = self.queue.submit(self.capture.name, 'queued')

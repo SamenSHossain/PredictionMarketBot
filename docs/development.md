@@ -285,9 +285,10 @@ result can be acknowledged without rerunning its original implementation.
 Historical report paths inside
 saved summaries remain as originally recorded. Report locations in job
 status stay relative to the new root. If Redis changes during publication,
-the command fails and leaves the copied tree for inspection. Checkpoint
-creation and restore flush the staged files, directories and publication
-entries. A filesystem sync error stops publication of restored Redis state.
+the command fails, preserves the existing queue, and leaves the copied tree
+for inspection. Checkpoint creation and restore flush the staged files,
+directories, and any newly created destination ancestors. A filesystem sync
+error stops publication of restored Redis state.
 These checks do not replace an off-host copy or test physical power loss.
 Checkpoint verification itself runs without Redis.
 
