@@ -17,6 +17,24 @@ is needed offline. An installed `kalshiquant` command is available after activat
 `.venv`; the Makefile uses that environment directly. `make help` lists entry points.
 Select a Python with `make setup PYTHON=python3.11`.
 
+## Public market listings
+
+`list-markets`, `snapshot`, and `record` default to demo. They read literal
+`KEY=value` settings from `.env` in the working directory. Environment variables
+take precedence. For keyless production listings or snapshots, use a separate
+shell with these endpoint settings.
+
+```bash
+export KQ_ENV=production
+export KALSHI_REST_BASE_URL=https://external-api.kalshi.com/trade-api/v2
+export KALSHI_WS_BASE_URL=wss://external-api-ws.kalshi.com/trade-api/ws/v2
+.venv/bin/python -m kalshiquant.cli list-markets --limit 5
+```
+
+Pass the returned cursor to `list-markets --cursor` for the next page. For
+book and trade experiments, `make research` and `collect-live` use public
+production directly. See [maker research](maker-research.md).
+
 ## Algorithm work
 
 `market_maker.py` is the pure algorithm also used in demo. `research_quotes.py`
@@ -43,6 +61,10 @@ configuration validation and chronology. Synthetic tests verify behavior, not pr
 
 ## Team workflow
 
+Use [project status](status.md) for the current research and application handoff.
+Update that page when a result, capability or blocker changes. Link to the
+relevant guide or decision for the evidence and reproduction steps.
+
 Keep code, tests, experiment settings and decisions in Git. Keep `.env`, keys and
 captured data out. Each teammate can collect different periods and share selected
 public-data captures through an agreed private channel, subject to venue data terms.
@@ -60,8 +82,9 @@ messages are not automatic commits.
 
 ## Checks
 
-GitHub Actions runs offline tests and a synthetic experiment on Linux/macOS and
-Python 3.11/3.14. Actions use verified release commit pins and read-only permissions.
+GitHub Actions is configured to run offline tests, a synthetic maker comparison,
+and a synthetic forecast evaluation on Linux/macOS and Python 3.11/3.14.
+Actions use release commit pins and read-only permissions.
 CI needs no account secrets, collects no live data and sends no orders. The matrix
 is configured here; hosted success is unverified until actual Actions runs pass.
 

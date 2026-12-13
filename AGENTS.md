@@ -1,21 +1,20 @@
 # Project working instructions
 
-- Read `docs/architecture.md` and `docs/decisions.md` before changing module boundaries
-  or recorded data formats. Keep architecture, usage examples, and decision status
-  aligned with the implemented behavior. Add a dated decision entry for material changes.
-- The user authorizes larger implementation slices while keeping changes reviewable. After each
-  completed slice, report what changed, how it was verified, and a suggested commit
-  message. Supply messages; create commits only when the user requests commits.
-- The user handles legal and religious review locally. Continue authorized development
-  without repeatedly asking about that review. Do not assert Shariah compliance or
-  profitability without supporting evidence. Authenticated execution is demo-only;
-  production endpoints must remain blocked in that adapter.
-- Keep secrets out of source, logs, and chat. Public REST research currently needs
-  no credentials. For future authenticated development, use local configuration paths
-  rather than asking the user to paste private keys.
-- Use synthetic data for offline tests. State whether live connectivity was actually
-  verified. Preserve failed observations and explicit uncertainty in research results.
-- Run checks appropriate to a change. Current suite:
-  `PYTHONPATH=src .venv/bin/python -W error::ResourceWarning -m unittest discover -s tests -v`.
-  Install `.[execution]` in the local virtual environment to run signing tests.
-  Also run `git diff --check` before reporting a completed slice.
+- Start with [project status](docs/status.md) when resuming work or choosing the
+  next task. Use its links for the relevant study or runtime. Use [README](README.md)
+  for setup and entry points.
+- Read [architecture](docs/architecture.md) and [decisions](docs/decisions.md) before
+  changing module boundaries or recorded data formats. Keep usage docs aligned with
+  behavior, add a dated entry for material decisions, and update project status
+  when findings, capabilities or blockers change.
+- Authenticated execution is demo-only. Keep production endpoints blocked in that
+  adapter. The user handles legal and religious review locally. Continue authorized
+  work without repeating requests for that review. Claims about Shariah compliance
+  or profitability require supporting evidence.
+- Keep credentials out of source, logs and chat. Public REST research is keyless.
+  Use local configuration paths for private keys. Use synthetic data offline.
+  Preserve failed observations and uncertainty, and state what live checks ran.
+- Install the `.[execution]` extra with `make setup` for signing tests. Run
+  `make check` or the appropriate targeted checks plus `git diff --check`.
+- Keep implementation slices reviewable. After a slice, report changes, verification
+  and a suggested commit message. Create commits only when the user requests them.

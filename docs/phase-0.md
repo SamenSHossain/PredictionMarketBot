@@ -1,7 +1,8 @@
 # Phase 0: Local Foundation
 
-Status: foundation complete; the first read-only market-data slice is also implemented.
-See the [README](../README.md) for current commands, research boundaries, and next steps.
+This note records the original foundation phase. For current status, including
+demo execution and the research dashboard, see [project status](status.md).
+Current setup and commands are in the [README](../README.md).
 
 Phase 0 keeps the system local and cheap. It creates the project boundaries we need before
 market data, pricing, or sandbox execution are added.
@@ -41,5 +42,5 @@ Implemented: a read-only Kalshi market-data client:
 3. Normalize YES bid and YES ask.
 4. Log the normalized result.
 
-The current research direction prioritizes recording/replay and a written evaluation
-hypothesis. Religious review is pending; authenticated execution is outside the current scope.
+The next planned work at the end of Phase 0 was recording, replay, and a
+written evaluation hypothesis. Authenticated execution came in a later phase.

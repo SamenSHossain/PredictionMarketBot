@@ -4,6 +4,7 @@ Last updated: 2026-12-12. Working implementation, not a production trading syste
 See [decisions](decisions.md) for the reasons behind these choices.
 Repository [working instructions](../AGENTS.md) require these records and the usage
 examples to stay aligned with future code changes.
+See [project status](status.md) for the current handoff.
 
 ## Module boundaries
 
@@ -108,7 +109,7 @@ PYTHONPATH=src python3 -m kalshiquant.cli evaluate examples/threshold-recording.
 ```
 
 The first four commands use `.env` from the current working directory; existing
-environment variables win. Defaults select demo. See the [README](../README.md)
+environment variables win. Defaults select demo. See the [development guide](development.md#public-market-listings)
 for explicit real-market public-data endpoint overrides. Research commands do not
 use API keys. Authenticated demo commands require separate demo credentials.
 See [research workflow](research-workflow.md) for forecast schemas, fee assumptions,
