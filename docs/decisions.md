@@ -1091,3 +1091,20 @@ Terminal state has no automatic retention limit. Revisit storage,
 backups and claim fencing before introducing multiple hosts or live feed
 consumers. The public capture, strategy, and authenticated demo paths are
 separate from this worker.
+
+## ADR-051 — Bind configurable comparisons to input hashes
+
+Accepted 2026-12-12. Let researchers submit one saved capture with an optional
+validated experiment JSON and, in recorded-fee mode, one fee JSON. All named
+files resolve inside the runtime inputs directory. Preserve the default spec
+for jobs submitted before this change. Hash the exact configuration bytes
+consumed by validation and check the simulator's capture, implementation and
+fee hashes before declaring success. Preserve any report that fails the check
+inside its attempt directory.
+
+Expose paged job history and a queue health snapshot through the CLI. Use
+Redis scan cursors for browsing rather than maintaining a second index.
+A scan page supports filtering and local ordering. It can show duplicates
+while the hash changes. Use the filesystem lock to report worker ownership
+and pending delivery count to diagnose interrupted work. This keeps the
+first operations surface local and avoids a write-enabled web interface.

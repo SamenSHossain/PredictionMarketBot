@@ -125,7 +125,7 @@ credential loader or order route in this configuration.
 ## Redis replay worker
 
 The backend queues offline maker comparisons of saved captures. It runs the
-existing simulator with `experiments/maker.json`. Redis holds the queue and
+existing simulator and defaults to `experiments/maker.json`. Redis holds the queue and
 job status. The worker saves reports and attempt history locally. Install the
 optional Python dependency and start a dedicated loopback Redis instance.
 
@@ -153,6 +153,30 @@ status to open its summary under `data/backend/`. Status is one of `queued`,
 Reusing a job ID returns its existing status when all input and implementation
 hashes match. Use a fresh ID for an intentional rerun. Keep input files
 immutable after submission. The worker accepts one JSONL capture up to 128 MiB.
+
+Queue a different experiment by copying its JSON into `data/backend/inputs/`.
+For a configuration in recorded-fee mode, put the matching saved fee file
+there too and supply `--fees FEE_FILE.json`. The worker checks that the
+configuration, capture and fee hashes match the submission, and the existing
+simulator validates the fee metadata against the capture.
+
+```bash
+cp experiments/maker.json data/backend/inputs/comparison.json
+.venv/bin/python apps/backend/worker.py submit synthetic.jsonl \
+  --config comparison.json --job-id comparison-01
+.venv/bin/python apps/backend/worker.py jobs --state queued
+.venv/bin/python apps/backend/worker.py health
+```
+
+`jobs` scans one Redis page and sorts that page by submission time. Pass the
+returned `next_cursor` to `--cursor` until it is null. A filter can return an
+empty page with a cursor. Redis scans can return duplicates while jobs are
+changing, so match rows by ID. `--count` is a Redis scan hint.
+
+`health` reports queued deliveries, pending deliveries, saved job records
+and whether a worker holds the local lock. A pending delivery with the lock
+free indicates interrupted work. A held lock confirms the worker is running.
+It does not measure progress within an individual comparison.
 
 To process jobs continuously, run `worker` without `--once`, or use PM2:
 

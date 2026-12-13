@@ -84,6 +84,13 @@ can reuse that result after an interruption between publication and
 acknowledgement. Redis holds job state and delivery messages. Raw inputs,
 simulator reports and result records stay on disk.
 
+A job can name a validated experiment configuration and recorded fee file
+under the runtime input directory. Its identity includes their hashes. The
+worker checks the hashes reported by the simulator against the queued inputs
+before publishing success. Existing jobs without file names use the original
+default configuration. Job inspection reports the worker lock and delivery
+counts separately from stored job records.
+
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.
 Strategies consume normalized
@@ -341,7 +348,7 @@ week plus a separate plan, raw Gamma responses and receipts. The optional
 [PM2 job](development.md#offline-btc-report-under-pm2) runs the offline report in a single Python process.
 PM2 also supervises the separate dashboard and local Redis replay worker.
 Live feed distribution and EC2 deployment are deferred (ADR-043, ADR-049,
-ADR-050).
+ADR-050, ADR-051).
 `window_capture.py record` writes ordinary captures under `<folder>/production`, one
 per market and window, and one line per window to `windows.jsonl`. `--windows` counts
 every window the run attempts: a window in which no series has a market to record gets

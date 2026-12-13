@@ -17,14 +17,19 @@ from uuid import uuid4
 from redis import Redis
 from redis.exceptions import RedisError, ResponseError, WatchError
 
-from kalshiquant.experiments import compare_captures, implementation_hash, load_experiment
+from kalshiquant.experiments import compare_captures, implementation_hash, validate_config
 
 PROJECT = Path(__file__).resolve().parents[2]
 CONFIG = PROJECT / 'experiments/maker.json'
 GROUP = 'comparisons'
 CONSUMER = 'local-worker'
 MAX_CAPTURE_BYTES = 128 * 1024 * 1024
+MAX_CONFIG_BYTES = 100_000
+MAX_FEE_BYTES = 5_000_000
 IDENTIFIER = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
+JOB_STATES = ('queued', 'running', 'completed', 'failed')
+JOB_INPUTS = ('schema_version', 'id', 'kind', 'capture', 'input_sha256', 'config', 'config_sha256',
+              'fees', 'fee_records_sha256', 'implementation_sha256')
 
 
 class JobError(ValueError):
@@ -35,13 +40,19 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def digest(path, limit):
+@contextmanager
+def open_input(path, limit):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as source:
         metadata = os.fstat(source.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise JobError('Expected a regular input file')
         if metadata.st_size > limit:
             raise JobError('Input file exceeds the job size limit')
+        yield source
+
+
+def digest(path, limit):
+    with open_input(path, limit) as source:
         checksum = hashlib.sha256()
         remaining = limit
         while chunk := source.read(min(65536, remaining + 1)):
@@ -50,6 +61,18 @@ def digest(path, limit):
                 raise JobError('Input file exceeds the job size limit')
             checksum.update(chunk)
         return checksum.hexdigest()
+
+
+def read_configuration(path):
+    with open_input(path, MAX_CONFIG_BYTES) as source:
+        raw = source.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise JobError('Experiment configuration exceeds 100 KB')
+    try:
+        config = validate_config(json.loads(raw))
+    except ValueError as error:
+        raise JobError('Invalid experiment configuration') from error
+    return config, hashlib.sha256(raw).hexdigest()
 
 
 class Queue:
@@ -65,24 +88,37 @@ class Queue:
         if redis.get(root_key) != str(self.root):
             raise JobError('Queue namespace is bound to another local artifact directory')
 
-    def path(self, name):
+    def path(self, name, suffix='.jsonl'):
         relative = Path(name)
         path = (self.root / 'inputs' / relative).resolve()
         if (relative.is_absolute() or '..' in relative.parts
                 or not path.is_relative_to(self.root / 'inputs')
-                or path.suffix != '.jsonl' or not path.is_file()):
-            raise JobError('Use a saved JSONL capture in the runtime inputs directory')
+                or path.suffix != suffix or not path.is_file()):
+            raise JobError(f'Use a {suffix} file inside the runtime inputs directory')
         return path
 
-    def submit(self, capture, job_id):
+    def relative_input(self, path):
+        return path.relative_to(self.root / 'inputs').as_posix()
+
+    def submit(self, capture, job_id, *, config_name=None, fees_name=None):
         if not IDENTIFIER.fullmatch(job_id):
             raise JobError('Invalid job ID')
         path = self.path(capture)
+        config_path = CONFIG if config_name is None else self.path(config_name, '.json')
+        config, config_hash = read_configuration(config_path)
+        recorded = config.get('fees', {}).get('mode') == 'recorded'
+        if recorded != (fees_name is not None):
+            raise JobError('Supply --fees only with a configuration that uses recorded fees')
         spec = {'schema_version': 1, 'id': job_id, 'kind': 'maker-comparison',
-                'capture': path.relative_to(self.root / 'inputs').as_posix(),
+                'capture': self.relative_input(path),
                 'input_sha256': digest(path, MAX_CAPTURE_BYTES),
-                'config_sha256': digest(CONFIG, 100000),
+                'config_sha256': config_hash,
                 'implementation_sha256': implementation_hash()}
+        if config_name is not None:
+            spec['config'] = self.relative_input(config_path)
+        if fees_name is not None:
+            fees = self.path(fees_name, '.json')
+            spec.update(fees=self.relative_input(fees), fee_records_sha256=digest(fees, MAX_FEE_BYTES))
         queued = {**spec, 'state': 'queued', 'queued_at': now(), 'attempts': 0}
         while True:
             try:
@@ -91,7 +127,7 @@ class Queue:
                     existing = tx.hget(self.jobs, job_id)
                     if existing:
                         previous = json.loads(existing)
-                        if any(previous.get(key) != value for key, value in spec.items()):
+                        if any(previous.get(key) != spec.get(key) for key in JOB_INPUTS):
                             raise JobError('Job ID already names different inputs')
                         return previous
                     tx.multi()
@@ -109,6 +145,34 @@ class Queue:
         if raw is None:
             raise JobError('Job ID was not found')
         return json.loads(raw)
+
+    def jobs_page(self, cursor, count, state):
+        cursor, values = self.redis.hscan(self.jobs, cursor=cursor, count=count)
+        jobs = [json.loads(raw) for raw in values.values()]
+        # Keep this a single Redis scan page. Sorting applies only within this response.
+        selected = [job for job in jobs if state is None or job['state'] == state]
+        selected.sort(key=lambda job: (job['queued_at'], job['id']), reverse=True)
+        return {'jobs': selected, 'next_cursor': str(cursor) if cursor else None, 'scanned': len(jobs)}
+
+    def health(self):
+        with self.redis.pipeline() as tx:
+            tx.xlen(self.stream)
+            tx.xpending(self.stream, GROUP)
+            tx.hlen(self.jobs)
+            entries, pending, records = tx.execute(raise_on_error=False)
+        if isinstance(entries, ResponseError):
+            raise entries
+        if isinstance(records, ResponseError):
+            raise records
+        group_ready = not isinstance(pending, ResponseError)
+        if not group_ready and not str(pending).startswith('NOGROUP'):
+            raise pending
+        in_flight = pending['pending'] if group_ready else 0
+        if in_flight > entries:
+            raise JobError('Queue stream was trimmed while deliveries were pending')
+        return {'status': 'ok', 'worker_lock_held': worker_active(self.root),
+                'consumer_group_ready': group_ready, 'queued_deliveries': entries - in_flight,
+                'pending_deliveries': in_flight, 'job_records': records}
 
     def start(self):
         try:
@@ -148,6 +212,17 @@ def worker_lock(root):
         yield
 
 
+def worker_active(root):
+    try:
+        with (root / '.worker.lock').open('rb') as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 def run_job(queue, message, fields):
     job = queue.status(fields['id'])
     if job['state'] in ('completed', 'failed'):
@@ -159,8 +234,7 @@ def run_job(queue, message, fields):
     if marker.exists():
         # The filesystem publish completed before Redis acknowledged this delivery.
         recovered = json.loads(marker.read_text(encoding='utf-8'))
-        if any(recovered[key] != job[key] for key in ('id', 'input_sha256', 'config_sha256',
-                                                       'implementation_sha256', 'queued_at')):
+        if any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at')):
             raise JobError('Existing job result belongs to a different submission')
         queue.finish(message, recovered)
         return recovered
@@ -171,16 +245,21 @@ def run_job(queue, message, fields):
     report = attempt / 'report'
     try:
         capture = queue.path(job['capture'])
+        config_path = queue.path(job['config'], '.json') if 'config' in job else CONFIG
+        config, config_hash = read_configuration(config_path)
+        fees = queue.path(job['fees'], '.json') if 'fees' in job else None
+        fees_hash = digest(fees, MAX_FEE_BYTES) if fees is not None else None
         if (digest(capture, MAX_CAPTURE_BYTES) != job['input_sha256']
-                or digest(CONFIG, 100000) != job['config_sha256']
+                or config_hash != job['config_sha256']
+                or fees_hash != job.get('fee_records_sha256')
                 or implementation_hash() != job['implementation_sha256']):
-            raise JobError('Capture, configuration or implementation changed after submission')
-        config = load_experiment(CONFIG)
-        if digest(CONFIG, 100000) != job['config_sha256']:
-            raise JobError('Configuration changed while loading')
-        summary = compare_captures([capture], config, report)
-        if digest(capture, MAX_CAPTURE_BYTES) != job['input_sha256']:
-            raise JobError('Capture changed during comparison')
+            raise JobError('Capture, configuration, fees or implementation changed after submission')
+        summary = compare_captures([capture], config, report, fee_records=fees)
+        detail = json.loads((report / 'summary.json').read_bytes())
+        if ([item['sha256'] for item in detail['datasets']] != [job['input_sha256']]
+                or detail['implementation_sha256'] != job['implementation_sha256']
+                or detail['fee_records_sha256'] != fees_hash):
+            raise JobError('Comparison consumed different inputs than the queued job')
         if not summary['cases']:
             raise JobError('The capture did not produce any comparison cases')
         job.update(state='completed', report=str((report / 'summary.json').relative_to(queue.root)),
@@ -204,23 +283,34 @@ def main():
     submit = commands.add_parser('submit', help='Queue a saved capture from the runtime inputs directory')
     submit.add_argument('capture')
     submit.add_argument('--job-id')
+    submit.add_argument('--config', help='Experiment JSON relative to the runtime inputs directory')
+    submit.add_argument('--fees', help='Recorded fee JSON relative to the runtime inputs directory')
     status = commands.add_parser('status', help='Show job status and artifact paths')
     status.add_argument('job_id')
+    jobs = commands.add_parser('jobs', help='Scan the job history one Redis page at a time')
+    jobs.add_argument('--cursor', default=0, type=int)
+    jobs.add_argument('--count', default=25, type=int, help='Redis scan size hint')
+    jobs.add_argument('--state', choices=JOB_STATES)
     worker = commands.add_parser('worker', help='Process queued jobs')
     worker.add_argument('--once', action='store_true', help='Process at most one job then exit')
     commands.add_parser('health', help='Check the Redis connection and directory binding')
     args = parser.parse_args()
     if not 1 <= args.redis_port <= 65535:
         parser.error('Redis port must be between 1 and 65535')
+    if args.command == 'jobs' and (not 0 <= args.cursor < 2**64 or not 1 <= args.count <= 100):
+        jobs.error('Use an unsigned 64-bit cursor and a count from 1 to 100')
     try:
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
             queue = Queue(redis, args.namespace, args.root)
             if args.command == 'submit':
-                print(json.dumps(queue.submit(args.capture, args.job_id or uuid4().hex)))
+                print(json.dumps(queue.submit(args.capture, args.job_id or uuid4().hex,
+                                              config_name=args.config, fees_name=args.fees)))
             elif args.command == 'status':
                 print(json.dumps(queue.status(args.job_id)))
+            elif args.command == 'jobs':
+                print(json.dumps(queue.jobs_page(args.cursor, args.count, args.state)))
             elif args.command == 'health':
-                print(json.dumps({'status': 'ok' if redis.ping() else 'unavailable'}))
+                print(json.dumps(queue.health()))
             else:
                 with worker_lock(queue.root):
                     queue.start()
