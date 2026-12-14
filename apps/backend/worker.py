@@ -12,10 +12,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+from time import sleep
 from uuid import uuid4
 
 from redis import Redis
-from redis.exceptions import RedisError, ResponseError, WatchError
+from redis.exceptions import (AuthenticationError, AuthorizationError, NoPermissionError, RedisError,
+                              ResponseError, WatchError)
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from kalshiquant.experiments import compare_captures, implementation_hash, validate_config
 
@@ -27,6 +31,7 @@ MAX_CAPTURE_BYTES = 128 * 1024 * 1024
 MAX_CONFIG_BYTES = 100_000
 MAX_FEE_BYTES = 5_000_000
 MAX_MANIFEST_BYTES = 1_000_000
+RECONNECT_SECONDS = 5
 IDENTIFIER = re.compile(r'[a-z0-9][a-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 JOB_STATES = ('queued', 'running', 'completed', 'failed')
@@ -58,6 +63,19 @@ def open_input(path, limit):
         if limit is not None and metadata.st_size > limit:
             raise JobError('Input file exceeds the job size limit')
         yield source
+
+
+def sync_file(handle):
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def digest(path, limit):
@@ -185,6 +203,20 @@ class Queue:
                 'consumer_group_ready': group_ready, 'queued_deliveries': entries - in_flight,
                 'pending_deliveries': in_flight, 'job_records': records}
 
+    def aof_status(self):
+        try:
+            persistence = self.redis.info('persistence')
+        except NoPermissionError:
+            return 'unknown'
+        enabled = persistence.get('aof_enabled')
+        if enabled == 0:
+            return 'disabled'
+        if enabled == 1:
+            write_status = persistence.get('aof_last_write_status')
+            if write_status in ('ok', 'err'):
+                return 'ok' if write_status == 'ok' else 'write_error'
+        return 'unknown'
+
     def start(self):
         try:
             self.redis.xgroup_create(self.stream, GROUP, id='0', mkstream=True)
@@ -272,6 +304,16 @@ def read_job_record(path):
     return value, hashlib.sha256(raw).hexdigest()
 
 
+def result_attempt(root, job_id, job):
+    relative = Path(job['artifacts'])
+    if len(relative.parts) != 3 or relative.parts[:2] != ('runs', job_id) or not relative.name.startswith('attempt-'):
+        raise JobError('Result paths do not match the published attempt')
+    attempt = root / relative
+    if attempt.resolve() != attempt or not attempt.is_dir():
+        raise JobError('Published attempt directory is missing or has moved')
+    return attempt
+
+
 def audit_report(root, job_id, expected=None):
     if not IDENTIFIER.fullmatch(job_id):
         raise JobError('Invalid job ID')
@@ -284,12 +326,10 @@ def audit_report(root, job_id, expected=None):
     fingerprint = job.get('report_manifest_sha256')
     if fingerprint is None:
         return {'id': job_id, 'status': 'legacy', 'reason': 'No report manifest was recorded'}
-    artifact = Path(job['artifacts'])
-    if (len(artifact.parts) != 3 or artifact.parts[:2] != ('runs', job_id)
-            or not artifact.name.startswith('attempt-')
-            or job.get('report') != (artifact / 'report/summary.json').as_posix()):
+    root = root.resolve()
+    attempt = result_attempt(root, job_id, job)
+    if job.get('report') != (attempt / 'report/summary.json').relative_to(root).as_posix():
         raise JobError('Report paths do not match the published attempt')
-    attempt = root.resolve() / artifact
     manifest, actual = read_job_record(attempt / 'report-manifest.json')
     if actual != fingerprint or (expected is not None and actual != expected):
         return {'id': job_id, 'status': 'mismatch', 'reason': 'Manifest hash differs from the expected hash'}
@@ -310,6 +350,27 @@ def audit_report(root, job_id, expected=None):
             'missing': missing, 'unexpected': unexpected, 'changed': changed}
 
 
+def sync_attempt(attempt):
+    def scan_failed(error):
+        raise error
+
+    for directory, subdirs, files in os.walk(attempt, topdown=False, onerror=scan_failed):
+        folder = Path(directory)
+        if any((folder / name).is_symlink() for name in subdirs):
+            raise JobError('Attempt contains a symbolic link')
+        for name in files:
+            with open_input(folder / name, None) as handle:
+                sync_file(handle)
+        sync_directory(folder)
+
+
+def acknowledge_result(queue, message, job, parent):
+    for directory in (parent, parent.parent, queue.root):
+        sync_directory(directory)
+    queue.finish(message, job)
+    return job
+
+
 def run_job(queue, message, fields):
     job = queue.status(fields['id'])
     if job['state'] in ('completed', 'failed'):
@@ -319,12 +380,22 @@ def run_job(queue, message, fields):
     parent.mkdir(parents=True, exist_ok=True)
     marker = parent / 'result.json'
     if marker.exists():
-        # The filesystem publish completed before Redis acknowledged this delivery.
+        # A previous attempt published the marker before Redis acknowledged the delivery.
         recovered, _ = read_job_record(marker)
-        if any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at')):
+        if (recovered.get('state') not in ('completed', 'failed')
+                or any(recovered.get(key) != job.get(key) for key in (*JOB_INPUTS, 'queued_at'))):
             raise JobError('Existing job result belongs to a different submission')
-        queue.finish(message, recovered)
-        return recovered
+        attempt = result_attempt(queue.root, job['id'], recovered)
+        if recovered['state'] == 'completed':
+            audit = audit_report(queue.root, job['id'])
+            if audit['status'] == 'mismatch':
+                raise JobError(f'Pending job report did not verify for {job["id"]}')
+            if audit['status'] == 'legacy' and not (attempt / 'report/summary.json').is_file():
+                raise JobError(f'Pending legacy job report is missing for {job["id"]}')
+        sync_attempt(attempt)
+        with open_input(marker, None) as handle:
+            sync_file(handle)
+        return acknowledge_result(queue, message, recovered, parent)
     job.update(state='running', attempts=job['attempts'] + 1, started_at=now())
     queue.save(job)
     attempt = parent / f"attempt-{job['attempts']}-{uuid4().hex[:8]}"
@@ -356,9 +427,46 @@ def run_job(queue, message, fields):
     job.update(finished_at=now(), artifacts=str(attempt.relative_to(queue.root)))
     staged = attempt / 'result.json'
     staged.write_text(json.dumps(job, indent=2) + '\n', encoding='utf-8')
+    sync_attempt(attempt)
     staged.replace(marker)
-    queue.finish(message, job)
-    return job
+    sync_directory(attempt)
+    return acknowledge_result(queue, message, job, parent)
+
+
+def _process_jobs(queue, *, once=False, before_next=None):
+    queue.start()
+    while True:
+        if before_next is not None:
+            before_next()
+        message = queue.next_job()
+        result = run_job(queue, *message) if message else None
+        if result:
+            print(json.dumps(result), flush=True)
+        if once:
+            return int(result is not None and result['state'] == 'failed')
+
+
+def work(queue, *, once=False, before_next=None):
+    with worker_lock(queue.root):
+        return _process_jobs(queue, once=once, before_next=before_next)
+
+
+def serve_worker(redis, namespace, root, *, schedule_for=None):
+    """Keep the local worker lock while waiting for a transient Redis failure."""
+    namespace_keys(namespace)
+    root = root.resolve()
+    with worker_lock(root):
+        while True:
+            try:
+                queue = Queue(redis, namespace, root)
+                schedule = schedule_for(queue) if schedule_for is not None else None
+                return _process_jobs(queue, before_next=schedule)
+            except (AuthenticationError, AuthorizationError):
+                raise
+            except (RedisConnectionError, RedisTimeoutError) as error:
+                print(json.dumps({'event': 'worker_redis_unavailable', 'error': type(error).__name__}),
+                      file=sys.stderr, flush=True)
+                sleep(RECONNECT_SECONDS)
 
 
 def main():
@@ -383,7 +491,9 @@ def main():
     jobs.add_argument('--state', choices=JOB_STATES)
     worker = commands.add_parser('worker', help='Process queued jobs')
     worker.add_argument('--once', action='store_true', help='Process at most one job then exit')
-    commands.add_parser('health', help='Check the Redis connection and directory binding')
+    health = commands.add_parser('health', help='Check the Redis connection and directory binding')
+    health.add_argument('--check-persistence', action='store_true',
+                        help='Check that the existing queue has Redis AOF enabled with a healthy write status')
     args = parser.parse_args()
     if not 1 <= args.redis_port <= 65535:
         parser.error('Redis port must be between 1 and 65535')
@@ -400,7 +510,10 @@ def main():
         return int(result['status'] != 'verified')
     try:
         with Redis(host='127.0.0.1', port=args.redis_port, decode_responses=True, socket_timeout=5) as redis:
-            queue = Queue(redis, args.namespace, args.root)
+            if args.command == 'worker' and not args.once:
+                return serve_worker(redis, args.namespace, args.root)
+            check_persistence = args.command == 'health' and args.check_persistence
+            queue = Queue(redis, args.namespace, args.root, bind=not check_persistence)
             if args.command == 'submit':
                 print(json.dumps(queue.submit(args.capture, args.job_id or uuid4().hex,
                                               config_name=args.config, fees_name=args.fees)))
@@ -409,17 +522,13 @@ def main():
             elif args.command == 'jobs':
                 print(json.dumps(queue.jobs_page(args.cursor, args.count, args.state)))
             elif args.command == 'health':
-                print(json.dumps(queue.health()))
+                result = queue.health()
+                if check_persistence:
+                    result['redis_aof'] = queue.aof_status()
+                print(json.dumps(result))
+                return int(check_persistence and result['redis_aof'] != 'ok')
             else:
-                with worker_lock(queue.root):
-                    queue.start()
-                    while True:
-                        message = queue.next_job()
-                        result = run_job(queue, *message) if message else None
-                        if result:
-                            print(json.dumps(result), flush=True)
-                        if args.once:
-                            return int(result is not None and result['state'] == 'failed')
+                return work(queue, once=args.once)
     except KeyboardInterrupt:
         return 130
     except (RedisError, JobError, OSError) as error:

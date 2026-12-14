@@ -2,6 +2,15 @@
 
 const $ = (id) => document.getElementById(id);
 const stateNames = { queued: "Queued", running: "Running", completed: "Completed", failed: "Failed" };
+const checkpointStates = {
+  running: "Checkpoint in progress",
+  success: "Checkpoint current",
+  unchanged: "Existing checkpoint verified",
+  failed: "Latest checkpoint failed",
+  overdue: "Checkpoint overdue",
+  interrupted: "Checkpoint interrupted",
+  unavailable: "Checkpoint status unavailable",
+};
 let cursor = null;
 let nextCursor = null;
 let requesting = false;
@@ -54,17 +63,36 @@ function setJobs(jobs) {
   }
 }
 
+function setCheckpoint(checkpoint) {
+  const status = $("checkpoint-status");
+  if (!checkpoint || checkpoint.state === "unrecorded") {
+    status.hidden = true;
+    return;
+  }
+  const last = checkpoint.last_success_at;
+  const detail = last ? "Last successful checkpoint " + last.replace("T", " ").slice(0, 19) + " UTC"
+    : "No successful checkpoint recorded";
+  const verified = checkpoint.last_verified_at
+    ? " · Verified " + checkpoint.last_verified_at.replace("T", " ").slice(0, 19) + " UTC" : "";
+  status.textContent = checkpointStates[checkpoint.state] + verified + " · " + detail;
+  status.className = ["failed", "overdue", "interrupted", "unavailable"].includes(checkpoint.state)
+    ? "notice" : "footnote";
+  status.hidden = false;
+}
+
 async function load(page) {
   if (requesting) return;
   requesting = true;
   for (const id of ["refresh", "state", "first", "next"]) $(id).disabled = true;
   $("load-status").textContent = "Loading jobs…";
+  setCheckpoint(null);
   try {
     const params = new URLSearchParams();
     if (page) params.set("cursor", page);
     if ($("state").value) params.set("state", $("state").value);
     const response = await fetch("/api/jobs?" + params, { cache: "no-store" });
     const payload = await response.json();
+    setCheckpoint(payload.checkpoint);
     if (!response.ok) throw new Error(payload.error ?? "Job view unavailable.");
     cursor = page;
     nextCursor = payload.next_cursor;

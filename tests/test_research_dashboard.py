@@ -59,6 +59,23 @@ class DashboardJobViewTests(unittest.TestCase):
             self.assertEqual(view.page('')[0], 503)
             client.set.assert_not_called()
 
+    def test_redis_outage_keeps_saved_checkpoint_status_visible(self):
+        with tempfile.TemporaryDirectory() as directory, patch('apps.research.job_view.Redis') as connection:
+            root = Path(directory).resolve()
+            receipt = {'state': 'success', 'started_at': '2000-01-01T00:00:00+00:00',
+                       'finished_at': '2000-01-01T00:00:01+00:00'}
+            (root / '.checkpoint-research.json').write_text(json.dumps({
+                'schema_version': 1, 'archive': '/private/archive-path', 'interval_seconds': 3600,
+                'last_attempt': receipt, 'last_success': receipt,
+            }))
+            client = connection.return_value.__enter__.return_value
+            client.get.side_effect = redis.exceptions.ConnectionError('loopback unavailable')
+            status, page = JobView(root, 'research', 6379).page('')
+            self.assertEqual(status, 503)
+            self.assertEqual(page['checkpoint']['state'], 'overdue')
+            self.assertEqual(page['checkpoint']['last_success_at'], receipt['finished_at'])
+            self.assertNotIn('archive-path', json.dumps(page))
+
 
 class DashboardArtifactsTests(unittest.TestCase):
     def setUp(self):

@@ -1,23 +1,30 @@
 """Offline job tests and opt-in integration with a local disposable Redis."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from test_fees import fee_record
 
 try:
     from redis import Redis
+    from redis.exceptions import AuthenticationError, AuthorizationError, NoPermissionError
+    from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 except ImportError:
     Redis = None
 else:
     from apps.backend.worker import CONFIG, GROUP, MAX_CAPTURE_BYTES, JobError, Queue, digest
-    from apps.backend.worker import audit_report, implementation_hash, run_job, worker_active, worker_lock
+    from apps.backend.worker import audit_report, implementation_hash, run_job, serve_worker, sync_directory
+    from apps.backend.worker import worker_active, worker_lock
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -50,6 +57,36 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.queue.save.call_count, 1)
         self.assertEqual(len(list((self.root / 'runs/first').glob('attempt-*'))), 1)
 
+    def test_sync_failure_before_result_marker_leaves_a_retryable_attempt(self):
+        self.queue.save.side_effect = self.job.update
+
+        def fail_at_report(path):
+            if path.name == 'report':
+                raise OSError('synthetic report sync failure')
+            sync_directory(path)
+
+        with patch('apps.backend.worker.sync_directory', side_effect=fail_at_report):
+            with self.assertRaisesRegex(OSError, 'report sync failure'):
+                run_job(self.queue, '1-0', {'id': 'first'})
+        self.queue.finish.assert_not_called()
+        self.assertFalse((self.root / 'runs/first/result.json').exists())
+        result = run_job(self.queue, '1-0', {'id': 'first'})
+        self.assertEqual((result['state'], result['attempts']), ('completed', 2))
+        self.assertEqual(len(list((self.root / 'runs/first').glob('attempt-*'))), 2)
+
+    def test_recovery_can_acknowledge_a_legacy_report_without_a_manifest(self):
+        self.queue.finish.side_effect = ConnectionError
+        with self.assertRaises(ConnectionError):
+            run_job(self.queue, '1-0', {'id': 'first'})
+        marker = self.root / 'runs/first/result.json'
+        legacy = json.loads(marker.read_bytes())
+        legacy.pop('report_manifest_sha256')
+        (self.root / legacy['artifacts'] / 'report-manifest.json').unlink()
+        marker.write_text(json.dumps(legacy))
+        self.queue.finish.side_effect = None
+        self.assertEqual(run_job(self.queue, '1-0', {'id': 'first'}), legacy)
+        self.assertEqual(self.queue.save.call_count, 1)
+
     def test_input_change_is_recorded_as_failure(self):
         self.capture.write_text('changed')
         result = run_job(self.queue, '1-0', {'id': 'first'})
@@ -73,6 +110,50 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(worker_active(self.root))
             with worker_lock(self.root):
                 self.fail('overlapping worker lock')
+
+    def test_continuous_worker_reconnects_at_startup_and_during_processing(self):
+        queues = [Mock(), Mock()]
+        schedule_for = Mock(side_effect=['first', 'second'])
+        log = StringIO()
+
+        def assert_locked(seconds):
+            self.assertTrue(worker_active(self.root))
+            self.assertGreater(seconds, 0)
+
+        with (
+            patch('apps.backend.worker.Queue', side_effect=[RedisConnectionError, *queues]),
+            patch('apps.backend.worker._process_jobs', side_effect=[RedisTimeoutError, 0]) as process,
+            patch('apps.backend.worker.sleep', side_effect=assert_locked) as sleep,
+            redirect_stderr(log),
+        ):
+            self.assertEqual(serve_worker(Mock(), 'test', self.root, schedule_for=schedule_for), 0)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual([call.args[0] for call in process.call_args_list], queues)
+        self.assertEqual([call.kwargs['before_next'] for call in process.call_args_list], ['first', 'second'])
+        self.assertEqual([json.loads(line)['event'] for line in log.getvalue().splitlines()],
+                         ['worker_redis_unavailable', 'worker_redis_unavailable'])
+        self.assertFalse(worker_active(self.root))
+
+    def test_continuous_worker_leaves_permanent_redis_errors_visible(self):
+        for error in (AuthenticationError, AuthorizationError, JobError):
+            with (self.subTest(error=error.__name__), patch('apps.backend.worker.Queue', side_effect=error),
+                  patch('apps.backend.worker.sleep') as sleep, self.assertRaises(error)):
+                serve_worker(Mock(), 'test', self.root)
+            sleep.assert_not_called()
+
+    def test_aof_health_distinguishes_enabled_disabled_and_unavailable_status(self):
+        redis = Mock()
+        redis.get.return_value = str(self.root)
+        queue = Queue(redis, 'test', self.root, bind=False)
+        for enabled, last_write, expected in ((1, 'ok', 'ok'), (0, 'ok', 'disabled'),
+                                              (1, 'err', 'write_error'), (1, None, 'unknown'),
+                                              (None, 'ok', 'unknown')):
+            with self.subTest(enabled=enabled, last_write=last_write):
+                redis.info.return_value = {'aof_enabled': enabled, 'aof_last_write_status': last_write}
+                self.assertEqual(queue.aof_status(), expected)
+                redis.info.assert_called_with('persistence')
+        redis.info.side_effect = NoPermissionError
+        self.assertEqual(queue.aof_status(), 'unknown')
         self.assertFalse(worker_active(self.root))
 
     def fee_inputs(self):
@@ -154,6 +235,70 @@ class WorkerTests(unittest.TestCase):
 
 @unittest.skipUnless(Redis is not None and os.environ.get('KQ_TEST_REDIS_PORT'), 'Local Redis integration is opt-in')
 class RedisWorkerTests(unittest.TestCase):
+    def test_recovery_retries_result_directory_sync_before_acknowledging(self):
+        port = int(os.environ['KQ_TEST_REDIS_PORT'])
+        namespace = 'test-' + uuid4().hex
+        with TemporaryDirectory() as directory, Redis(host='127.0.0.1', port=port,
+                                                        decode_responses=True) as redis:
+            root = Path(directory).resolve()
+            (root / 'inputs').mkdir()
+            shutil.copyfile(PROJECT / 'examples/maker-capture.jsonl', root / 'inputs/example.jsonl')
+            queue = Queue(redis, namespace, root)
+            self.addCleanup(self.delete_namespace, port, queue.stream, queue.jobs)
+            queue.submit('example.jsonl', 'one')
+            queue.start()
+            delivery = queue.next_job()
+            marker = root / 'runs/one/result.json'
+
+            def fail_at_result_parent(path):
+                if path == marker.parent:
+                    self.assertTrue(marker.is_file())
+                    raise OSError('synthetic result directory sync failure')
+                sync_directory(path)
+
+            with patch('apps.backend.worker.sync_directory', side_effect=fail_at_result_parent):
+                with self.assertRaisesRegex(OSError, 'result directory sync failure'):
+                    run_job(queue, *delivery)
+                self.assertEqual(queue.status('one')['state'], 'running')
+                self.assertEqual(queue.health()['pending_deliveries'], 1)
+                restarted = Queue(redis, namespace, root)
+                self.assertEqual(restarted.next_job(), delivery)
+                with self.assertRaisesRegex(OSError, 'result directory sync failure'):
+                    run_job(restarted, *delivery)
+            recorded = json.loads(marker.read_bytes())
+            report = root / recorded['report']
+            original = report.read_bytes()
+            report.write_bytes(b'changed')
+            with self.assertRaisesRegex(JobError, 'report did not verify'):
+                run_job(restarted, *delivery)
+            self.assertEqual(queue.health()['pending_deliveries'], 1)
+            report.write_bytes(original)
+            self.assertEqual(run_job(restarted, *delivery), recorded)
+            self.assertEqual((recorded['state'], recorded['attempts']), ('completed', 1))
+            self.assertEqual(queue.status('one'), recorded)
+            self.assertEqual(queue.health()['pending_deliveries'], 0)
+
+    def test_concurrent_submissions_share_one_delivery(self):
+        port = int(os.environ['KQ_TEST_REDIS_PORT'])
+        with TemporaryDirectory() as directory, Redis(host='127.0.0.1', port=port,
+                                                        decode_responses=True) as redis:
+            root = Path(directory)
+            (root / 'inputs').mkdir()
+            shutil.copyfile(PROJECT / 'examples/maker-capture.jsonl', root / 'inputs/example.jsonl')
+            queue = Queue(redis, 'test-' + uuid4().hex, root)
+            self.addCleanup(self.delete_namespace, port, queue.stream, queue.jobs)
+            gate = Barrier(4, timeout=10)
+
+            def submit(_):
+                gate.wait()
+                return queue.submit('example.jsonl', 'shared')
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                receipts = list(pool.map(submit, range(4)))
+            self.assertEqual(receipts, [queue.status('shared')] * 4)
+            self.assertEqual(queue.health()['queued_deliveries'], 1)
+            self.assertEqual(queue.health()['job_records'], 1)
+
     def test_idempotent_submission_pending_recovery_and_terminal_ack(self):
         port = int(os.environ['KQ_TEST_REDIS_PORT'])
         namespace = 'test-' + uuid4().hex

@@ -1149,3 +1149,109 @@ interruption after disk publication and before acknowledgment. Use the same
 implementation and configuration for unfinished work. This checkpoint
 covers one namespace and needs a separate copy outside the source disk
 for disk-loss recovery. Scheduling and retention stay separate.
+
+## ADR-055 — Schedule backups at worker job boundaries
+
+Accepted 2026-12-13. Enable scheduled checkpoints only with an explicit
+archive directory. Reuse the worker's existing lock and the manual
+checkpoint format. Attempt the first checkpoint at startup and check again
+between jobs. A long comparison or backup can delay later work.
+
+Persist the latest attempt alongside the last successful receipt. Record
+an attempt before copying so an interrupted worker leaves visible status.
+Resume the cadence after restart and retry a failed backup within a minute.
+Failure stays separate from job processing. Expose status through the
+local CLI and Jobs page without sharing archive paths in the dashboard.
+Each successful checkpoint is a full copy. Archive location and retention
+remain operator choices.
+
+## ADR-056 — Inventory checkpoint storage before selecting retention candidates
+
+Accepted 2026-12-13. Provide read-only archive inventory and an optional
+retention plan. A metadata scan measures logical bytes from manifest files.
+Retention verifies their hashes before comparing snapshots. Preserve the
+requested newest verified restore points per namespace. Only list an older
+checkpoint as a candidate when one newer retained copy contains all of its
+listed bytes and original job submissions. Preserve checkpoints with extra
+files or failed verification. This protects evidence that may have been
+removed from the live runtime. Deletion remains an operator decision.
+
+Keep the saved checkpoint status visible in the Jobs page during Redis
+failures. Retain the HTTP unavailable status for the queue and project
+only the local checkpoint timing and state.
+
+## ADR-057 — Verify unchanged checkpoints before writing a new copy
+
+Accepted 2026-12-13. Compare the saved queue snapshot and referenced
+artifact contents with the current worker state. Skip a scheduled full copy
+only if they match and the archive still verifies. Keep the timestamp of
+the last full copy and show the new verification time separately. If the
+archive has been changed or removed, publish a fresh full copy from the
+valid source and preserve the prior evidence. Manual copies remain explicit.
+A local synthetic trial with a 32 MiB artifact wrote no duplicate payload,
+although the two verification reads took longer than one full copy.
+
+Record attempt directories in checkpoint manifests, including empty ones,
+and keep earlier manifests readable. Let operators set a free-space reserve
+on scheduled copies. Apply it before and during writes and publish only
+after checking free space again. The reserve is optional and cannot prevent
+concurrent processes from consuming disk space.
+
+Use a reusable cold-restore drill with synthetic jobs and disposable Redis
+instances over private sockets. Stop the source instance and remove its
+original path from the drill before verifying recovery. The drill covers
+a completed report, an empty interrupted attempt, and a resumed job.
+
+Flush checkpoint and restore files and their directory entries before
+reporting success. Publish restored Redis keys only after filesystem
+publication and synchronization. Test an injected sync failure and
+retain the copied files if it happens after the rename. This does not
+change the Redis service's own persistence settings.
+Flush newly created destination ancestors as well so a successful copy can
+be reached through a newly created archive path. A restore racing with a
+new live queue preserves that queue and keeps the copied files for inspection.
+
+Provide an explicit resume preflight before operational restore. Validate
+the checkout against saved implementation hashes and the default experiment
+configuration used by unfinished jobs. A job with a verified published
+result only needs acknowledgement. Keep ordinary restore available for
+archiving when the matching checkout is elsewhere.
+
+## ADR-058 — Report checkpoint manifest size and capacity
+
+Accepted 2026-12-13. Report actual manifest bytes per archived copy and the
+current reader limit in the archive inventory. Keep the archive data format
+and the 16 MiB limit. A local synthetic workload with 200 completed
+30-case reports used a 2.0 MB manifest and 95 MB of listed bytes. The full
+copy took about three seconds under the worker lock. A large queue with
+shared inputs approached the limit more slowly. Monitor completed report
+growth as well as the number of queued jobs when sizing a runtime.
+
+## ADR-059 — Flush job attempts before acknowledging deliveries
+
+Accepted 2026-12-13. Synchronize attempt files and directories before
+publishing the result marker. Flush the rename and run directory entries
+before setting terminal state and acknowledging the Redis delivery. A sync
+failure leaves the delivery pending. A restart checks the saved report
+manifest, flushes the attempt and marker again, and acknowledges the same
+result. A missing marker allows another attempt and preserves prior evidence.
+Pending legacy reports remain readable with their original summary. Keep the
+existing report and job formats and Redis persistence configuration.
+In 30 paired local runs of a synthetic comparison, median job processing
+time increased from 28.4 ms to 30.0 ms with these flushes.
+
+## ADR-060 — Reconnect the continuous worker after a Redis outage
+
+Accepted 2026-12-13. Retry Redis connection and timeout errors inside the
+continuous worker with a five-second pause, including before initial queue
+binding. Keep the worker lock and rebuild the queue and its saved schedule
+on reconnect. Persistent configuration and authentication errors still exit
+through the normal PM2 supervision path. Keep single-job commands fail-fast.
+
+## ADR-061 — Check Redis append-only persistence on demand
+
+Accepted 2026-12-13. Add an opt-in CLI health check that reads Redis's AOF
+configuration and last-write status. Require an existing namespace and exit
+nonzero when AOF is disabled, Redis reports a write error, or the status is
+unavailable. Keep queue connectivity distinct from AOF status and leave
+Redis's sync policy under operator control.

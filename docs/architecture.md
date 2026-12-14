@@ -78,11 +78,15 @@ The [replay worker](development.md#redis-replay-worker) accepts a saved maker
 capture from its local input directory. A Redis transaction creates both the
 versioned job status and its stream entry. One worker per artifact directory
 uses a stable consumer and reads pending deliveries before new work. Every
-attempt gets a separate directory. A terminal result is published on disk
-before the worker updates status and acknowledges the Redis entry. A restart
-can reuse that result after an interruption between publication and
-acknowledgement. Redis holds job state and delivery messages. Raw inputs,
-simulator reports and result records stay on disk.
+attempt gets a separate directory. The worker flushes the attempt files and
+publishes and flushes the terminal result before updating Redis status and
+acknowledging the delivery. A restart reuses a valid result after an
+interruption between publication and acknowledgement. Redis holds job state
+and delivery messages. Raw inputs, simulator reports and result records stay
+on disk.
+The continuous worker retains its local lock while retrying a temporary
+Redis connection failure, including during startup. It recreates the queue
+and checkpoint schedule on reconnect.
 
 A job can name a validated experiment configuration and recorded fee file
 under the runtime input directory. Its identity includes their hashes. The
@@ -109,6 +113,34 @@ then publishes a local manifest with per-file hashes. Restore verifies the
 copied bytes before publishing a fresh artifact directory and creating a new
 namespace. Outstanding deliveries re-enter the stream in order. Previously
 published result markers remain available for acknowledgement recovery.
+The manifest includes attempt directories so empty failed attempts survive
+restore. Earlier manifests remain readable.
+Checkpoint creation and restore flush copied files and directory entries,
+including any newly created destination ancestors, before reporting a
+successful publication. Restore publishes Redis state after the copied
+artifact directory has been flushed. Redis rejects publication if another
+process initializes the destination namespace during the copy.
+Operators can require an implementation and default-configuration match for
+unfinished work before restore publishes the queue. Already-published jobs
+can be acknowledged independently of the current implementation.
+
+An opt-in schedule creates checkpoints between jobs under the worker's
+existing lock. It persists the latest attempt and the last successful
+checkpoint in an atomic status file per namespace. A failed checkpoint
+does not stop job processing. The Jobs page reads a summary of the
+status without exposing the archive directory. The checkpoint status stays
+visible in the Jobs view when Redis is unavailable.
+The schedule reuses an unchanged checkpoint only after comparing the current
+snapshot and verifying the archived bytes. It records verification time
+separately from the time of the last full copy. An optional free-space
+reserve applies to writes for new scheduled copies.
+
+The [archive inventory](development.md#inspect-the-archive-and-plan-retention)
+reads saved checkpoint metadata without Redis. Its optional retention plan
+compares verified checkpoints within each namespace and requires a newer
+retained copy of every listed path, file hash and job submission in a
+candidate. The plan protects backups that contain unlisted files or have
+no single newer copy. Inventory and planning leave the archive untouched.
 
 Authenticated orders, balance reads, and private-key signing are implemented for
 demo only. Transfers and authenticated production access are not implemented.

@@ -178,6 +178,13 @@ and whether a worker holds the local lock. A pending delivery with the lock
 free indicates interrupted work. A held lock confirms the worker is running.
 It does not measure progress within an individual comparison.
 
+For an existing queue, run `health --check-persistence` to read Redis's
+append-only file status alongside queue health. The command exits nonzero if
+Redis reports AOF disabled, its last AOF write failed, or the server does
+not expose the fields. An `ok` status reports the last write. The server's
+[AOF sync policy](https://redis.io/docs/latest/management/persistence/) still
+sets when Redis flushes its own writes to disk.
+
 To process jobs continuously, run `worker` without `--once`, or use PM2:
 
 ```bash
@@ -193,12 +200,25 @@ isolated test. One worker can hold the artifact-directory lock at a time.
 An interrupted delivery resumes before new jobs. A finished report is
 reused if the process stopped immediately before acknowledging it. An
 unfinished attempt stays on disk and gets a new attempt directory.
+The worker flushes each attempt and its published result before acknowledging
+the delivery. If flushing fails, the delivery remains pending. On restart,
+the worker verifies a published report with a manifest and retries the flush
+before acknowledging it. A damaged published report leaves the delivery
+pending for inspection. Use `jobs --state running` to locate that job and
+`verify JOB_ID` to check the files before restarting the worker.
+
+Continuous workers keep their local lock through Redis connection failures
+and retry every five seconds after a failed connection attempt. Look for
+`worker_redis_unavailable` in PM2 logs and use `health` once Redis is back.
+Pending jobs resume before new work after reconnecting. `worker --once`
+returns an error on a connection failure.
 
 Keep the Redis instance and job directory local to one host. Retain both
 the AOF and artifact directory across restarts. The tested recovery covers
 worker process interruptions and Redis restarts with persisted state.
 Use a [queue checkpoint](#back-up-and-restore-a-queue) for portable recovery.
-Automatic checkpoint scheduling and job retention are open work.
+An optional [local schedule](#schedule-checkpoints) automates creation.
+Retention stays operator-managed.
 
 ### Jobs in the dashboard
 
@@ -276,11 +296,101 @@ to verify recovery in isolation:
 Restore requeues outstanding deliveries in saved order and preserves all
 attempt artifacts. A job with a published result can reuse that result.
 Use the same implementation and default experiment configuration as the
-snapshot before starting unfinished jobs. Historical report paths inside
+snapshot before starting unfinished jobs. Add `--check-resume` to
+`checkpoint verify` to list queued jobs that need another checkout.
+Add `--require-resumable` to `checkpoint restore` to stop before publication
+when any unfinished job would fail those checks. A job with a published
+result can be acknowledged without rerunning its original implementation.
+Historical report paths inside
 saved summaries remain as originally recorded. Report locations in job
 status stay relative to the new root. If Redis changes during publication,
-the command fails and leaves the copied tree for inspection. Checkpoint
-verification itself runs without Redis.
+the command fails, preserves the existing queue, and leaves the copied tree
+for inspection. Checkpoint creation and restore flush the staged files,
+directories, and any newly created destination ancestors. A filesystem sync
+error stops publication of restored Redis state.
+These checks do not replace an off-host copy or test physical power loss.
+Checkpoint verification itself runs without Redis.
+
+### Schedule checkpoints
+
+Choose an existing archive directory outside the worker root. Use independent
+storage for recovery from disk loss. The PM2 worker checks the schedule between
+comparisons and during idle polling. It holds the worker lock during the copy,
+so a large checkpoint can delay the next job. The first launch attempts a
+checkpoint. Restarts resume the saved schedule. Later attempts are due one
+hour after the previous success by default. A failed
+attempt is logged and retried within the configured interval or 60 seconds,
+whichever is shorter. The worker continues running jobs in the meantime.
+When there are no changes, the worker verifies and reuses its last checkpoint.
+That avoids another full write and still reads both the current files and
+the backed-up files while holding the worker lock. The Jobs page shows the
+verification time separately from the last full copy.
+
+```bash
+export KQ_BACKEND_CHECKPOINT_DIR="$PWD/data/checkpoints/scheduled"
+export KQ_BACKEND_CHECKPOINT_INTERVAL_SECONDS=3600
+export KQ_BACKEND_CHECKPOINT_RESERVE_MIB=1024
+mkdir -p "$KQ_BACKEND_CHECKPOINT_DIR"
+pm2 start ecosystem.backend.config.js
+PYTHONPATH=src .venv/bin/python -m apps.backend.scheduled_worker --status
+```
+
+When enabling or disabling scheduling on an existing PM2 registration, use
+`pm2 delete kq-research-worker` and start the ecosystem again with the desired
+environment. For an interval change within scheduled mode, use
+`pm2 restart ecosystem.backend.config.js --update-env`. Keep the existing
+Redis port, queue namespace, and worker root when changing the schedule.
+The reserve is optional and defaults to zero. A new copy stops before its
+writes cross the configured allowance. Reusing an existing copy needs no
+new archive space. The check leaves headroom for the worker to keep running,
+but cannot reserve space against other writers.
+
+The Jobs page shows the last successful checkpoint time and reports failed,
+interrupted, or overdue attempts separately from queue health. The page
+still shows saved checkpoint status during a Redis outage. The `--status`
+command reads the full receipt without Redis. Successful checkpoints use
+the same format and verification command as manual ones.
+
+### Inspect the archive and plan retention
+
+The inventory reports checkpoint ages, logical bytes listed in the manifests,
+and free disk space. Compare each `manifest_bytes` with `manifest_limit_bytes`
+to track how much metadata the checkpoint can still hold. The 16 MiB limit
+covers job records and file hashes. A checkpoint over that limit fails before
+publication, and the worker continues processing the queue. Inventory reads
+metadata by default. Use `--verify` to read all listed files and check their
+contents.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m apps.backend.archive "$KQ_BACKEND_CHECKPOINT_DIR"
+PYTHONPATH=src .venv/bin/python -m apps.backend.archive "$KQ_BACKEND_CHECKPOINT_DIR" --keep-last 3
+```
+
+`--keep-last` verifies the archive and prepares a dry-run plan. Keep an
+archive directory dedicated to one runtime. The plan keeps at least the
+requested number of recent verified checkpoints per namespace. It only
+marks an older checkpoint as a candidate if a newer retained checkpoint
+contains every listed file with the same bytes and the same job submissions.
+It preserves checkpoints with unique inputs, extra files, or failed
+verification. Invalid checkpoints are listed separately and cause a nonzero
+exit. The command changes no files. Review the candidate list, recovery
+dates and your off-host copies before managing retention.
+
+### Rehearse a cold restore
+
+Run the drill from the repository root after installing the backend extra
+and Redis. If necessary, set `REDIS_SERVER` to the path to the executable.
+
+```bash
+make recovery-drill
+```
+
+The drill starts disposable Redis instances over private temporary Unix
+sockets and uses the synthetic maker capture. It stops the source instance
+and moves the original artifact directory before restoring. It verifies the
+completed report, checks that an empty interrupted attempt survived, and
+completes the outstanding job on its second attempt. Production services and
+credentials are outside the drill's scope.
 
 ## Future infrastructure
 
