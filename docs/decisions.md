@@ -1255,3 +1255,16 @@ configuration and last-write status. Require an existing namespace and exit
 nonzero when AOF is disabled, Redis reports a write error, or the status is
 unavailable. Keep queue connectivity distinct from AOF status and leave
 Redis's sync policy under operator control.
+
+## ADR-064 — Use published NBA Stats Parquet for historical game data
+
+Accepted 2026-12-22. Cache the public SportsDataverse season files and use
+DuckDB to export four tables with the original NBA IDs and a provenance and
+coverage manifest. This uses a small set of keyless bulk downloads and preserves
+source values for auditing. Coverage and timing depend on the published releases,
+and lineup reconstruction can contain missing players. Revisit the source when
+a study needs play timestamps, corrections, or more recent data.
+
+Record the season type in filtered export manifests. Use the NBA game ID type
+to distinguish regular-season and playoff games across all four tables. Keep
+play-in games and NBA Cup finals in the combined export.

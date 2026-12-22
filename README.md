@@ -28,6 +28,7 @@ These checks need no account or `.env`. See the [development guide](docs/develop
 | Evaluate threshold forecasts | `python -m kalshiquant.cli evaluate` | [Threshold workflow](docs/forecasts.md#threshold-paper-entry) |
 | Compare timed window forecasts with market prices | `studies/lbtrading/window_evaluate.py` | [Window forecasts](docs/forecasts.md#reference-index-window-forecasts) |
 | Record, replay and score both sides of a game | `studies/lbtrading/event_capture.py`, `event_replay.py`, `event_score.py` | [Paired game replay](docs/event-replay.md) |
+| Export NBA games, box scores and lineups to Parquet | `.venv/bin/python studies/nba/export.py` | [NBA data export](docs/nba-data.md) |
 | Browse paired replay reports | `make dashboard` after configuring the local run list | [Dashboard setup](docs/development.md#paired-replay-dashboard) |
 | Queue offline comparisons | `apps/backend/worker.py` with local Redis | [Backend setup](docs/development.md#redis-replay-worker) |
 | View worker and job status | `KQ_DASHBOARD_BACKEND=1 make dashboard` and open `/jobs` | [Jobs view](docs/development.md#jobs-in-the-dashboard) |

@@ -195,6 +195,10 @@ including a valid partial run: inspect its `complete` and `failed` fields.
 
 ## Storage contract
 
+- `data/nba-<first>-<last>/`: standalone NBA research export with four Parquet
+  tables keyed by NBA Stats game IDs and a coverage and provenance manifest.
+  Filtered exports add `-regular-season` or `-playoffs` to the directory name.
+  Its optional DuckDB dependency belongs to the [NBA exporter](nba-data.md).
 - `data/snapshots/<uuid>.json`: one metadata response, raw book, and normalized quotes.
 - `data/recordings/<uuid>.jsonl`: one JSON event per line, flushed after each event.
 - `data/production/capture-<uuid>.jsonl`: private, flushed production public books/trades;
